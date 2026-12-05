@@ -1,0 +1,34 @@
+{
+  "version": "2.2.0",
+  "updatedAt": "2026-12-05",
+  "groups": [
+    {
+      "id": "sandbox-quick",
+      "name": "沙箱高频速启",
+      "icon": "🚀",
+      "description": "打开商店安装 Windows Terminal、打开 Outlook、切换目录跑脚本与剪贴板互通",
+      "file": "./sandbox-quick.json"
+    },
+    {
+      "id": "python-scoop",
+      "name": "Scoop & Python 复现",
+      "icon": "🐍",
+      "description": "南大镜像全新安装 Scoop 与 Python、一键导出满意环境配置、新沙箱一键完整复现",
+      "file": "./python-scoop.json"
+    },
+    {
+      "id": "china-apps",
+      "name": "国内独立直装",
+      "icon": "📦",
+      "description": "无需 Scoop，国内镜像直接下载安装 LightWAN、WezTerm、Neovim、Yazi 等工具",
+      "file": "./china-apps.json"
+    },
+    {
+      "id": "ssh-setup",
+      "name": "SSH 服务配置",
+      "icon": "🔐",
+      "description": "通过 Scoop 快速配置 OpenSSH 服务与密钥对",
+      "file": "./ssh-setup.json"
+    }
+  ]
+}

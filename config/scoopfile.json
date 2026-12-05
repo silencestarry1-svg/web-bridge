@@ -1,0 +1,26 @@
+{
+  "buckets": [
+    {
+      "Name": "main",
+      "Source": "https://mirror.nju.edu.cn/git/scoop-main.git"
+    },
+    {
+      "Name": "extras",
+      "Source": "https://mirror.nju.edu.cn/git/scoop-extras.git"
+    }
+  ],
+  "apps": [
+    { "Name": "7zip", "Source": "main" },
+    { "Name": "git", "Source": "main" },
+    { "Name": "sudo", "Source": "main" },
+    { "Name": "python", "Source": "main" },
+    { "Name": "neovim", "Source": "main" },
+    { "Name": "openssh", "Source": "main" },
+    { "Name": "wezterm", "Source": "extras" }
+  ],
+  "pipPackages": [
+    "requests",
+    "httpx",
+    "rich"
+  ]
+}

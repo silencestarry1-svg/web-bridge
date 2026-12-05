@@ -1,0 +1,94 @@
+{
+  "groupId": "sandbox-quick",
+  "templates": [
+    {
+      "id": "store-windows-terminal",
+      "title": "打开商店安装 Windows Terminal",
+      "subtitle": "直接唤起 Microsoft Store 跳转至 Windows Terminal 详情页，点击安装即可",
+      "api": "ps-exec",
+      "tags": ["Store", "终端"],
+      "command": "Start-Process 'ms-windows-store://pdp/?ProductId=9N0DX20HK701'; '已唤起 Microsoft Store · Windows Terminal 页面'"
+    },
+    {
+      "id": "open-outlook",
+      "title": "快速打开 Outlook",
+      "subtitle": "一键打开 Outlook 网页版邮箱，或唤起系统桌面版客户端",
+      "api": "ps-exec",
+      "tags": ["邮箱", "高频"],
+      "params": [
+        {
+          "key": "target",
+          "label": "打开方式",
+          "type": "select",
+          "default": "web-live",
+          "options": [
+            { "label": "浏览器打开 Outlook 个人版 (outlook.live.com)", "value": "web-live" },
+            { "label": "浏览器打开 Microsoft 365 版 (outlook.office.com)", "value": "web-o365" },
+            { "label": "唤起本地 Outlook 客户端 (ms-outlook:)", "value": "app" },
+            { "label": "打开商店安装新 Outlook 客户端", "value": "store" }
+          ]
+        }
+      ],
+      "command": "$mode = {{ps:target}}; switch ($mode) { 'web-live' { Start-Process 'https://outlook.live.com/mail/' } 'web-o365' { Start-Process 'https://outlook.office.com/mail/' } 'app' { Start-Process 'ms-outlook:' } 'store' { Start-Process 'ms-windows-store://pdp/?ProductId=9NRX63209R7B' } }; \"已触发打开 Outlook ($mode)\""
+    },
+    {
+      "id": "defender-check-health",
+      "title": "运行 checkHealth.ps1 健康检查",
+      "subtitle": "自动切换至 D:\\CloudGameBundle\\apps\\defender\\current 工作目录执行脚本并回显结果",
+      "api": "ps-exec",
+      "tags": ["巡检", "切目录"],
+      "command": "$workDir = 'D:\\CloudGameBundle\\apps\\defender\\current'; if (-not (Test-Path -LiteralPath $workDir)) { throw \"目录不存在: $workDir\" }; Push-Location -LiteralPath $workDir; try { & powershell.exe -NoProfile -File .\\checkHealth.ps1 2>&1 | Out-String } finally { Pop-Location }"
+    },
+    {
+      "id": "run-in-workdir",
+      "title": "切换指定目录执行脚本 / 命令",
+      "subtitle": "解决依赖当前相对路径的脚本无法直接运行的问题（自动跨盘符切换并恢复目录）",
+      "api": "ps-exec",
+      "tags": ["切目录", "通用"],
+      "params": [
+        {
+          "key": "workDir",
+          "label": "目标工作目录",
+          "type": "text",
+          "default": "D:\\CloudGameBundle\\apps\\defender\\current",
+          "placeholder": "输入工作目录绝对路径"
+        },
+        {
+          "key": "scriptFile",
+          "label": "要运行的 .ps1 脚本名",
+          "type": "text",
+          "default": ".\\checkHealth.ps1",
+          "placeholder": "如 .\\checkHealth.ps1"
+        }
+      ],
+      "command": "$dir = {{ps:workDir}}; $file = {{ps:scriptFile}}; if (-not (Test-Path -LiteralPath $dir)) { throw \"工作目录不存在: $dir\" }; Push-Location -LiteralPath $dir; try { & powershell.exe -NoProfile -File $file 2>&1 | Out-String } finally { Pop-Location }"
+    },
+    {
+      "id": "clipboard-sync",
+      "title": "云机剪贴板快速读写",
+      "subtitle": "免跨端手动粘贴：一键读取云机当前剪贴板文本，或将文本写入云机剪贴板",
+      "api": "ps-exec",
+      "tags": ["剪贴板", "免粘贴"],
+      "params": [
+        {
+          "key": "mode",
+          "label": "操作模式",
+          "type": "select",
+          "default": "read",
+          "options": [
+            { "label": "读取云机剪贴板内容", "value": "read" },
+            { "label": "将下方文本写入云机剪贴板", "value": "write" }
+          ]
+        },
+        {
+          "key": "content",
+          "label": "写入文本（仅写入模式生效）",
+          "type": "text",
+          "default": "",
+          "placeholder": "输入要同步到云机剪贴板的链接或口令"
+        }
+      ],
+      "command": "if ({{ps:mode}} -eq 'read') { $c = Get-Clipboard -Raw; if ($c) { $c } else { '<当前剪贴板为空>' } } else { Set-Clipboard -Value {{ps:content}}; '已成功写入云机剪贴板' }"
+    }
+  ]
+}

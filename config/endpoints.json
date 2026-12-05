@@ -1,0 +1,66 @@
+{
+  "version": "2.1.0",
+  "autoDetectEnvironment": true,
+  "defaultTimeoutMs": 120000,
+  "environments": [
+    {
+      "id": "local-pc",
+      "name": "云机本机",
+      "badge": "127.0.0.1",
+      "baseUrl": "http://127.0.0.1:59997",
+      "description": "在云机桌面浏览器（Chrome / Edge）直接访问本地 59997 服务",
+      "matchUserAgent": "Windows NT|Macintosh|X11"
+    },
+    {
+      "id": "mumu-emulator",
+      "name": "MuMu 模拟器",
+      "badge": "10.0.2.2",
+      "baseUrl": "http://10.0.2.2:59997",
+      "description": "在云机内的 MuMu 安卓模拟器浏览器中通过宿主机网关访问 59997 服务",
+      "matchUserAgent": "Android|MuMu"
+    }
+  ],
+  "apis": {
+    "ps-exec": {
+      "name": "PowerShell 同步执行",
+      "shortLabel": "PowerShell",
+      "method": "POST",
+      "path": "/v1/taskmanager/exec",
+      "query": {
+        "shell": "ps",
+        "output": "json"
+      },
+      "headers": {
+        "Content-Type": "text/plain"
+      },
+      "bodyMode": "raw-text",
+      "probeCommand": "$PSVersionTable.PSVersion.ToString()",
+      "response": {
+        "type": "json",
+        "outputFields": ["body", "stdout", "output"],
+        "metaFields": ["ret", "exitCode", "code"]
+      }
+    },
+    "cmd-exec": {
+      "name": "CMD 同步执行",
+      "shortLabel": "CMD",
+      "method": "POST",
+      "path": "/v1/taskmanager/exec",
+      "query": {
+        "shell": "cmd",
+        "output": "json"
+      },
+      "headers": {
+        "Content-Type": "text/plain"
+      },
+      "bodyMode": "raw-text",
+      "probeCommand": "ver",
+      "response": {
+        "type": "json",
+        "outputFields": ["body", "stdout", "output"],
+        "metaFields": ["ret", "exitCode", "code"]
+      }
+    }
+  },
+  "defaultApi": "ps-exec"
+}

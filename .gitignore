@@ -1,0 +1,7 @@
+# Keep local historical scratch/scripts (may contain private host IPs) out of public GitHub repo
+old/
+config.zip
+.DS_Store
+Thumbs.db
+*.bak
+*.tmp

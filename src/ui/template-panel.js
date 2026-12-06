@@ -387,7 +387,7 @@ export function createTemplatePanel({
         if (!tpl) return;
         try {
           const vals = getDefaultParamsForTemplate(tpl, store.getState().paramValues[id] || {});
-          const cmd = compileTemplateCommand(tpl, vals);
+          const cmd = compileTemplateCommand(tpl, vals, { includePrelude: true });
           onSendToConsole({ command: cmd, apiId: tpl.api || "ps-exec", title: tpl.title });
         } catch (err) {
           showToast(err.message);
@@ -424,7 +424,7 @@ export function createTemplatePanel({
         const savedVals = store.getState().paramValues[id] || {};
         let compiled;
         try {
-          compiled = compileTemplateCommand(tpl, savedVals);
+          compiled = compileTemplateCommand(tpl, savedVals, { includePrelude: true });
         } catch (err) {
           showToast("⚠️ " + err.message);
           return;

@@ -33,7 +33,9 @@ export function getDefaultParamsForTemplate(template, savedValues = {}) {
   return values;
 }
 
-export function compileTemplateCommand(template, rawValues = {}) {
+let cachedPreludeText = "";
+
+export function compileTemplateCommand(template, rawValues = {}, { includePrelude = false } = {}) {
   const params = Array.isArray(template.params) ? template.params : [];
   const paramMap = new Map(params.map((p) => [p.key, p]));
   const values = getDefaultParamsForTemplate(template, rawValues);
@@ -88,6 +90,9 @@ export function compileTemplateCommand(template, rawValues = {}) {
     return String(val ?? "");
   });
 
+  if (includePrelude && template.usePrelude && cachedPreludeText) {
+    return cachedPreludeText + "\n\n# === Template Command ===\n" + compiled;
+  }
   return compiled;
 }
 
@@ -120,10 +125,29 @@ export async function fetchJsonResource(url, bustCache = false) {
   return res.json();
 }
 
+export async function fetchTextResource(url, bustCache = false) {
+  const target = new URL(url, window.location.href);
+  if (bustCache) {
+    target.searchParams.set("_t", String(Date.now()));
+  }
+  const res = await fetch(target.toString(), {
+    cache: bustCache ? "no-store" : "default"
+  });
+  if (!res.ok) {
+    throw new Error(`加载脚本资源失败 (${res.status}): ${target.pathname}`);
+  }
+  return res.text();
+}
+
 export async function loadTemplateCatalog(baseRootUrl, { bustCache = false, customTemplates = [] } = {}) {
   const manifestUrl = new URL("templates/manifest.json", baseRootUrl).toString();
   const manifest = await fetchJsonResource(manifestUrl, bustCache);
   const groups = Array.isArray(manifest.groups) ? manifest.groups : [];
+
+  if (manifest.prelude) {
+    const preludeUrl = new URL(manifest.prelude, manifestUrl).toString();
+    cachedPreludeText = await fetchTextResource(preludeUrl, bustCache);
+  }
 
   const loadedGroups = await Promise.all(
     groups.map(async (group) => {

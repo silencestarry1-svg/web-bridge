@@ -33,35 +33,47 @@
     },
     {
       "id": "defender-check-health",
-      "title": "运行 checkHealth.ps1 健康检查",
-      "subtitle": "自动切换至 D:\\CloudGameBundle\\apps\\defender\\current 工作目录执行脚本并回显结果",
+      "title": "CloudGameBundle 组件脚本执行",
+      "subtitle": "自动切入指定应用目录运行 checkHealth.ps1 / install.ps1 / uninstall.ps1 并回显输出",
       "api": "ps-exec",
-      "tags": ["巡检", "切目录"],
-      "command": "$workDir = 'D:\\CloudGameBundle\\apps\\defender\\current'; if (-not (Test-Path -LiteralPath $workDir)) { throw \"目录不存在: $workDir\" }; Push-Location -LiteralPath $workDir; try { & powershell.exe -NoProfile -File .\\checkHealth.ps1 2>&1 | Out-String } finally { Pop-Location }"
-    },
-    {
-      "id": "run-in-workdir",
-      "title": "切换指定目录执行脚本 / 命令",
-      "subtitle": "解决依赖当前相对路径的脚本无法直接运行的问题（自动跨盘符切换并恢复目录）",
-      "api": "ps-exec",
-      "tags": ["切目录", "通用"],
+      "tags": ["组件脚本", "切目录"],
       "params": [
         {
-          "key": "workDir",
-          "label": "目标工作目录",
-          "type": "text",
-          "default": "D:\\CloudGameBundle\\apps\\defender\\current",
-          "placeholder": "输入工作目录绝对路径"
+          "key": "scriptAction",
+          "label": "选择要执行的脚本",
+          "type": "select",
+          "default": "checkHealth.ps1",
+          "options": [
+            { "label": "检查状态 (checkHealth.ps1)", "value": "checkHealth.ps1" },
+            { "label": "执行安装 (install.ps1)", "value": "install.ps1" },
+            { "label": "执行清理 (uninstall.ps1)", "value": "uninstall.ps1" }
+          ]
         },
         {
-          "key": "scriptFile",
-          "label": "要运行的 .ps1 脚本名",
+          "key": "bundleDir",
+          "label": "组件目录",
           "type": "text",
-          "default": ".\\checkHealth.ps1",
-          "placeholder": "如 .\\checkHealth.ps1"
+          "default": "D:\\CloudGameBundle\\apps\\defender\\current"
         }
       ],
-      "command": "$dir = {{ps:workDir}}; $file = {{ps:scriptFile}}; if (-not (Test-Path -LiteralPath $dir)) { throw \"工作目录不存在: $dir\" }; Push-Location -LiteralPath $dir; try { & powershell.exe -NoProfile -File $file 2>&1 | Out-String } finally { Pop-Location }"
+      "command": "$workDir = {{ps:bundleDir}}; $target = '.\\' + {{ps:scriptAction}}; if (-not (Test-Path -LiteralPath $workDir)) { throw \"目录不存在: $workDir\" }; Push-Location -LiteralPath $workDir; try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $target 2>&1 | Out-String } finally { Pop-Location }"
+    },
+    {
+      "id": "open-downloads-dir",
+      "title": "查看 / 打开 Downloads 下载目录",
+      "subtitle": "列出 C:\\Users\\cloudgame0\\Downloads 中已下载的文件及大小，或直接弹出资源管理器窗口",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "tags": ["下载目录", "文件"],
+      "params": [
+        {
+          "key": "openWin",
+          "label": "同时在桌面弹出 Downloads 文件夹窗口",
+          "type": "switch",
+          "default": true
+        }
+      ],
+      "command": "$dl = Get-SandboxDownloadsDir; Write-Output \"下载目录: $dl\"; if ({{openWin}}) { Start-GuiOrLauncher -FilePath 'explorer.exe' -ArgumentList @($dl) | Out-Null }; Get-ChildItem -LiteralPath $dl -Force | Sort-Object LastWriteTime -Descending | Select-Object Mode, @{N='Size(MB)';E={if($_.PSIsContainer){'<DIR>'}else{[math]::Round($_.Length/1MB,2)}}}, LastWriteTime, Name | Format-Table -AutoSize | Out-String"
     },
     {
       "id": "clipboard-sync",

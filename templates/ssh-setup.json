@@ -6,14 +6,16 @@
       "title": "查看 OpenSSH 服务与命令状态",
       "subtitle": "检查 sshd 系统服务运行状态、已安装的 ssh 组件路径及默认终端配置",
       "api": "ps-exec",
+      "usePrelude": true,
       "tags": ["SSH", "状态"],
-      "command": "$env:PATH = \"$(Join-Path $HOME 'scoop\\shims');$env:PATH\"; $svc = Get-Service sshd -ErrorAction SilentlyContinue; if ($svc) { $svc | Select-Object Name, Status, StartType | Format-Table -AutoSize | Out-String } else { Write-Output 'sshd 服务尚未注册' }; Get-Command ssh, ssh-keygen, sshd -ErrorAction SilentlyContinue | Select-Object Name, Source | Format-Table -AutoSize | Out-String"
+      "command": "$uHome = Get-SandboxUserHome; $env:PATH = \"$(Join-Path $uHome 'scoop\\shims');$env:PATH\"; $svc = Get-Service sshd -ErrorAction SilentlyContinue; if ($svc) { $svc | Select-Object Name, Status, StartType | Format-Table -AutoSize | Out-String } else { Write-Output 'sshd 服务尚未注册' }; Get-Command ssh, ssh-keygen, sshd -ErrorAction SilentlyContinue | Select-Object Name, Source | Format-Table -AutoSize | Out-String"
     },
     {
       "id": "sshd-enable-service",
       "title": "通过 Scoop 注册并启动 OpenSSH 服务",
-      "subtitle": "自动安装 Scoop openssh 组件、注册启动 sshd 服务、将默认 Shell 设为 PowerShell 并配置公钥文件",
+      "subtitle": "自动确保 Scoop 与 openssh 就绪、注册启动 sshd 服务、设默认 Shell 为 PowerShell 并配置公钥",
       "api": "ps-exec",
+      "usePrelude": true,
       "timeoutMs": 600000,
       "confirm": true,
       "tags": ["SSHD", "服务配置"],
@@ -27,15 +29,16 @@
           "placeholder": "粘贴你的 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5... 公钥"
         }
       ],
-      "command": "$env:PATH = \"$(Join-Path $HOME 'scoop\\shims');$env:PATH\"; $installer = Join-Path $HOME 'scoop\\apps\\openssh\\current\\install-sshd.ps1'; if (-not (Test-Path $installer)) { & scoop install --no-update-scoop openssh }; if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer }; Start-Service sshd; Set-Service -Name sshd -StartupType Automatic; New-Item -Path 'HKLM:\\SOFTWARE\\OpenSSH' -Force | Out-Null; Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\OpenSSH' -Name DefaultShell -Value \"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\"; $rawKeys = {{ps:pubKeys}}.Trim(); if ($rawKeys) { $sshDir = Join-Path $env:ProgramData 'ssh'; $cfg = Join-Path $sshDir 'sshd_config'; $cfgText = Get-Content -LiteralPath $cfg -Raw; if ($cfgText -notmatch '(?m)^\\s*PubkeyAuthentication\\s+yes') { Set-Content -LiteralPath $cfg -Value (\"PubkeyAuthentication yes`r`n\" + $cfgText) -Encoding UTF8 }; $authFile = Join-Path $sshDir 'administrators_authorized_keys'; $lines = @($rawKeys -split '\\r?\\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ }); Set-Content -LiteralPath $authFile -Value $lines -Encoding UTF8; & icacls.exe $authFile /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null; Restart-Service sshd }; Get-Service sshd | Select-Object Name, Status, StartType | Format-Table -AutoSize | Out-String"
+      "command": "$scoopPs1 = Ensure-ScoopChinaReady; $uHome = Get-SandboxUserHome; $installer = Join-Path $uHome 'scoop\\apps\\openssh\\current\\install-sshd.ps1'; if (-not (Test-Path $installer)) { & $scoopPs1 install --no-update-scoop openssh 2>&1 | Out-String | Write-Output }; if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer 2>&1 | Out-String | Write-Output }; Start-Service sshd; Set-Service -Name sshd -StartupType Automatic; New-Item -Path 'HKLM:\\SOFTWARE\\OpenSSH' -Force | Out-Null; Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\OpenSSH' -Name DefaultShell -Value \"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\"; $rawKeys = {{ps:pubKeys}}.Trim(); if ($rawKeys) { $sshDir = Join-Path $env:ProgramData 'ssh'; $cfg = Join-Path $sshDir 'sshd_config'; $cfgText = Get-Content -LiteralPath $cfg -Raw; if ($cfgText -notmatch '(?m)^\\s*PubkeyAuthentication\\s+yes') { Set-Content -LiteralPath $cfg -Value (\"PubkeyAuthentication yes`r`n\" + $cfgText) -Encoding UTF8 }; $authFile = Join-Path $sshDir 'administrators_authorized_keys'; $lines = @($rawKeys -split '\\r?\\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ }); Set-Content -LiteralPath $authFile -Value $lines -Encoding UTF8; & icacls.exe $authFile /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null; Restart-Service sshd }; Get-Service sshd | Select-Object Name, Status, StartType | Format-Table -AutoSize | Out-String"
     },
     {
       "id": "ssh-client-keygen",
       "title": "生成本机 Ed25519 密钥并输出公钥",
-      "subtitle": "在沙箱内一键生成免密 ~/.ssh/id_ed25519 密钥对，直接输出公钥方便复制授权",
+      "subtitle": "在沙箱用户目录下生成免密 ~/.ssh/id_ed25519 密钥对，直接输出公钥方便复制授权",
       "api": "ps-exec",
+      "usePrelude": true,
       "tags": ["SSH", "密钥"],
-      "command": "$env:PATH = \"$(Join-Path $HOME 'scoop\\shims');$env:PATH\"; $sshDir = Join-Path $HOME '.ssh'; New-Item -ItemType Directory -Force -Path $sshDir | Out-Null; $keyFile = Join-Path $sshDir 'id_ed25519'; if (-not (Test-Path -LiteralPath $keyFile)) { & ssh-keygen.exe -t ed25519 -N '' -f $keyFile | Out-String }; Get-Content -LiteralPath \"$keyFile.pub\" -Raw"
+      "command": "$uHome = Get-SandboxUserHome; $env:PATH = \"$(Join-Path $uHome 'scoop\\shims');$env:PATH\"; $sshDir = Join-Path $uHome '.ssh'; New-Item -ItemType Directory -Force -Path $sshDir | Out-Null; $keyFile = Join-Path $sshDir 'id_ed25519'; if (-not (Test-Path -LiteralPath $keyFile)) { & ssh-keygen.exe -t ed25519 -N '' -f $keyFile | Out-String }; Get-Content -LiteralPath \"$keyFile.pub\" -Raw"
     }
   ]
 }

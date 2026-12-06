@@ -1,0 +1,228 @@
+﻿$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+function Get-SandboxUserHome {
+    if (Test-Path -LiteralPath 'C:\Users\cloudgame0') {
+        return 'C:\Users\cloudgame0'
+    }
+    return $HOME
+}
+
+function Get-SandboxDownloadsDir {
+    $dir = Join-Path (Get-SandboxUserHome) 'Downloads'
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    return $dir
+}
+
+function Add-SandboxUserPath([string[]]$Dirs) {
+    $uPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $parts = @($uPath -split ';' | Where-Object { $_ })
+    $changed = $false
+    foreach ($d in $Dirs) {
+        if ($d -and (Test-Path -LiteralPath $d) -and ($parts -notcontains $d)) {
+            $parts = @($d) + $parts
+            $changed = $true
+        }
+        if ($d -and (($env:PATH -split ';') -notcontains $d)) {
+            $env:PATH = "$d;$env:PATH"
+        }
+    }
+    if ($changed) {
+        [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
+    }
+}
+
+function Expand-GitHubMirrorUrls([string]$Url, [string]$PreferredMirror = 'https://ghfast.top/') {
+    if ($Url -notmatch '^https://(github\.com|raw\.githubusercontent\.com)/') {
+        return @($Url)
+    }
+    $mirrors = @()
+    if ($PreferredMirror) { $mirrors += $PreferredMirror }
+    $mirrors += @('https://ghfast.top/', 'https://gh-proxy.com/', 'https://ghproxy.net/')
+    $result = New-Object System.Collections.Generic.List[string]
+    foreach ($m in $mirrors) {
+        $prefix = $m.TrimEnd('/') + '/'
+        $candidate = $prefix + $Url
+        if (-not $result.Contains($candidate)) {
+            $result.Add($candidate)
+        }
+    }
+    if (-not $result.Contains($Url)) {
+        $result.Add($Url)
+    }
+    return $result.ToArray()
+}
+
+function Test-DownloadedFile([string]$FilePath, [string]$ExpectedType = 'ANY', [long]$MinBytes = 512) {
+    if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) { return $false }
+    $len = (Get-Item -LiteralPath $FilePath).Length
+    if ($len -lt $MinBytes) { return $false }
+
+    $stream = [IO.File]::OpenRead($FilePath)
+    try {
+        $buf = New-Object byte[] 512
+        $read = $stream.Read($buf, 0, 512)
+    } finally {
+        $stream.Close()
+    }
+    if ($read -lt 4) { return $false }
+
+    switch ($ExpectedType.ToUpperInvariant()) {
+        'EXE' { return ($buf[0] -eq 0x4D -and $buf[1] -eq 0x5A) }
+        'MSI' { return ($buf[0] -eq 0xD0 -and $buf[1] -eq 0xCF -and $buf[2] -eq 0x11 -and $buf[3] -eq 0xE0) }
+        'ZIP' { return ($buf[0] -eq 0x50 -and $buf[1] -eq 0x4B) }
+        'TEXT' {
+            $head = [Text.Encoding]::UTF8.GetString($buf, 0, $read).ToLowerInvariant()
+            return (-not ($head.Contains('<html') -or $head.Contains('<!doctype html')))
+        }
+        default { return $true }
+    }
+}
+
+function Invoke-RobustDownload {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Urls,
+        [Parameter(Mandatory = $true)][string]$DestPath,
+        [string]$ExpectedType = 'ANY',
+        [long]$MinBytes = 1024
+    )
+    $parent = Split-Path -Parent $DestPath
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    }
+    if (Test-DownloadedFile -FilePath $DestPath -ExpectedType $ExpectedType -MinBytes $MinBytes) {
+        $mb = [math]::Round((Get-Item -LiteralPath $DestPath).Length / 1MB, 2)
+        Write-Output "[复用本地有效安装包] $DestPath ($mb MB)"
+        return $DestPath
+    }
+
+    $tmp = "$DestPath.part"
+    $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    $errors = @()
+
+    foreach ($u in $Urls) {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        Write-Output ">>> 正在下载: $u"
+        $prevEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & curl.exe -fsSL --ssl-no-revoke --connect-timeout 15 --max-time 300 --retry 1 -A $ua $u -o $tmp 2>$null
+        } catch {}
+        $ErrorActionPreference = $prevEap
+
+        if (-not (Test-DownloadedFile -FilePath $tmp -ExpectedType $ExpectedType -MinBytes $MinBytes)) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            try {
+                $wc = New-Object System.Net.WebClient
+                $wc.Headers.Add('User-Agent', $ua)
+                $wc.DownloadFile($u, $tmp)
+            } catch {
+                $errors += "$u -> $($_.Exception.Message)"
+            }
+        }
+
+        if (Test-DownloadedFile -FilePath $tmp -ExpectedType $ExpectedType -MinBytes $MinBytes) {
+            Move-Item -LiteralPath $tmp -Destination $DestPath -Force
+            $mb = [math]::Round((Get-Item -LiteralPath $DestPath).Length / 1MB, 2)
+            Write-Output "[下载校验通过] $DestPath ($mb MB)"
+            return $DestPath
+        }
+        $errors += "$u -> 文件为空或格式校验未通过"
+    }
+
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    throw ("全部下载源均失败:`n" + ($errors -join "`n"))
+}
+
+function Start-GuiOrLauncher([string]$FilePath, [string[]]$ArgumentList = @()) {
+    try {
+        if ($ArgumentList -and $ArgumentList.Count -gt 0) {
+            Start-Process -FilePath $FilePath -ArgumentList $ArgumentList
+        } else {
+            Start-Process -FilePath $FilePath
+        }
+        return $true
+    } catch {
+        try {
+            if ($ArgumentList -and $ArgumentList.Count -gt 0) {
+                Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -Verb RunAs
+            } else {
+                Start-Process -FilePath $FilePath -Verb RunAs
+            }
+            return $true
+        } catch {
+            Write-Output "[提示] 自动弹窗受当前会话权限限制，安装包已就绪，请直接在目录双击运行: $FilePath"
+            return $false
+        }
+    }
+}
+
+function Ensure-ScoopChinaReady([string]$PreferredMirror = 'https://ghfast.top/', [bool]$EnableGhProxy = $true) {
+    $uHome = Get-SandboxUserHome
+    $scoopDir = Join-Path $uHome 'scoop'
+    $scoopShims = Join-Path $scoopDir 'shims'
+    $scoopPs1 = Join-Path $scoopDir 'apps\scoop\current\bin\scoop.ps1'
+    $dlDir = Join-Path (Get-SandboxDownloadsDir) 'scoop-bootstrap'
+
+    $env:SCOOP = $scoopDir
+    [Environment]::SetEnvironmentVariable('SCOOP', $scoopDir, 'User')
+    Add-SandboxUserPath @($scoopShims)
+
+    if (-not (Test-Path -LiteralPath $scoopPs1)) {
+        if (Test-Path -LiteralPath $scoopDir) {
+            Write-Output "[清理上次中断残留的空 Scoop 目录] $scoopDir"
+            Remove-Item -LiteralPath $scoopDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+        $instScript = Join-Path $dlDir 'install-scoop.ps1'
+        $coreZip = Join-Path $dlDir 'scoop-core.zip'
+        $mainZip = Join-Path $dlDir 'scoop-main.zip'
+
+        Invoke-RobustDownload -Urls (Expand-GitHubMirrorUrls 'https://raw.githubusercontent.com/ScoopInstaller/Install/master/install.ps1' $PreferredMirror) -DestPath $instScript -ExpectedType 'TEXT' -MinBytes 2048 | Out-Null
+        Invoke-RobustDownload -Urls (Expand-GitHubMirrorUrls 'https://github.com/ScoopInstaller/Scoop/archive/master.zip' $PreferredMirror) -DestPath $coreZip -ExpectedType 'ZIP' -MinBytes 200000 | Out-Null
+        Invoke-RobustDownload -Urls (Expand-GitHubMirrorUrls 'https://github.com/ScoopInstaller/Main/archive/master.zip' $PreferredMirror) -DestPath $mainZip -ExpectedType 'ZIP' -MinBytes 1000000 | Out-Null
+
+        $coreUri = ([System.Uri]$coreZip).AbsoluteUri
+        $mainUri = ([System.Uri]$mainZip).AbsoluteUri
+        $patched = Get-Content -LiteralPath $instScript -Raw -Encoding UTF8
+        $patched = $patched.Replace('https://github.com/ScoopInstaller/Scoop/archive/master.zip', $coreUri)
+        $patched = $patched.Replace('https://github.com/ScoopInstaller/Main/archive/master.zip', $mainUri)
+        $patched = $patched.Replace('https://github.com/ScoopInstaller/Scoop.git', 'https://mirror.nju.edu.cn/git/scoop.git')
+        $patched = $patched.Replace('https://github.com/ScoopInstaller/Main.git', 'https://mirror.nju.edu.cn/git/scoop-main.git')
+        Set-Content -LiteralPath $instScript -Value $patched -Encoding UTF8
+
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if ($isAdmin) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $instScript -ScoopDir $scoopDir -RunAsAdmin 2>&1 | Out-String | Write-Output
+        } else {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $instScript -ScoopDir $scoopDir 2>&1 | Out-String | Write-Output
+        }
+    }
+
+    if (-not (Test-Path -LiteralPath $scoopPs1)) {
+        throw "Scoop 核心脚本仍未生成: $scoopPs1"
+    }
+
+    # Inject GH_PROXY support into Scoop's download.ps1 so `scoop install` accelerates github.com & raw.githubusercontent.com while preserving SHA256 checks
+    $dlLib = Join-Path $scoopDir 'apps\scoop\current\lib\download.ps1'
+    if (Test-Path -LiteralPath $dlLib) {
+        $libText = Get-Content -LiteralPath $dlLib -Raw -Encoding UTF8
+        if ($libText -notmatch 'WEB_BRIDGE_GH_PROXY') {
+            $hook = "    # WEB_BRIDGE_GH_PROXY`r`n    if ((`$ghp = get_config GH_PROXY) -and (`$url -match '^https://(github\.com|raw\.githubusercontent\.com)/')) { `$url = `$ghp.TrimEnd('/') + '/' + `$url }`r`n    return `$url"
+            $libText = [regex]::Replace($libText, '(?m)^    return \$url\r?$', $hook, 1)
+            Set-Content -LiteralPath $dlLib -Value $libText -Encoding UTF8
+        }
+    }
+
+    & $scoopPs1 config SCOOP_REPO 'https://mirror.nju.edu.cn/git/scoop.git' | Out-Null
+    if ($EnableGhProxy -and $PreferredMirror) {
+        & $scoopPs1 config GH_PROXY $PreferredMirror | Out-Null
+    } else {
+        & $scoopPs1 config rm GH_PROXY 2>$null | Out-Null
+    }
+    Add-SandboxUserPath @($scoopShims)
+    return $scoopPs1
+}

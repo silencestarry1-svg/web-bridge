@@ -34,6 +34,17 @@ export function getDefaultParamsForTemplate(template, savedValues = {}) {
 }
 
 let cachedPreludeText = "";
+let cachedAssets = {};
+
+function encodeUtf8Base64(str) {
+  const bytes = new TextEncoder().encode(String(str ?? ""));
+  let bin = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(bin);
+}
 
 export function compileTemplateCommand(template, rawValues = {}, { includePrelude = false } = {}) {
   const params = Array.isArray(template.params) ? template.params : [];
@@ -68,8 +79,19 @@ export function compileTemplateCommand(template, rawValues = {}, { includePrelud
 
   const rawCommand = String(template.command || "");
 
-  // Interpolate {{mode:key}} or {{key}}
-  const compiled = rawCommand.replace(/\{\{\s*(?:(ps|num|raw)\s*:\s*)?([a-zA-Z0-9_-]+)\s*\}\}/g, (_, mode, key) => {
+  // Interpolate {{b64asset:name}} and {{mode:key}} / {{key}}
+  const withAssets = rawCommand.replace(/\{\{\s*b64asset\s*:\s*([a-zA-Z0-9_-]+)\s*\}\}/g, (_, assetKey) => {
+    const assetContent = cachedAssets[assetKey];
+    if (!assetContent) {
+      return "''";
+    }
+    if (!includePrelude) {
+      return `'<Base64 Asset: ${assetKey} (${assetContent.length} chars)>'`;
+    }
+    return "'" + encodeUtf8Base64(assetContent) + "'";
+  });
+
+  const compiled = withAssets.replace(/\{\{\s*(?:(ps|num|raw)\s*:\s*)?([a-zA-Z0-9_-]+)\s*\}\}/g, (_, mode, key) => {
     const paramDef = paramMap.get(key);
     const val = values[key] !== undefined ? values[key] : "";
     const effectiveMode = mode || (paramDef && paramDef.quote === "ps" ? "ps" : paramDef && paramDef.type === "number" ? "num" : "raw");
@@ -147,6 +169,17 @@ export async function loadTemplateCatalog(baseRootUrl, { bustCache = false, cust
   if (manifest.prelude) {
     const preludeUrl = new URL(manifest.prelude, manifestUrl).toString();
     cachedPreludeText = await fetchTextResource(preludeUrl, bustCache);
+  }
+
+  if (manifest.assets && typeof manifest.assets === "object") {
+    const entries = await Promise.all(
+      Object.entries(manifest.assets).map(async ([k, relPath]) => {
+        const assetUrl = new URL(relPath, manifestUrl).toString();
+        const text = await fetchTextResource(assetUrl, bustCache);
+        return [k, text];
+      })
+    );
+    cachedAssets = Object.fromEntries(entries);
   }
 
   const loadedGroups = await Promise.all(

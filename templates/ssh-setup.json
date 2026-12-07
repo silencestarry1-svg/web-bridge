@@ -2,18 +2,37 @@
   "groupId": "ssh-setup",
   "templates": [
     {
-      "id": "ssh-service-status",
-      "title": "查看 OpenSSH 服务与命令状态",
-      "subtitle": "检查 sshd 系统服务运行状态、已安装的 ssh 组件路径及默认终端配置",
+      "id": "tailscale-oneclick-setup",
+      "title": "🌐 一键安装并启动 Tailscale (tailscaled 服务)",
+      "subtitle": "自动安装 Tailscale 并注册启动 tailscaled 守护进程；可填 AuthKey 自动入网，或留空获取网页授权登录链接",
       "api": "ps-exec",
       "usePrelude": true,
-      "tags": ["SSH", "状态"],
-      "command": "$uHome = Get-SandboxUserHome; $env:PATH = \"$(Join-Path $uHome 'scoop\\shims');$env:PATH\"; $svc = Get-Service sshd -ErrorAction SilentlyContinue; if ($svc) { $svc | Select-Object Name, Status, StartType | Format-Table -AutoSize | Out-String } else { Write-Output 'sshd 服务尚未注册' }; Get-Command ssh, ssh-keygen, sshd -ErrorAction SilentlyContinue | Select-Object Name, Source | Format-Table -AutoSize | Out-String"
+      "timeoutMs": 600000,
+      "tags": ["Tailscale", "组网"],
+      "params": [
+        {
+          "key": "authKey",
+          "label": "Tailscale AuthKey（可选，留空将返回网页登录链接）",
+          "type": "text",
+          "default": "",
+          "placeholder": "如 tskey-auth-...（留空则走浏览器登录）"
+        }
+      ],
+      "command": "$dlScript = Join-Path (Get-SandboxDownloadsDir) 'wb.ps1'; $b64 = {{b64asset:wbScript}}; [IO.File]::WriteAllText($dlScript, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)), (New-Object System.Text.UTF8Encoding($true))); & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $dlScript -Action tailscale -AuthKey {{ps:authKey}} 2>&1 | Out-String"
+    },
+    {
+      "id": "tailscale-status-check",
+      "title": "查看 Tailscale 组网状态与虚拟 IP",
+      "subtitle": "检查 tailscaled 服务运行状态、本机分配的 Tailscale IPv4 地址及在线节点列表",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "tags": ["Tailscale", "状态"],
+      "command": "$uHome = Get-SandboxUserHome; $env:PATH = \"$(Join-Path $uHome 'scoop\\shims');$env:ProgramFiles\\Tailscale;$env:PATH\"; $svc = Get-Service Tailscale -ErrorAction SilentlyContinue; if ($svc) { $svc | Select-Object Name, Status, StartType | Format-Table -AutoSize | Out-String } else { Write-Output 'Tailscale 服务尚未安装' }; if (Get-Command tailscale.exe -ErrorAction SilentlyContinue) { Write-Output ('Tailscale IPv4: ' + (& tailscale.exe ip -4 2>&1)); & tailscale.exe status 2>&1 | Out-String }"
     },
     {
       "id": "sshd-enable-service",
-      "title": "通过 Scoop 注册并启动 OpenSSH 服务",
-      "subtitle": "自动确保 Scoop 与 openssh 就绪、注册启动 sshd 服务、设默认 Shell 为 PowerShell 并配置公钥",
+      "title": "🔐 一键安装并配置 OpenSSH (sshd) 服务",
+      "subtitle": "自动安装 Scoop openssh、提权注册启动 sshd 服务、放行 22 端口、设默认终端为 PowerShell 并写入公钥",
       "api": "ps-exec",
       "usePrelude": true,
       "timeoutMs": 600000,
@@ -29,7 +48,16 @@
           "placeholder": "粘贴你的 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5... 公钥"
         }
       ],
-      "command": "$scoopPs1 = Ensure-ScoopChinaReady; $uHome = Get-SandboxUserHome; $installer = Join-Path $uHome 'scoop\\apps\\openssh\\current\\install-sshd.ps1'; if (-not (Test-Path $installer)) { & $scoopPs1 install --no-update-scoop openssh 2>&1 | Out-String | Write-Output }; if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $installer 2>&1 | Out-String | Write-Output }; Start-Service sshd; Set-Service -Name sshd -StartupType Automatic; New-Item -Path 'HKLM:\\SOFTWARE\\OpenSSH' -Force | Out-Null; Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\OpenSSH' -Name DefaultShell -Value \"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\"; $rawKeys = {{ps:pubKeys}}.Trim(); if ($rawKeys) { $sshDir = Join-Path $env:ProgramData 'ssh'; $cfg = Join-Path $sshDir 'sshd_config'; $cfgText = Get-Content -LiteralPath $cfg -Raw; if ($cfgText -notmatch '(?m)^\\s*PubkeyAuthentication\\s+yes') { Set-Content -LiteralPath $cfg -Value (\"PubkeyAuthentication yes`r`n\" + $cfgText) -Encoding UTF8 }; $authFile = Join-Path $sshDir 'administrators_authorized_keys'; $lines = @($rawKeys -split '\\r?\\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ }); Set-Content -LiteralPath $authFile -Value $lines -Encoding UTF8; & icacls.exe $authFile /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null; Restart-Service sshd }; Get-Service sshd | Select-Object Name, Status, StartType | Format-Table -AutoSize | Out-String"
+      "command": "$dlScript = Join-Path (Get-SandboxDownloadsDir) 'wb.ps1'; $b64 = {{b64asset:wbScript}}; [IO.File]::WriteAllText($dlScript, [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)), (New-Object System.Text.UTF8Encoding($true))); & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $dlScript -Action sshd -PubKey {{ps:pubKeys}} 2>&1 | Out-String"
+    },
+    {
+      "id": "ssh-service-status",
+      "title": "查看 OpenSSH 服务与命令状态",
+      "subtitle": "检查 sshd 系统服务运行状态与已安装的 ssh 组件路径",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "tags": ["SSH", "状态"],
+      "command": "$uHome = Get-SandboxUserHome; $env:PATH = \"$(Join-Path $uHome 'scoop\\shims');$env:PATH\"; $svc = Get-Service sshd -ErrorAction SilentlyContinue; if ($svc) { $svc | Select-Object Name, Status, StartType | Format-Table -AutoSize | Out-String } else { Write-Output 'sshd 服务尚未注册' }; Get-Command ssh, ssh-keygen, sshd -ErrorAction SilentlyContinue | Select-Object Name, Source | Format-Table -AutoSize | Out-String"
     },
     {
       "id": "ssh-client-keygen",

@@ -1,4 +1,4 @@
-const STORAGE_KEY = "web_bridge_v2_2_state";
+const STORAGE_KEY = "web_bridge_v2_4_state";
 const MAX_HISTORY = 35;
 
 const memoryFallback = new Map();
@@ -26,11 +26,12 @@ const DEFAULT_PERSISTED = {
   activeGroupId: "all",
   paramValues: {},
   favorites: [
+    "deploy-wb-cli",
     "env-reproduce-snapshot",
-    "env-export-snapshot",
-    "store-windows-terminal",
-    "open-outlook",
-    "defender-check-health"
+    "install-dev-analysis-suite",
+    "tailscale-oneclick-setup",
+    "sshd-enable-service",
+    "store-windows-terminal"
   ],
   customTemplates: [],
   history: [],

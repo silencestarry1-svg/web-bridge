@@ -2,6 +2,15 @@
   "groupId": "sandbox-quick",
   "templates": [
     {
+      "id": "deploy-wb-cli",
+      "title": "🛠️ 一键写入本地全能脚本 (wb.ps1 / wb 命令)",
+      "subtitle": "零网络依赖秒级写入 C:\\Users\\cloudgame0\\Downloads\\wb.ps1 并注册全局 wb 命令，装好终端后输入 wb 即可运行全套安装菜单",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "tags": ["强烈推荐", "本地脚本"],
+      "command": "$uHome = Get-SandboxUserHome; $dlDir = Get-SandboxDownloadsDir; $binDir = Join-Path $uHome 'Tools\\bin'; New-Item -ItemType Directory -Force -Path $binDir | Out-Null; $b64 = {{b64asset:wbScript}}; $scriptText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)); $utf8Bom = New-Object System.Text.UTF8Encoding($true); $dlScript = Join-Path $dlDir 'wb.ps1'; [IO.File]::WriteAllText($dlScript, $scriptText, $utf8Bom); $cmdWrapper = Join-Path $binDir 'wb.cmd'; Set-Content -LiteralPath $cmdWrapper -Value \"@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `\"$dlScript`\" %*`r`n\" -Encoding ASCII; Add-SandboxUserPath @($binDir); Write-Output \"已写入本地脚本: $dlScript\"; Write-Output \"已注册全局命令: wb (目录 $binDir 已加入用户 PATH)\"; Write-Output \"`n打开 Windows Terminal 或 WezTerm 后可直接运行:`n  wb            # 进入数字交互菜单`n  wb init       # 安装 Scoop + 四大桶 + Python`n  wb re         # 安装 JDK25 + Ghidra + x64dbg + ImHex`n  wb sshd       # 一键配置启动 OpenSSH 服务`n  wb tailscale  # 一键安装启动 tailscaled 组网`n  wb all        # 全套一条龙安装\""
+    },
+    {
       "id": "store-windows-terminal",
       "title": "打开商店安装 Windows Terminal",
       "subtitle": "直接唤起 Microsoft Store 跳转至 Windows Terminal 详情页，点击安装即可",

@@ -2,14 +2,39 @@
   "groupId": "china-apps",
   "templates": [
     {
+      "id": "install-dev-analysis-suite",
+      "title": "🔬 安装 JDK25 / Ghidra / x64dbg / ImHex",
+      "subtitle": "自动挂载南大 extras + java 软件桶，通过 Scoop 安装选定工具并配置 JAVA_HOME 与 PATH",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "timeoutMs": 900000,
+      "tags": ["JDK25", "Scoop"],
+      "params": [
+        {
+          "key": "selection",
+          "label": "选择安装组合",
+          "type": "select",
+          "default": "all",
+          "options": [
+            { "label": "全套安装 (Temurin JDK 25 + Ghidra + x64dbg + ImHex)", "value": "all" },
+            { "label": "仅安装 Temurin JDK 25 (java/temurin25-jdk)", "value": "temurin25-jdk" },
+            { "label": "安装 JDK 25 + Ghidra", "value": "temurin25-jdk ghidra" },
+            { "label": "仅安装 x64dbg", "value": "x64dbg" },
+            { "label": "仅安装 ImHex", "value": "imhex" }
+          ]
+        }
+      ],
+      "command": "$sel = {{ps:selection}}; $pkgs = if ($sel -eq 'all') { @('temurin25-jdk','ghidra','x64dbg','imhex') } else { @($sel -split '\\s+') }; $scoopPs1 = Ensure-ScoopBucketsReady -BucketNames @('main','extras','java'); & $scoopPs1 install --no-update-scoop 7zip dark @pkgs 2>&1 | Out-String | Write-Output; $uHome = Get-SandboxUserHome; $jdkHome = Join-Path $uHome 'scoop\\apps\\temurin25-jdk\\current'; if (Test-Path $jdkHome) { Add-SandboxUserPath @((Join-Path $jdkHome 'bin')); [Environment]::SetEnvironmentVariable('JAVA_HOME', $jdkHome, 'User') }; Write-Output ('已完成安装: ' + ($pkgs -join ', '))"
+    },
+    {
       "id": "install-lightwan",
       "title": "下载并启动 LightWAN 安装器",
-      "subtitle": "自动下载至 C:\\Users\\cloudgame0\\Downloads\\LightWANSetup.exe（校验 PE 文件头）并拉起安装向导",
+      "subtitle": "自动下载至 C:\\Users\\cloudgame0\\Downloads\\LightWANSetup.exe（校验文件头）并拉起安装向导",
       "api": "ps-exec",
       "usePrelude": true,
       "timeoutMs": 300000,
       "tags": ["网络", "Downloads"],
-      "command": "$candidates = @(\"$env:ProgramFiles\\LightWAN\\LightWAN.exe\", \"${env:ProgramFiles(x86)}\\LightWAN\\LightWAN.exe\"); $exe = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1; if ($exe) { Start-GuiOrLauncher -FilePath $exe | Out-Null; Write-Output \"已检测到 LightWAN 并直接启动: $exe\" } else { $dl = Join-Path (Get-SandboxDownloadsDir) 'LightWANSetup.exe'; Invoke-RobustDownload -Urls @('https://www.lightwan.com.cn/download/windows') -DestPath $dl -ExpectedType 'EXE' -MinBytes 1048576 | Out-Null; Start-GuiOrLauncher -FilePath $dl | Out-Null; Write-Output \"安装包已就绪: $dl（如桌面未自动弹出向导，请直接在 Downloads 目录双击安装）\" }"
+      "command": "$candidates = @(\"$env:ProgramFiles\\LightWAN\\LightWAN.exe\", \"${env:ProgramFiles(x86)}\\LightWAN\\LightWAN.exe\"); $exe = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1; if ($exe) { Start-GuiOrLauncher -FilePath $exe | Out-Null; Write-Output \"已检测到 LightWAN 并直接启动: $exe\" } else { $dl = Join-Path (Get-SandboxDownloadsDir) 'LightWANSetup.exe'; Invoke-RobustDownload -Urls @('https://www.lightwan.com.cn/download/windows') -DestPath $dl -ExpectedType 'EXE' -MinBytes 1048576 | Out-Null; Start-GuiOrLauncher -FilePath $dl | Out-Null; Write-Output \"安装包已就绪: $dl（如未自动弹窗，请直接在 Downloads 目录双击安装）\" }"
     },
     {
       "id": "combo-lightwan-wezterm-nvim",
@@ -22,11 +47,11 @@
       "params": [
         {
           "key": "mirrorPrefix",
-          "label": "首选 GitHub 镜像源（失败自动轮询其余镜像）",
+          "label": "首选 GitHub 镜像源",
           "type": "select",
           "default": "https://ghfast.top/",
           "options": [
-            { "label": "ghfast.top（失败自动切 gh-proxy / ghproxy）", "value": "https://ghfast.top/" },
+            { "label": "ghfast.top（失败自动切备选镜像）", "value": "https://ghfast.top/" },
             { "label": "gh-proxy.com", "value": "https://gh-proxy.com/" },
             { "label": "ghproxy.net", "value": "https://ghproxy.net/" },
             { "label": "直连 GitHub", "value": "" }
@@ -37,26 +62,26 @@
     },
     {
       "id": "install-single-tool",
-      "title": "按需下载安装常用工具（存入 Downloads）",
-      "subtitle": "多镜像自动容灾下载至 C:\\Users\\cloudgame0\\Downloads 并执行安装与 PATH 配置",
+      "title": "按需独立直装工具（存入 Downloads）",
+      "subtitle": "免 Scoop 直接下载至 C:\\Users\\cloudgame0\\Downloads 并安装",
       "api": "ps-exec",
       "usePrelude": true,
       "timeoutMs": 600000,
-      "tags": ["软件安装", "Downloads"],
+      "tags": ["独立直装", "Downloads"],
       "params": [
         {
           "key": "appName",
-          "label": "选择要下载安装的软件",
+          "label": "选择软件",
           "type": "select",
           "default": "wezterm",
           "options": [
-            { "label": "LightWAN 网络客户端 (下载至 Downloads)", "value": "lightwan" },
-            { "label": "WezTerm 终端 (静默安装 + PowerShell 配置)", "value": "wezterm" },
-            { "label": "Neovim 编辑器 (MSI 静默安装 + PATH)", "value": "neovim" },
-            { "label": "Yazi 终端文件管理器 (解压即用 + PATH)", "value": "yazi" },
-            { "label": "NeoHtop 图形化进程监控", "value": "neohtop" },
-            { "label": "qutebrowser 极简键盘流浏览器", "value": "qutebrowser" },
-            { "label": "7-Zip 解压缩工具 (静默安装)", "value": "7zip" }
+            { "label": "LightWAN 网络客户端", "value": "lightwan" },
+            { "label": "WezTerm 终端", "value": "wezterm" },
+            { "label": "Neovim 编辑器", "value": "neovim" },
+            { "label": "Yazi 终端文件管理器", "value": "yazi" },
+            { "label": "NeoHtop 进程监控", "value": "neohtop" },
+            { "label": "qutebrowser 浏览器", "value": "qutebrowser" },
+            { "label": "7-Zip 解压缩工具", "value": "7zip" }
           ]
         },
         {
@@ -65,7 +90,7 @@
           "type": "select",
           "default": "https://ghfast.top/",
           "options": [
-            { "label": "ghfast.top（失败自动轮询备选镜像）", "value": "https://ghfast.top/" },
+            { "label": "ghfast.top", "value": "https://ghfast.top/" },
             { "label": "gh-proxy.com", "value": "https://gh-proxy.com/" },
             { "label": "ghproxy.net", "value": "https://ghproxy.net/" },
             { "label": "直连 GitHub", "value": "" }
@@ -76,12 +101,12 @@
     },
     {
       "id": "sandbox-env-overview",
-      "title": "检查当前沙箱常用软件就绪状态",
-      "subtitle": "一键盘点 Scoop、Scoop Python、Git、WezTerm、Windows Terminal、Neovim、Yazi、LightWAN 安装状态",
+      "title": "盘点当前沙箱全部工具与服务状态",
+      "subtitle": "一键检查 Scoop、四大软件桶、Python、JDK25、Ghidra、x64dbg、ImHex、SSHD、Tailscale 就绪情况",
       "api": "ps-exec",
       "usePrelude": true,
       "tags": ["状态", "盘点"],
-      "command": "$uHome = Get-SandboxUserHome; $scoopDir = Join-Path $uHome 'scoop'; $scoopPy = Join-Path $scoopDir 'apps\\python\\current\\python.exe'; $env:PATH = \"$(Join-Path $scoopDir 'shims');$env:PATH\"; $checks = [ordered]@{ 'UserHome' = $uHome; 'Downloads' = (Get-SandboxDownloadsDir); 'Scoop' = (Test-Path (Join-Path $scoopDir 'apps\\scoop\\current\\bin\\scoop.ps1')); 'ScoopPython' = (Test-Path $scoopPy); 'WindowsTerminal' = [bool](Get-Command wt.exe -ErrorAction SilentlyContinue); 'Git' = [bool](Get-Command git -ErrorAction SilentlyContinue); 'WezTerm' = (Test-Path \"$env:ProgramFiles\\WezTerm\\wezterm.exe\") -or [bool](Get-Command wezterm -ErrorAction SilentlyContinue); 'Neovim' = (Test-Path \"$env:ProgramFiles\\Neovim\\bin\\nvim.exe\") -or [bool](Get-Command nvim -ErrorAction SilentlyContinue); 'Yazi' = [bool](Get-Command yazi -ErrorAction SilentlyContinue) -or (Test-Path (Join-Path $uHome 'Tools\\yazi')); 'LightWAN' = (Test-Path \"$env:ProgramFiles\\LightWAN\\LightWAN.exe\") -or (Test-Path \"${env:ProgramFiles(x86)}\\LightWAN\\LightWAN.exe\") }; $checks.GetEnumerator() | ForEach-Object { [PSCustomObject]@{ Item = $_.Key; Status = $_.Value } } | Format-Table -AutoSize | Out-String"
+      "command": "$uHome = Get-SandboxUserHome; $scoopDir = Join-Path $uHome 'scoop'; $appsDir = Join-Path $scoopDir 'apps'; $env:PATH = \"$(Join-Path $scoopDir 'shims');$env:PATH\"; $checks = [ordered]@{ 'Downloads' = (Get-SandboxDownloadsDir); 'wb_CLI' = (Test-Path (Join-Path (Get-SandboxDownloadsDir) 'wb.ps1')); 'Scoop' = (Test-Path (Join-Path $appsDir 'scoop\\current\\bin\\scoop.ps1')); 'ScoopPython' = (Test-Path (Join-Path $appsDir 'python\\current\\python.exe')); 'TemurinJDK25' = (Test-Path (Join-Path $appsDir 'temurin25-jdk\\current\\bin\\java.exe')); 'Ghidra' = (Test-Path (Join-Path $appsDir 'ghidra\\current')); 'x64dbg' = (Test-Path (Join-Path $appsDir 'x64dbg\\current')); 'ImHex' = (Test-Path (Join-Path $appsDir 'imhex\\current')); 'SSHD_Service' = [string]((Get-Service sshd -ErrorAction SilentlyContinue).Status); 'Tailscale_Svc' = [string]((Get-Service Tailscale -ErrorAction SilentlyContinue).Status) }; $checks.GetEnumerator() | ForEach-Object { [PSCustomObject]@{ Component = $_.Key; Status = if ($_.Value) { $_.Value } else { '-' } } } | Format-Table -AutoSize | Out-String"
     }
   ]
 }

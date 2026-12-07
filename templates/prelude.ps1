@@ -226,3 +226,44 @@ function Ensure-ScoopChinaReady([string]$PreferredMirror = 'https://ghfast.top/'
     Add-SandboxUserPath @($scoopShims)
     return $scoopPs1
 }
+
+function Invoke-ElevatedBlock([string]$ScriptContent) {
+    $tmpPs1 = Join-Path $env:TEMP ("wb-elevated-" + [Guid]::NewGuid().ToString('N').Substring(0, 8) + ".ps1")
+    Set-Content -LiteralPath $tmpPs1 -Value $ScriptContent -Encoding UTF8
+    try {
+        $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+        if ($isAdmin) {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tmpPs1 2>&1 | Out-String | Write-Output
+        } else {
+            $uHome = Get-SandboxUserHome
+            $sudoPs1 = Join-Path $uHome 'scoop\apps\sudo\current\sudo.ps1'
+            if (Test-Path -LiteralPath $sudoPs1) {
+                & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sudoPs1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tmpPs1 2>&1 | Out-String | Write-Output
+            } else {
+                $p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$tmpPs1 -Verb RunAs -Wait -PassThru
+                if ($p.ExitCode -ne 0) { throw "提权任务退出码异常: $($p.ExitCode)" }
+            }
+        }
+    } finally {
+        Remove-Item -LiteralPath $tmpPs1 -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Ensure-ScoopBucketsReady([string[]]$BucketNames = @('main','extras','versions','java'), [string]$PreferredMirror = 'https://ghfast.top/') {
+    $scoopPs1 = Ensure-ScoopChinaReady -PreferredMirror $PreferredMirror -EnableGhProxy ([bool]$PreferredMirror)
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        & $scoopPs1 install --no-update-scoop 7zip git 2>&1 | Out-String | Write-Output
+    }
+    $existing = (& $scoopPs1 bucket list | Out-String)
+    foreach ($rawName in $BucketNames) {
+        $name = if ($rawName.ToLowerInvariant() -eq 'version') { 'versions' } else { $rawName.ToLowerInvariant() }
+        if ($existing -notmatch ("(?m)^\s*" + [regex]::Escape($name) + "\b")) {
+            $njuUrl = "https://mirror.nju.edu.cn/git/scoop-$name.git"
+            Write-Output ">>> 添加软件桶 [$name] -> $njuUrl"
+            & $scoopPs1 bucket add $name $njuUrl 2>&1 | Out-String | Write-Output
+        } else {
+            Write-Output "[已存在] 软件桶: $name"
+        }
+    }
+    return $scoopPs1
+}

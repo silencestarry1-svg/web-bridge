@@ -1,34 +1,37 @@
 {
-  "version": "2.3.0",
-  "updatedAt": "2026-12-06",
+  "version": "2.4.0",
+  "updatedAt": "2026-12-07",
   "prelude": "./prelude.ps1",
+  "assets": {
+    "wbScript": "../scripts/wb.ps1"
+  },
   "groups": [
     {
       "id": "sandbox-quick",
       "name": "沙箱高频速启",
       "icon": "🚀",
-      "description": "打开商店安装终端、打开 Outlook、运行 CloudGameBundle 组件脚本与下载目录查看",
+      "description": "一键写入本地 wb 终端脚本、安装 Windows Terminal、打开 Outlook、运行组件脚本",
       "file": "./sandbox-quick.json"
     },
     {
       "id": "python-scoop",
-      "name": "Scoop & Python 复现",
+      "name": "Scoop & 环境复现",
       "icon": "🐍",
-      "description": "多镜像离线包安装 Scoop 与 Python、一键导出满意环境配置、新沙箱一键完整复现",
+      "description": "添加 extras/versions/java 南大桶、全新安装 Scoop Python、一键导出与复现环境",
       "file": "./python-scoop.json"
     },
     {
       "id": "china-apps",
-      "name": "国内独立直装",
-      "icon": "📦",
-      "description": "安装包统一保存至 C:\\Users\\cloudgame0\\Downloads，多镜像自动容灾校验下载",
+      "name": "软件直装 & 逆向套件",
+      "icon": "🔬",
+      "description": "Ghidra / x64dbg / ImHex / JDK25 一键部署，及 LightWAN / WezTerm / Neovim 国内直装",
       "file": "./china-apps.json"
     },
     {
       "id": "ssh-setup",
-      "name": "SSH 服务配置",
-      "icon": "🔐",
-      "description": "通过 Scoop 快速配置 OpenSSH 服务与密钥对",
+      "name": "SSHD & Tailscale 组网",
+      "icon": "🌐",
+      "description": "一键配置 OpenSSH (sshd) 免密服务与 Tailscale (tailscaled) 异地组网",
       "file": "./ssh-setup.json"
     }
   ]

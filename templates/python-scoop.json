@@ -3,12 +3,12 @@
   "templates": [
     {
       "id": "scoop-china-bootstrap",
-      "title": "一键安装 Scoop + 全新 Python 环境（防空目录离线包版）",
-      "subtitle": "自动清理残留空目录、多镜像预下载校验 Scoop 核心 ZIP 离线包安装，挂载南大镜像桶并新装最新版 Python",
+      "title": "一键安装 Scoop + 四大桶 + 全新 Python",
+      "subtitle": "防空目录离线包机制部署 Scoop，自动挂载南大 main / extras / versions / java 四大桶并新装最新版 Python",
       "api": "ps-exec",
       "usePrelude": true,
       "timeoutMs": 600000,
-      "tags": ["Scoop", "Python", "已修复空目录"],
+      "tags": ["Scoop", "Python", "四大桶"],
       "params": [
         {
           "key": "mirrorPrefix",
@@ -22,7 +22,25 @@
           ]
         }
       ],
-      "command": "$scoopPs1 = Ensure-ScoopChinaReady -PreferredMirror {{ps:mirrorPrefix}} -EnableGhProxy $true; $uHome = Get-SandboxUserHome; $scoopDir = Join-Path $uHome 'scoop'; & $scoopPs1 install --no-update-scoop 7zip git python 2>&1 | Out-String | Write-Output; $buckets = (& $scoopPs1 bucket list | Out-String); if ($buckets -notmatch 'extras') { & $scoopPs1 bucket add extras 'https://mirror.nju.edu.cn/git/scoop-extras.git' 2>&1 | Out-String | Write-Output }; $pyCurrent = Join-Path $scoopDir 'apps\\python\\current'; $pyExe = Join-Path $pyCurrent 'python.exe'; if (Test-Path $pyExe) { Add-SandboxUserPath @($pyCurrent, (Join-Path $pyCurrent 'Scripts')); & $pyExe -m pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple | Out-Null; Write-Output ('Scoop Python 就绪: ' + (& $pyExe --version 2>&1)) }"
+      "command": "$scoopPs1 = Ensure-ScoopBucketsReady -BucketNames @('main','extras','versions','java') -PreferredMirror {{ps:mirrorPrefix}}; $uHome = Get-SandboxUserHome; $scoopDir = Join-Path $uHome 'scoop'; & $scoopPs1 install --no-update-scoop 7zip dark sudo git python 2>&1 | Out-String | Write-Output; $pyCurrent = Join-Path $scoopDir 'apps\\python\\current'; $pyExe = Join-Path $pyCurrent 'python.exe'; if (Test-Path $pyExe) { Add-SandboxUserPath @($pyCurrent, (Join-Path $pyCurrent 'Scripts')); & $pyExe -m pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple | Out-Null; Write-Output ('Scoop Python 就绪: ' + (& $pyExe --version 2>&1)) }"
+    },
+    {
+      "id": "scoop-add-buckets",
+      "title": "🪣 一键添加 Scoop 软件桶 (extras / versions / java)",
+      "subtitle": "自动使用南京大学开源镜像添加指定软件桶（支持将 version 自动识别为官方 versions 桶）",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "timeoutMs": 300000,
+      "tags": ["Scoop", "Buckets"],
+      "params": [
+        {
+          "key": "buckets",
+          "label": "要添加的软件桶（空格分隔）",
+          "type": "text",
+          "default": "extras versions java"
+        }
+      ],
+      "command": "$names = @({{ps:buckets}}.Trim() -split '\\s+' | Where-Object { $_ }); $scoopPs1 = Ensure-ScoopBucketsReady -BucketNames $names; & $scoopPs1 bucket list 2>&1 | Out-String"
     },
     {
       "id": "env-export-snapshot",
@@ -86,7 +104,7 @@
           ]
         }
       ],
-      "command": "$mode = {{ps:sourceMode}}; $inline = {{ps:inlineJson}}.Trim(); $m = {{ps:mirrorPrefix}}; if ($mode -eq 'inline') { if (-not $inline) { throw '请先粘贴快照 JSON，或切换为在线拉取模式' }; $snap = $inline | ConvertFrom-Json } else { $snapPath = Join-Path (Get-SandboxDownloadsDir) 'scoopfile-latest.json'; Remove-Item -LiteralPath $snapPath -Force -ErrorAction SilentlyContinue; $snapUrls = (Expand-GitHubMirrorUrls 'https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/config/scoopfile.json' $m) + @('https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/config/scoopfile.json'); Invoke-RobustDownload -Urls $snapUrls -DestPath $snapPath -ExpectedType 'TEXT' -MinBytes 50 | Out-Null; $snap = (Get-Content -LiteralPath $snapPath -Raw -Encoding UTF8) | ConvertFrom-Json }; $scoopPs1 = Ensure-ScoopChinaReady -PreferredMirror $m -EnableGhProxy $true; $uHome = Get-SandboxUserHome; $scoopDir = Join-Path $uHome 'scoop'; & $scoopPs1 install --no-update-scoop 7zip git 2>&1 | Out-String | Write-Output; $existingBuckets = (& $scoopPs1 bucket list | Out-String); $njuNames = @('main','extras','versions','java','nonportable'); foreach ($b in $snap.buckets) { $bn = [string]$b.Name; if ($bn -and ($existingBuckets -notmatch ('(?m)^\\s*' + [regex]::Escape($bn) + '\\b'))) { $bSrc = if ($njuNames -contains $bn.ToLower()) { \"https://mirror.nju.edu.cn/git/scoop-$($bn.ToLower()).git\" } else { [string]$b.Source }; & $scoopPs1 bucket add $bn $bSrc 2>&1 | Out-String | Write-Output } }; $appTargets = @($snap.apps | ForEach-Object { if ($_.Source -and ($_.Source -notmatch '^https?:')) { \"$($_.Source)/$($_.Name)\" } else { [string]$_.Name } } | Where-Object { $_ }); if ($appTargets.Count -gt 0) { & $scoopPs1 install --no-update-scoop @appTargets 2>&1 | Out-String | Write-Output }; $pyCurrent = Join-Path $scoopDir 'apps\\python\\current'; $pyExe = Join-Path $pyCurrent 'python.exe'; if (Test-Path $pyExe) { Add-SandboxUserPath @($pyCurrent, (Join-Path $pyCurrent 'Scripts')); & $pyExe -m pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple | Out-Null; if ($snap.pipPackages -and $snap.pipPackages.Count -gt 0) { $pips = @($snap.pipPackages | ForEach-Object { [string]$_ } | Where-Object { $_ }); & $pyExe -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple @pips 2>&1 | Out-String | Write-Output } }; if ($appTargets -match 'wezterm') { Set-Content -LiteralPath (Join-Path $uHome '.wezterm.lua') -Value \"return {`n  default_prog = { 'powershell.exe', '-NoLogo' },`n}`n\" -Encoding UTF8 }; Write-Output '=== 满意环境一键复现全部完成 ==='; & $scoopPs1 list 2>&1 | Out-String"
+      "command": "$mode = {{ps:sourceMode}}; $inline = {{ps:inlineJson}}.Trim(); $m = {{ps:mirrorPrefix}}; if ($mode -eq 'inline') { if (-not $inline) { throw '请先粘贴快照 JSON，或切换为在线拉取模式' }; $snap = $inline | ConvertFrom-Json } else { $snapPath = Join-Path (Get-SandboxDownloadsDir) 'scoopfile-latest.json'; Remove-Item -LiteralPath $snapPath -Force -ErrorAction SilentlyContinue; $snapUrls = (Expand-GitHubMirrorUrls 'https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/config/scoopfile.json' $m) + @('https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/config/scoopfile.json'); Invoke-RobustDownload -Urls $snapUrls -DestPath $snapPath -ExpectedType 'TEXT' -MinBytes 50 | Out-Null; $snap = (Get-Content -LiteralPath $snapPath -Raw -Encoding UTF8) | ConvertFrom-Json }; $bNames = @($snap.buckets | ForEach-Object { [string]$_.Name } | Where-Object { $_ }); $scoopPs1 = Ensure-ScoopBucketsReady -BucketNames $bNames -PreferredMirror $m; $uHome = Get-SandboxUserHome; $scoopDir = Join-Path $uHome 'scoop'; $appTargets = @($snap.apps | ForEach-Object { if ($_.Source -and ($_.Source -notmatch '^https?:')) { \"$($_.Source)/$($_.Name)\" } else { [string]$_.Name } } | Where-Object { $_ }); if ($appTargets.Count -gt 0) { & $scoopPs1 install --no-update-scoop @appTargets 2>&1 | Out-String | Write-Output }; $pyCurrent = Join-Path $scoopDir 'apps\\python\\current'; $pyExe = Join-Path $pyCurrent 'python.exe'; if (Test-Path $pyExe) { Add-SandboxUserPath @($pyCurrent, (Join-Path $pyCurrent 'Scripts')); & $pyExe -m pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple | Out-Null; if ($snap.pipPackages -and $snap.pipPackages.Count -gt 0) { $pips = @($snap.pipPackages | ForEach-Object { [string]$_ } | Where-Object { $_ }); & $pyExe -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple @pips 2>&1 | Out-String | Write-Output } }; if ($appTargets -match 'wezterm') { Set-Content -LiteralPath (Join-Path $uHome '.wezterm.lua') -Value \"return {`n  default_prog = { 'powershell.exe', '-NoLogo' },`n}`n\" -Encoding UTF8 }; Write-Output '=== 满意环境一键复现全部完成 ==='; & $scoopPs1 list 2>&1 | Out-String"
     },
     {
       "id": "scoop-python-run",
@@ -134,7 +152,7 @@
     },
     {
       "id": "scoop-batch-install",
-      "title": "Scoop 按需增装开发工具",
+      "title": "Scoop 按需增装任意包",
       "subtitle": "随时补充安装任意 Scoop 软件（自动走注入的国内镜像通道）",
       "api": "ps-exec",
       "usePrelude": true,

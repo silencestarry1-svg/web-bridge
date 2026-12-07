@@ -7,10 +7,19 @@
     {
       "Name": "extras",
       "Source": "https://mirror.nju.edu.cn/git/scoop-extras.git"
+    },
+    {
+      "Name": "versions",
+      "Source": "https://mirror.nju.edu.cn/git/scoop-versions.git"
+    },
+    {
+      "Name": "java",
+      "Source": "https://mirror.nju.edu.cn/git/scoop-java.git"
     }
   ],
   "apps": [
     { "Name": "7zip", "Source": "main" },
+    { "Name": "dark", "Source": "main" },
     { "Name": "git", "Source": "main" },
     { "Name": "sudo", "Source": "main" },
     { "Name": "python", "Source": "main" },

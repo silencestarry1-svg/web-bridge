@@ -4,7 +4,7 @@
     {
       "id": "sshd-enable-service",
       "title": "🔐 一键安装并配置 OpenSSH (sshd)",
-      "subtitle": "安装 Scoop openssh、提权注册启动 sshd、放行 22 端口、写公钥",
+      "subtitle": "安装 Scoop openssh、提权注册启动 sshd、放行 22 端口、写公钥（已预置两台机器的公钥）",
       "api": "ps-exec",
       "usePrelude": true,
       "timeoutMs": 600000,
@@ -13,14 +13,42 @@
       "params": [
         {
           "key": "pubKeys",
-          "label": "授权公钥（每行一条，支持中文注释）",
+          "label": "授权公钥（每行一条）",
           "type": "textarea",
-          "rows": 3,
-          "default": "",
+          "rows": 4,
+          "default": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFdxBu5vEIuiuMXD4f7IbFbT2ADGfayvqOc+K1iVDzfv win11-yx4cvs9he\\administrator@TOC-2022-TEST1\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKd370g2q1qL9XIw7UWrNcpiqlloi1zlw5H1y5Yfsbyt sky@DESKTOP-0A0V7FI",
           "placeholder": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
         }
       ],
       "command": "$f=Join-Path (Get-SandboxDownloadsDir) 'wb.ps1';iwr '{{url:scripts/wb.ps1}}' -OutFile $f -UseBasicParsing;$x=Get-Content -LiteralPath $f -Raw -Encoding UTF8;[IO.File]::WriteAllText($f,$x,(New-Object Text.UTF8Encoding($true)));& powershell -NoProfile -ExecutionPolicy Bypass -File $f -Action sshd -PubKey {{b64:pubKeys}} 2>&1|Out-String"
+    },
+    {
+      "id": "ssh-config-write",
+      "title": "📝 写入 ~/.ssh/config",
+      "subtitle": "覆盖写入客户端 config（自动备份旧文件、UTF-8 无 BOM），默认已含 flyjp",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "tags": ["SSH", "config"],
+      "params": [
+        {
+          "key": "config",
+          "label": ".ssh/config 内容",
+          "type": "textarea",
+          "rows": 8,
+          "default": "Host flyjp\n    HostName 20.89.120.152\n    Port 22\n    User azureuser\n    IdentityFile ~/.ssh/id_ed25519\n    IdentitiesOnly yes\n",
+          "placeholder": "Host name\n    HostName 1.2.3.4\n    User user\n    IdentityFile ~/.ssh/id_ed25519"
+        }
+      ],
+      "command": "$c={{b64:config}};$d=Join-Path (Get-SandboxUserHome) '.ssh';New-Item -ItemType Directory -Force -Path $d|Out-Null;$f=Join-Path $d 'config';if(Test-Path -LiteralPath $f){$b=$f+'.bak-'+(Get-Date -Format 'yyyyMMdd-HHmmss');Copy-Item -LiteralPath $f -Destination $b -Force;'backup: '+$b};[IO.File]::WriteAllText($f,$c.TrimEnd()+\"`r`n\",(New-Object Text.UTF8Encoding($false)));'written: '+$f;'--- hosts ---';(Select-String -LiteralPath $f -Pattern '^\\s*Host\\s+'|ForEach-Object{$_.Line.Trim()}) -join \"`n\""
+    },
+    {
+      "id": "ssh-config-view",
+      "title": "🔎 查看 .ssh 配置与已授权公钥",
+      "subtitle": "输出 ~/.ssh/config 全文，并统计两处 authorized_keys 里的公钥条数",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "tags": ["SSH", "config"],
+      "command": "$h=Get-SandboxUserHome;$f=Join-Path $h '.ssh\\config';'--- ~/.ssh/config ---';if(Test-Path -LiteralPath $f){Get-Content -LiteralPath $f -Raw}else{'(not found)'};'--- authorized keys ---';foreach($p in @((Join-Path $h '.ssh\\authorized_keys'),(Join-Path $env:ProgramData 'ssh\\administrators_authorized_keys'))){if(Test-Path -LiteralPath $p){$n=@(Get-Content -LiteralPath $p|Where-Object{$_.Trim() -and -not $_.TrimStart().StartsWith('#')}).Count;('{0} : {1} key(s)' -f $p,$n)}else{('{0} : missing' -f $p)}}"
     },
     {
       "id": "ssh-service-status",

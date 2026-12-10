@@ -21,7 +21,7 @@
       "id": "ssh-setup",
       "name": "SSHD 远程登录",
       "icon": "🔐",
-      "description": "OpenSSH (sshd) 服务注册与公钥配置、状态检查、密钥生成",
+      "description": "OpenSSH (sshd) 服务注册与公钥授权、~/.ssh/config 写入与查看、状态检查、密钥生成",
       "file": "./ssh-setup.json"
     },
     {

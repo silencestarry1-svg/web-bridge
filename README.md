@@ -35,6 +35,18 @@ https://webmaker.app/create/?layout=full&settings=autoPreview%3Atrue&html=%3Cmet
 ### 2. GitHub Pages 顶层独立页（开启仓库 Settings → Pages → `main` / `root` 后可用）
 `https://silencestarry1-svg.github.io/web-bridge/`
 
+### 3. `@latest` 直连模块入口（推荐，绕开 CDN 包索引延迟）
+
+`data.jsdelivr.com` 的包索引刷新有延迟（可长达数小时），上面第 1 条链接靠索引解析版本，
+延迟期间会一直加载旧提交。这条链接直接以 `@latest` 拉 `src/main.js`（模块相对路径自动解析
+`@latest` 为根），跳过 `boot.js` 与索引，**新 tag 一推就生效**：
+
+```text
+https://webmaker.app/create/?layout=full&settings=autoPreview%3Atrue&html=%3Cmeta%20charset%3D%22utf-8%22%3E%3Cmeta%20name%3D%22viewport%22%20content%3D%22width%3Ddevice-width%2Cinitial-scale%3D1%22%3E%3Clink%20rel%3D%22stylesheet%22%20href%3D%22https%3A%2F%2Ftestingcf.jsdelivr.net%2Fgh%2Fsilencestarry1-svg%2Fweb-bridge%40latest%2Fstyles%2Fworkbench.css%22%3E%3Cdiv%20id%3D%22app%22%3ELoading...%3C%2Fdiv%3E&js=var%20s%3Ddocument.createElement(%22script%22)%3Bs.type%3D%22module%22%3Bs.src%3D%22https%3A%2F%2Ftestingcf.jsdelivr.net%2Fgh%2Fsilencestarry1-svg%2Fweb-bridge%40latest%2Fsrc%2Fmain.js%22%3Bs.onerror%3Dfunction()%7Bdocument.getElementById(%22app%22).textContent%3D%22main.js%20load%20failed%22%7D%3Bdocument.head.appendChild(s)%3B
+```
+
+判断当前跑的是哪一版：看右上角 `📦` 徽标。走这条链接会显示 `Direct Module`。
+
 ---
 
 ## 三、如何新增模板与接口

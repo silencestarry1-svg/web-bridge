@@ -13,12 +13,36 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Create incremental semver tag for data.jsdelivr.com China lookup
         run: |
-          TAG="v2.1.${GITHUB_RUN_NUMBER}"
+          set -e
+          # data.jsdelivr.com/v1/package/gh/... exposes versions[] sorted by semver
+          # descending, and src/boot.js resolves the newest commit through versions[0].
+          # Bumping the run number under a fixed "v2.1.x" line stops working as soon as
+          # a higher tag exists (v2.4.0 outranks v2.1.99), which pins China-side users
+          # to an old commit. Always bump the highest existing tag instead.
+          LATEST=$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | sort -V | tail -n 1)
+          if [ -z "$LATEST" ]; then
+            LATEST="v2.5.0"
+          fi
+          BASE="${LATEST#v}"
+          MAJOR=$(echo "$BASE" | cut -d. -f1)
+          MINOR=$(echo "$BASE" | cut -d. -f2)
+          PATCH=$(echo "$BASE" | cut -d. -f3)
+          TAG="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "$TAG already exists, nothing to do"
+            exit 0
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git tag "$TAG"
           git push origin "$TAG"
-          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@main/bridge-mini.js" || true
-          curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@main/src/boot.js" || true
+
+          for f in bridge-mini.js src/boot.js templates/manifest.json templates/prelude.ps1; do
+            curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@main/$f" || true
+          done

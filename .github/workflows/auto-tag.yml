@@ -15,7 +15,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
       - name: Create incremental semver tag for data.jsdelivr.com China lookup
+        id: bump
         run: |
           set -e
           # data.jsdelivr.com/v1/package/gh/... exposes versions[] sorted by semver
@@ -34,6 +36,7 @@ jobs:
           TAG="v${MAJOR}.${MINOR}.$((PATCH + 1))"
 
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "$TAG already exists, nothing to do"
             exit 0
           fi
@@ -42,7 +45,40 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git tag "$TAG"
           git push origin "$TAG"
+          echo "exists=false" >> "$GITHUB_OUTPUT"
+          echo "prev=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-          for f in bridge-mini.js src/boot.js templates/manifest.json templates/prelude.ps1; do
-            curl -fsSL "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@main/$f" || true
+      # jsDelivr caches every file for up to 12h, per ref. Purging a fixed list only
+      # covered manifest.json/prelude.ps1 and only the @main ref, so edits to a
+      # template pack stayed invisible through the @latest entry for hours and users
+      # reported "the new card is not there". Purge whatever changed, on both refs.
+      - name: Purge jsDelivr cache for changed files
+        if: steps.bump.outputs.exists == 'false'
+        run: |
+          set -e
+          PREV="${{ steps.bump.outputs.prev }}"
+          CHANGED=""
+          if [ -n "$PREV" ] && git rev-parse -q --verify "refs/tags/$PREV" >/dev/null; then
+            CHANGED=$(git diff --name-only "$PREV" HEAD || true)
+          fi
+          if [ -z "$CHANGED" ]; then
+            # No previous tag (or an empty diff): fall back to everything the app loads.
+            CHANGED=$(git ls-files 'templates/*.json' 'templates/*.ps1' 'src/*.js' 'src/**/*.js' 'styles/*.css' '*.html' 'bridge-mini.js')
+          fi
+
+          echo "purge candidates:"; echo "$CHANGED"
+
+          purged=0
+          for f in $CHANGED; do
+            case "$f" in
+              templates/*|src/*|styles/*|*.html|bridge-mini.js) ;;
+              *) continue ;;
+            esac
+            for ref in main latest "${{ steps.bump.outputs.tag }}"; do
+              if curl -fsSL --max-time 20 "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@${ref}/${f}" >/dev/null; then
+                purged=$((purged + 1))
+              fi
+            done
           done
+          echo "purged $purged cache entries"

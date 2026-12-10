@@ -41,3 +41,32 @@ https://webmaker.app/create/?layout=full&settings=autoPreview%3Atrue&html=%3Cmet
 - **只改模板**：直接编辑 `templates/*.json` 提交即可（或在网页内点击 **「＋ 新建模板」** 调通后点 **「⇄ 导出/导入模板 JSON」** 复制回仓库）。支持 `{{ps:变量}}` 自动单引号安全转义与 `{{num:变量}}` 数值校验。
 - **保存满意环境母版**：点击网页内的 **「📤 导出当前满意环境配置」**，将输出的 JSON 覆盖粘贴至 `config/scoopfile.json` 提交，后续新开沙箱点击 **「⚡ 一键复现满意环境」** 即可全自动还原。
 - **只改接口**：在 `config/endpoints.json` 中增改环境地址或 `apis` 映射，前端自动渲染下拉选项。
+
+---
+
+## 四、命令契约（v2.5.0 起强制）
+
+v2.4.0 把 12.5 KB 的 `templates/prelude.ps1` 和 34 KB 的 `wb.ps1` base64 直接拼进了每条命令，
+导致大量模板在沙箱侧执行失败。v2.5.0 起改为「下载一次 + dot-source」，并把规则写进编译器：
+
+| 规则 | 原因 | 违反时 |
+| --- | --- | --- |
+| 命令内不得有非 ASCII 字符（含 BOM、中文、全角标点） | 59997 把 body 交给 PowerShell 的 `-Command`；首字符为 U+FEFF 时第一条语句会变成未知命令 `?$ErrorActionPreference`；中文会按 ANSI/GBK 解码成乱码 | 编译期抛错，报出出错片段 |
+| 单条命令 ≤ 7000 字符 | Windows 命令行经 `cmd.exe` 只有 8191 字符预算 | 编译期抛错，提示改用下载脚本 |
+| 不再内联大段内容 | 同上，内联 34 KB base64 必然截断 | `{{b64asset}}` 超过 1500 字符直接拒绝 |
+
+可用占位符：
+
+- `{{ps:key}}` 单引号安全转义（路径、枚举值）
+- `{{num:key}}` 数值校验
+- `{{b64:key}}` 把中文等非 ASCII 输入按 UTF-8 base64 传输，命令体保持纯 ASCII（用于公钥、剪贴板文本）
+- `{{url:scripts/wb.ps1}}` 解析为当前 CDN 版本的绝对地址，让沙箱侧自己下载
+- `usePrelude: true` 只注入约 290 字符的引导头（缓存到 `~/Downloads/wb-prelude.ps1` 后 dot-source），不再内联 prelude
+
+提交前跑一次校验：
+
+```bash
+node scripts/check-commands.mjs
+```
+
+它会检查 ASCII、长度、占位符残留、重复 id、prelude 编码，并打印每条命令的编译后长度。

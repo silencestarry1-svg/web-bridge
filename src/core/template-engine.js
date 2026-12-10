@@ -3,12 +3,47 @@
  *
  * Loads modular JSON template packs (`templates/manifest.json` -> `templates/*.json`),
  * merges user-created local templates, validates parameter forms, and safely compiles
- * PowerShell / CMD command strings (`{{ps:var}}`, `{{num:var}}`, `{{var}}`).
+ * PowerShell / CMD command strings (`{{ps:var}}`, `{{num:var}}`, `{{b64:var}}`, `{{url:path}}`).
+ *
+ * HARD RULES enforced at compile time (these exist because of real sandbox failures):
+ * 1. No BOM / no non-ASCII inside a compiled command. The 59997 exec endpoint hands the
+ *    body to `powershell -Command`, which does NOT strip a leading U+FEFF: the first
+ *    statement becomes the unknown token `?$ErrorActionPreference` and the call reports
+ *    failure. Chinese text inside the body is also mangled whenever the service decodes
+ *    the body as ANSI/GBK instead of UTF-8.
+ * 2. No giant inline payloads. The prelude (12.5 KB) and wb.ps1 base64 (34 KB) used to be
+ *    concatenated into every command, blowing past the Windows command line budget
+ *    (8191 chars through cmd.exe). They are downloaded once and dot-sourced instead.
  */
+
+let cachedPreludeUrl = "";
+let cachedBaseRoot = "";
+let cachedAssets = {};
+
+/** Windows command line is 8191 chars via cmd.exe; keep a safety margin. */
+export const MAX_COMMAND_LENGTH = 7000;
+
+/** Where the shared helper prelude is cached on the sandbox machine. */
+const PRELUDE_CACHE_PATH = "$env:USERPROFILE\\Downloads\\wb-prelude.ps1";
 
 export function escapePowerShellSingleQuoted(value) {
   const str = String(value ?? "");
   return "'" + str.replace(/'/g, "''") + "'";
+}
+
+function encodeUtf8Base64(str) {
+  const bytes = new TextEncoder().encode(String(str ?? ""));
+  let bin = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(bin);
+}
+
+/** True when the string is pure ASCII (no BOM, no CJK, no smart quotes). */
+export function isAsciiOnly(text) {
+  return !/[^\x00-\x7F]/.test(String(text ?? ""));
 }
 
 export function getDefaultParamsForTemplate(template, savedValues = {}) {
@@ -33,20 +68,23 @@ export function getDefaultParamsForTemplate(template, savedValues = {}) {
   return values;
 }
 
-let cachedPreludeText = "";
-let cachedAssets = {};
-
-function encodeUtf8Base64(str) {
-  const bytes = new TextEncoder().encode(String(str ?? ""));
-  let bin = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(bin);
+/**
+ * Short ASCII preamble that makes sure the shared helper prelude exists locally,
+ * then dot-sources it. ~250 chars instead of the old 12.5 KB inline dump.
+ */
+export function buildPreludePreamble() {
+  if (!cachedPreludeUrl) return "";
+  const url = cachedPreludeUrl;
+  return (
+    "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;" +
+    '$P="' + PRELUDE_CACHE_PATH + '";' +
+    "if(!(Test-Path -LiteralPath $P)){iwr '" + url + "' -OutFile $P -UseBasicParsing};" +
+    "if(!(Test-Path -LiteralPath $P)){throw 'prelude unavailable: " + url + "'};" +
+    ". $P;"
+  );
 }
 
-export function compileTemplateCommand(template, rawValues = {}, { includePrelude = false } = {}) {
+export function compileTemplateCommand(template, rawValues = {}, { includePrelude = true } = {}) {
   const params = Array.isArray(template.params) ? template.params : [];
   const paramMap = new Map(params.map((p) => [p.key, p]));
   const values = getDefaultParamsForTemplate(template, rawValues);
@@ -77,20 +115,38 @@ export function compileTemplateCommand(template, rawValues = {}, { includePrelud
     }
   }
 
-  const rawCommand = String(template.command || "");
+  const rawCommand = String(template.command || "").replace(/^\uFEFF/, "");
 
-  // Interpolate {{b64asset:name}} and {{mode:key}} / {{key}}
-  const withAssets = rawCommand.replace(/\{\{\s*b64asset\s*:\s*([a-zA-Z0-9_-]+)\s*\}\}/g, (_, assetKey) => {
+  // 1) {{url:relative/path}} -> absolute CDN URL resolved against the loaded asset root
+  const withUrls = rawCommand.replace(/\{\{\s*url\s*:\s*([^}]+?)\s*\}\}/g, (_, relPath) => {
+    if (!cachedBaseRoot) {
+      throw new Error("资源根地址尚未初始化，无法解析 {{url:" + relPath + "}}");
+    }
+    return new URL(String(relPath).trim(), cachedBaseRoot).toString();
+  });
+
+  // 2) {{b64:key}} -> UTF-8 base64 decoded inside PowerShell, so CJK input stays ASCII on the wire
+  const withB64 = withUrls.replace(/\{\{\s*b64\s*:\s*([a-zA-Z0-9_-]+)\s*\}\}/g, (_, key) => {
+    const val = values[key] !== undefined ? values[key] : "";
+    return "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encodeUtf8Base64(val) + "'))";
+  });
+
+  // 3) {{b64asset:name}} -> small embedded assets only (kept for backward compatibility)
+  const withAssets = withB64.replace(/\{\{\s*b64asset\s*:\s*([a-zA-Z0-9_-]+)\s*\}\}/g, (_, assetKey) => {
     const assetContent = cachedAssets[assetKey];
     if (!assetContent) {
-      return "''";
+      throw new Error("未找到内嵌资源: " + assetKey);
     }
-    if (!includePrelude) {
-      return `'<Base64 Asset: ${assetKey} (${assetContent.length} chars)>'`;
+    if (assetContent.length > 1500) {
+      throw new Error(
+        "内嵌资源过大 (" + assetContent.length + " 字符): " + assetKey +
+        "，请改用 {{url:scripts/xxx}} 让沙箱侧下载，避免命令超长"
+      );
     }
     return "'" + encodeUtf8Base64(assetContent) + "'";
   });
 
+  // 4) {{ps:key}} / {{num:key}} / {{raw:key}} / {{key}}
   const compiled = withAssets.replace(/\{\{\s*(?:(ps|num|raw)\s*:\s*)?([a-zA-Z0-9_-]+)\s*\}\}/g, (_, mode, key) => {
     const paramDef = paramMap.get(key);
     const val = values[key] !== undefined ? values[key] : "";
@@ -112,10 +168,38 @@ export function compileTemplateCommand(template, rawValues = {}, { includePrelud
     return String(val ?? "");
   });
 
-  if (includePrelude && template.usePrelude && cachedPreludeText) {
-    return cachedPreludeText + "\n\n# === Template Command ===\n" + compiled;
+  const finalCommand = template.usePrelude && includePrelude
+    ? buildPreludePreamble() + compiled
+    : compiled;
+
+  assertCommandExecutable(template, finalCommand);
+  return finalCommand;
+}
+
+/**
+ * Rejects payloads that cannot survive the sandbox exec path, with an actionable message
+ * instead of a silent `CommandNotFoundException` on the machine.
+ */
+export function assertCommandExecutable(template, command) {
+  const label = (template && (template.title || template.id)) || "command";
+  const text = String(command ?? "");
+
+  const bad = text.match(/[^\x00-\x7F]/);
+  if (bad) {
+    const idx = bad.index;
+    const ctx = text.slice(Math.max(0, idx - 24), idx + 24);
+    throw new Error(
+      `模板「${label}」编译后含非 ASCII 字符，沙箱侧会乱码或报 CommandNotFoundException。` +
+      `请把命令文案改为英文；中文输入请用 {{b64:参数名}} 传参。片段: ...${ctx}...`
+    );
   }
-  return compiled;
+
+  if (text.length > MAX_COMMAND_LENGTH) {
+    throw new Error(
+      `模板「${label}」编译后 ${text.length} 字符，超过安全上限 ${MAX_COMMAND_LENGTH}。` +
+      `请改为下载脚本后执行（{{url:scripts/xxx}}），不要把大段内容内联进命令。`
+    );
+  }
 }
 
 export function shouldRequireConfirm(template, rawValues = {}) {
@@ -166,9 +250,11 @@ export async function loadTemplateCatalog(baseRootUrl, { bustCache = false, cust
   const manifest = await fetchJsonResource(manifestUrl, bustCache);
   const groups = Array.isArray(manifest.groups) ? manifest.groups : [];
 
+  // Remember the asset root so {{url:...}} resolves against the same CDN/version
+  cachedBaseRoot = baseRootUrl;
+
   if (manifest.prelude) {
-    const preludeUrl = new URL(manifest.prelude, manifestUrl).toString();
-    cachedPreludeText = await fetchTextResource(preludeUrl, bustCache);
+    cachedPreludeUrl = new URL(manifest.prelude, manifestUrl).toString();
   }
 
   if (manifest.assets && typeof manifest.assets === "object") {

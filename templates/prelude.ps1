@@ -1,4 +1,8 @@
-﻿$ErrorActionPreference = 'Stop'
+# Web Bridge shared prelude (ASCII only, no BOM)
+# Loaded by every template that declares "usePrelude": true.
+# Kept ASCII on purpose: the sandbox dot-sources this file through an ANSI/UTF-8 ambiguous
+# path, so non-ASCII text here would corrupt the session. User facing strings stay English.
+$ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -95,7 +99,7 @@ function Invoke-RobustDownload {
     }
     if (Test-DownloadedFile -FilePath $DestPath -ExpectedType $ExpectedType -MinBytes $MinBytes) {
         $mb = [math]::Round((Get-Item -LiteralPath $DestPath).Length / 1MB, 2)
-        Write-Output "[复用本地有效安装包] $DestPath ($mb MB)"
+        Write-Output "[reuse] $DestPath ($mb MB)"
         return $DestPath
     }
 
@@ -105,7 +109,7 @@ function Invoke-RobustDownload {
 
     foreach ($u in $Urls) {
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-        Write-Output ">>> 正在下载: $u"
+        Write-Output ">>> downloading: $u"
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         try {
@@ -127,14 +131,14 @@ function Invoke-RobustDownload {
         if (Test-DownloadedFile -FilePath $tmp -ExpectedType $ExpectedType -MinBytes $MinBytes) {
             Move-Item -LiteralPath $tmp -Destination $DestPath -Force
             $mb = [math]::Round((Get-Item -LiteralPath $DestPath).Length / 1MB, 2)
-            Write-Output "[下载校验通过] $DestPath ($mb MB)"
+            Write-Output "[ok] $DestPath ($mb MB)"
             return $DestPath
         }
-        $errors += "$u -> 文件为空或格式校验未通过"
+        $errors += "$u -> empty or invalid payload"
     }
 
     Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-    throw ("全部下载源均失败:`n" + ($errors -join "`n"))
+    throw ("all mirrors failed:`n" + ($errors -join "`n"))
 }
 
 function Start-GuiOrLauncher([string]$FilePath, [string[]]$ArgumentList = @()) {
@@ -154,7 +158,7 @@ function Start-GuiOrLauncher([string]$FilePath, [string[]]$ArgumentList = @()) {
             }
             return $true
         } catch {
-            Write-Output "[提示] 自动弹窗受当前会话权限限制，安装包已就绪，请直接在目录双击运行: $FilePath"
+            Write-Output "[hint] auto launch blocked by session policy, run it manually: $FilePath"
             return $false
         }
     }
@@ -173,7 +177,7 @@ function Ensure-ScoopChinaReady([string]$PreferredMirror = 'https://ghfast.top/'
 
     if (-not (Test-Path -LiteralPath $scoopPs1)) {
         if (Test-Path -LiteralPath $scoopDir) {
-            Write-Output "[清理上次中断残留的空 Scoop 目录] $scoopDir"
+            Write-Output "[clean] leftover scoop dir: $scoopDir"
             Remove-Item -LiteralPath $scoopDir -Recurse -Force -ErrorAction SilentlyContinue
         }
 
@@ -203,10 +207,11 @@ function Ensure-ScoopChinaReady([string]$PreferredMirror = 'https://ghfast.top/'
     }
 
     if (-not (Test-Path -LiteralPath $scoopPs1)) {
-        throw "Scoop 核心脚本仍未生成: $scoopPs1"
+        throw "scoop core script missing: $scoopPs1"
     }
 
-    # Inject GH_PROXY support into Scoop's download.ps1 so `scoop install` accelerates github.com & raw.githubusercontent.com while preserving SHA256 checks
+    # Inject GH_PROXY support into Scoop's download.ps1 so `scoop install` accelerates github.com
+    # and raw.githubusercontent.com while preserving SHA256 checks
     $dlLib = Join-Path $scoopDir 'apps\scoop\current\lib\download.ps1'
     if (Test-Path -LiteralPath $dlLib) {
         $libText = Get-Content -LiteralPath $dlLib -Raw -Encoding UTF8
@@ -241,7 +246,7 @@ function Invoke-ElevatedBlock([string]$ScriptContent) {
                 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $sudoPs1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $tmpPs1 2>&1 | Out-String | Write-Output
             } else {
                 $p = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',$tmpPs1 -Verb RunAs -Wait -PassThru
-                if ($p.ExitCode -ne 0) { throw "提权任务退出码异常: $($p.ExitCode)" }
+                if ($p.ExitCode -ne 0) { throw "elevated task failed, exit=$($p.ExitCode)" }
             }
         }
     } finally {
@@ -259,10 +264,10 @@ function Ensure-ScoopBucketsReady([string[]]$BucketNames = @('main','extras','ve
         $name = if ($rawName.ToLowerInvariant() -eq 'version') { 'versions' } else { $rawName.ToLowerInvariant() }
         if ($existing -notmatch ("(?m)^\s*" + [regex]::Escape($name) + "\b")) {
             $njuUrl = "https://mirror.nju.edu.cn/git/scoop-$name.git"
-            Write-Output ">>> 添加软件桶 [$name] -> $njuUrl"
+            Write-Output ">>> bucket add [$name] -> $njuUrl"
             & $scoopPs1 bucket add $name $njuUrl 2>&1 | Out-String | Write-Output
         } else {
-            Write-Output "[已存在] 软件桶: $name"
+            Write-Output "[exists] bucket: $name"
         }
     }
     return $scoopPs1

@@ -2,26 +2,54 @@
   "groupId": "sandbox-quick",
   "templates": [
     {
-      "id": "deploy-wb-cli",
-      "title": "🛠️ 一键写入本地全能脚本 (wb.ps1 / wb 命令)",
-      "subtitle": "零网络依赖秒级写入 C:\\Users\\cloudgame0\\Downloads\\wb.ps1 并注册全局 wb 命令，装好终端后输入 wb 即可运行全套安装菜单",
+      "id": "run-check-health",
+      "title": "Check · 运行组件脚本",
+      "subtitle": "切入组件目录执行 checkHealth.ps1 / install.ps1 / uninstall.ps1，唯一需要填路径的命令",
+      "api": "ps-exec",
+      "tags": ["Check", "切目录"],
+      "params": [
+        {
+          "key": "bundleDir",
+          "label": "组件目录 (path)",
+          "type": "text",
+          "default": "D:\\CloudGameBundle\\apps\\defender\\current",
+          "placeholder": "绝对路径"
+        },
+        {
+          "key": "scriptAction",
+          "label": "脚本",
+          "type": "select",
+          "default": "checkHealth.ps1",
+          "options": [
+            { "label": "checkHealth.ps1", "value": "checkHealth.ps1" },
+            { "label": "install.ps1", "value": "install.ps1" },
+            { "label": "uninstall.ps1", "value": "uninstall.ps1" }
+          ]
+        }
+      ],
+      "command": "$d={{ps:bundleDir}};$s={{ps:scriptAction}};if(!(Test-Path -LiteralPath $d)){throw ('dir not found: '+$d)};Push-Location -LiteralPath $d;try{& powershell -NoProfile -ExecutionPolicy Bypass -File $s 2>&1|Out-String}finally{Pop-Location}"
+    },
+    {
+      "id": "wb-install",
+      "title": "🛠️ 一键写入 wb 命令",
+      "subtitle": "下载 wb.ps1 到 Downloads 并注册全局 wb 命令，之后终端直接输入 wb 进菜单",
       "api": "ps-exec",
       "usePrelude": true,
       "tags": ["强烈推荐", "本地脚本"],
-      "command": "$uHome = Get-SandboxUserHome; $dlDir = Get-SandboxDownloadsDir; $binDir = Join-Path $uHome 'Tools\\bin'; New-Item -ItemType Directory -Force -Path $binDir | Out-Null; $b64 = {{b64asset:wbScript}}; $scriptText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)); $utf8Bom = New-Object System.Text.UTF8Encoding($true); $dlScript = Join-Path $dlDir 'wb.ps1'; [IO.File]::WriteAllText($dlScript, $scriptText, $utf8Bom); $cmdWrapper = Join-Path $binDir 'wb.cmd'; Set-Content -LiteralPath $cmdWrapper -Value \"@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `\"$dlScript`\" %*`r`n\" -Encoding ASCII; Add-SandboxUserPath @($binDir); Write-Output \"已写入本地脚本: $dlScript\"; Write-Output \"已注册全局命令: wb (目录 $binDir 已加入用户 PATH)\"; Write-Output \"`n打开 Windows Terminal 或 WezTerm 后可直接运行:`n  wb            # 进入数字交互菜单`n  wb init       # 安装 Scoop + 四大桶 + Python`n  wb re         # 安装 JDK25 + Ghidra + x64dbg + ImHex`n  wb sshd       # 一键配置启动 OpenSSH 服务`n  wb tailscale  # 一键安装启动 tailscaled 组网`n  wb all        # 全套一条龙安装\""
+      "command": "$f=Join-Path (Get-SandboxDownloadsDir) 'wb.ps1';iwr '{{url:scripts/wb.ps1}}' -OutFile $f -UseBasicParsing;$t=Get-Content -LiteralPath $f -Raw -Encoding UTF8;[IO.File]::WriteAllText($f,$t,(New-Object Text.UTF8Encoding($true)));$b=Join-Path (Get-SandboxUserHome) 'Tools\\bin';New-Item -ItemType Directory -Force -Path $b|Out-Null;Set-Content -LiteralPath (Join-Path $b 'wb.cmd') -Value \"@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `\"$f`\" %*`r`n\" -Encoding ASCII;Add-SandboxUserPath @($b);'wb ready: '+$f"
     },
     {
       "id": "store-windows-terminal",
       "title": "打开商店安装 Windows Terminal",
-      "subtitle": "直接唤起 Microsoft Store 跳转至 Windows Terminal 详情页，点击安装即可",
+      "subtitle": "唤起 Microsoft Store 跳转到 Windows Terminal 详情页",
       "api": "ps-exec",
       "tags": ["Store", "终端"],
-      "command": "Start-Process 'ms-windows-store://pdp/?ProductId=9N0DX20HK701'; '已唤起 Microsoft Store · Windows Terminal 页面'"
+      "command": "Start-Process 'ms-windows-store://pdp/?ProductId=9N0DX20HK701';'store opened'"
     },
     {
       "id": "open-outlook",
       "title": "快速打开 Outlook",
-      "subtitle": "一键打开 Outlook 网页版邮箱，或唤起系统桌面版客户端",
+      "subtitle": "网页版 / 桌面客户端 / 商店安装，四种方式",
       "api": "ps-exec",
       "tags": ["邮箱", "高频"],
       "params": [
@@ -31,85 +59,57 @@
           "type": "select",
           "default": "web-live",
           "options": [
-            { "label": "浏览器打开 Outlook 个人版 (outlook.live.com)", "value": "web-live" },
-            { "label": "浏览器打开 Microsoft 365 版 (outlook.office.com)", "value": "web-o365" },
-            { "label": "唤起本地 Outlook 客户端 (ms-outlook:)", "value": "app" },
-            { "label": "打开商店安装新 Outlook 客户端", "value": "store" }
+            { "label": "Outlook 个人版 (outlook.live.com)", "value": "web-live" },
+            { "label": "Microsoft 365 版 (outlook.office.com)", "value": "web-o365" },
+            { "label": "本地客户端 (ms-outlook:)", "value": "app" },
+            { "label": "商店安装新 Outlook", "value": "store" }
           ]
         }
       ],
-      "command": "$mode = {{ps:target}}; switch ($mode) { 'web-live' { Start-Process 'https://outlook.live.com/mail/' } 'web-o365' { Start-Process 'https://outlook.office.com/mail/' } 'app' { Start-Process 'ms-outlook:' } 'store' { Start-Process 'ms-windows-store://pdp/?ProductId=9NRX63209R7B' } }; \"已触发打开 Outlook ($mode)\""
-    },
-    {
-      "id": "defender-check-health",
-      "title": "CloudGameBundle 组件脚本执行",
-      "subtitle": "自动切入指定应用目录运行 checkHealth.ps1 / install.ps1 / uninstall.ps1 并回显输出",
-      "api": "ps-exec",
-      "tags": ["组件脚本", "切目录"],
-      "params": [
-        {
-          "key": "scriptAction",
-          "label": "选择要执行的脚本",
-          "type": "select",
-          "default": "checkHealth.ps1",
-          "options": [
-            { "label": "检查状态 (checkHealth.ps1)", "value": "checkHealth.ps1" },
-            { "label": "执行安装 (install.ps1)", "value": "install.ps1" },
-            { "label": "执行清理 (uninstall.ps1)", "value": "uninstall.ps1" }
-          ]
-        },
-        {
-          "key": "bundleDir",
-          "label": "组件目录",
-          "type": "text",
-          "default": "D:\\CloudGameBundle\\apps\\defender\\current"
-        }
-      ],
-      "command": "$workDir = {{ps:bundleDir}}; $target = '.\\' + {{ps:scriptAction}}; if (-not (Test-Path -LiteralPath $workDir)) { throw \"目录不存在: $workDir\" }; Push-Location -LiteralPath $workDir; try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $target 2>&1 | Out-String } finally { Pop-Location }"
+      "command": "$m={{ps:target}};switch($m){'web-live'{Start-Process 'https://outlook.live.com/mail/'}'web-o365'{Start-Process 'https://outlook.office.com/mail/'}'app'{Start-Process 'ms-outlook:'}'store'{Start-Process 'ms-windows-store://pdp/?ProductId=9NRX63209R7B'}};'outlook: '+$m"
     },
     {
       "id": "open-downloads-dir",
-      "title": "查看 / 打开 Downloads 下载目录",
-      "subtitle": "列出 C:\\Users\\cloudgame0\\Downloads 中已下载的文件及大小，或直接弹出资源管理器窗口",
+      "title": "查看 Downloads 下载目录",
+      "subtitle": "列出文件与大小，可按需弹出资源管理器窗口",
       "api": "ps-exec",
       "usePrelude": true,
       "tags": ["下载目录", "文件"],
       "params": [
         {
           "key": "openWin",
-          "label": "同时在桌面弹出 Downloads 文件夹窗口",
+          "label": "同时弹出资源管理器",
           "type": "switch",
           "default": true
         }
       ],
-      "command": "$dl = Get-SandboxDownloadsDir; Write-Output \"下载目录: $dl\"; if ({{openWin}}) { Start-GuiOrLauncher -FilePath 'explorer.exe' -ArgumentList @($dl) | Out-Null }; Get-ChildItem -LiteralPath $dl -Force | Sort-Object LastWriteTime -Descending | Select-Object Mode, @{N='Size(MB)';E={if($_.PSIsContainer){'<DIR>'}else{[math]::Round($_.Length/1MB,2)}}}, LastWriteTime, Name | Format-Table -AutoSize | Out-String"
+      "command": "$d=Get-SandboxDownloadsDir;if({{openWin}}){Start-GuiOrLauncher -FilePath 'explorer.exe' -ArgumentList @($d)|Out-Null};Get-ChildItem -LiteralPath $d -Force|Sort-Object LastWriteTime -Descending|Select-Object Mode,@{N='MB';E={if($_.PSIsContainer){'<DIR>'}else{[math]::Round($_.Length/1MB,2)}}},LastWriteTime,Name|Format-Table -AutoSize|Out-String"
     },
     {
-      "id": "clipboard-sync",
-      "title": "云机剪贴板快速读写",
-      "subtitle": "免跨端手动粘贴：一键读取云机当前剪贴板文本，或将文本写入云机剪贴板",
+      "id": "clipboard-read",
+      "title": "读取云机剪贴板",
+      "subtitle": "把云机当前剪贴板文本拉回浏览器",
       "api": "ps-exec",
-      "tags": ["剪贴板", "免粘贴"],
+      "tags": ["剪贴板"],
+      "command": "$c=Get-Clipboard -Raw;if($c){$c}else{'clipboard empty'}"
+    },
+    {
+      "id": "clipboard-write",
+      "title": "写入云机剪贴板",
+      "subtitle": "把文本写进云机剪贴板；中文走 base64 传输，不会乱码",
+      "api": "ps-exec",
+      "tags": ["剪贴板"],
       "params": [
         {
-          "key": "mode",
-          "label": "操作模式",
-          "type": "select",
-          "default": "read",
-          "options": [
-            { "label": "读取云机剪贴板内容", "value": "read" },
-            { "label": "将下方文本写入云机剪贴板", "value": "write" }
-          ]
-        },
-        {
           "key": "content",
-          "label": "写入文本（仅写入模式生效）",
-          "type": "text",
+          "label": "要写入的文本（支持中文）",
+          "type": "textarea",
+          "rows": 3,
           "default": "",
-          "placeholder": "输入要同步到云机剪贴板的链接或口令"
+          "placeholder": "链接或口令"
         }
       ],
-      "command": "if ({{ps:mode}} -eq 'read') { $c = Get-Clipboard -Raw; if ($c) { $c } else { '<当前剪贴板为空>' } } else { Set-Clipboard -Value {{ps:content}}; '已成功写入云机剪贴板' }"
+      "command": "Set-Clipboard -Value {{b64:content}};'clipboard written'"
     }
   ]
 }

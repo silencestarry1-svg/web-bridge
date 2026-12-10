@@ -2,6 +2,54 @@
   "groupId": "china-apps",
   "templates": [
     {
+      "id": "app-list",
+      "title": "📋 已装软件列表",
+      "subtitle": "列出全部已知软件的安装状态与真实路径，并附 Scoop 已装包清单",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "tags": ["列表", "已装软件"],
+      "command": "$t=Get-KnownAppTable|ForEach-Object{$x=Resolve-KnownApp $_.Id;[PSCustomObject]@{Id=$_.Id;App=$_.Name;Status=$(if($x){'installed'}else{'-'});Path=$x}};'--- known apps ---';$t|Format-Table -AutoSize|Out-String -Width 200;$s=Join-Path (Get-SandboxUserHome) 'scoop\\apps\\scoop\\current\\bin\\scoop.ps1';'--- scoop packages ---';if(Test-Path -LiteralPath $s){& $s list 2>&1|Out-String -Width 200}else{'scoop not installed'}"
+    },
+    {
+      "id": "app-open",
+      "title": "🚀 选中软件直接打开",
+      "subtitle": "从下拉里选已装软件，自动解析安装路径并启动；没装会明确提示",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "tags": ["启动", "已装软件"],
+      "params": [
+        {
+          "key": "app",
+          "label": "要打开的软件",
+          "type": "select",
+          "default": "wt",
+          "options": [
+            { "label": "Windows Terminal", "value": "wt" },
+            { "label": "WezTerm", "value": "wezterm" },
+            { "label": "Neovim", "value": "nvim" },
+            { "label": "Yazi", "value": "yazi" },
+            { "label": "NeoHtop", "value": "neohtop" },
+            { "label": "qutebrowser", "value": "qutebrowser" },
+            { "label": "7-Zip", "value": "7zip" },
+            { "label": "LightWAN", "value": "lightwan" },
+            { "label": "Ghidra", "value": "ghidra" },
+            { "label": "x64dbg", "value": "x64dbg" },
+            { "label": "ImHex", "value": "imhex" },
+            { "label": "Tailscale", "value": "tailscale" },
+            { "label": "自定义路径…", "value": "custom" }
+          ]
+        },
+        {
+          "key": "path",
+          "label": "自定义路径（仅「自定义路径…」时必填）",
+          "type": "text",
+          "default": "",
+          "placeholder": "C:\\Path\\To\\App.exe"
+        }
+      ],
+      "command": "$id={{ps:app}};$p={{ps:path}}.Trim();if($id -eq 'custom'){if(-not $p){throw 'path is required when app=custom'};if(-not(Test-Path -LiteralPath $p)){throw ('not found: '+$p)};Start-Process -FilePath $p;'launched: '+$p;return};$x=Resolve-KnownApp $id;if(-not $x){throw ($id+' is not installed, run the install template first')};Start-Process -FilePath $x;'launched: '+$x"
+    },
+    {
       "id": "install-dev-analysis-suite",
       "title": "🔬 安装 JDK25 / Ghidra / x64dbg / ImHex",
       "subtitle": "挂载南大 extras + java 桶，通过 Scoop 安装并配置 JAVA_HOME 与 PATH",

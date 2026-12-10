@@ -35,7 +35,7 @@
       "id": "china-apps",
       "name": "软件直装 & 逆向套件",
       "icon": "🔬",
-      "description": "Ghidra / x64dbg / ImHex / JDK25 部署，LightWAN / WezTerm / Neovim 国内直装",
+      "description": "已装软件列表 + 选中直接打开；Ghidra / x64dbg / ImHex / JDK25 部署，LightWAN / WezTerm / Neovim 国内直装",
       "file": "./china-apps.json"
     }
   ]

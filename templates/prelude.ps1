@@ -291,3 +291,45 @@ function Get-TailscaleExe {
     if ($g) { return $g.Source }
     throw 'tailscale not installed, run the install template first'
 }
+
+# Known application registry. One place to add an entry; used by both the list and
+# the launcher so "what is installed" and "open it" never disagree.
+function Get-KnownAppTable {
+    $h = Get-SandboxUserHome
+    $pf = $env:ProgramFiles
+    $pf86 = ${env:ProgramFiles(x86)}
+    $shim = Join-Path $h 'scoop\shims'
+    $apps = Join-Path $h 'scoop\apps'
+    $local = $env:LOCALAPPDATA
+    return @(
+        [pscustomobject]@{ Id = 'wezterm';     Name = 'WezTerm';          Paths = @((Join-Path $pf 'WezTerm\wezterm.exe'), (Join-Path $shim 'wezterm.exe')) }
+        [pscustomobject]@{ Id = 'nvim';        Name = 'Neovim';           Paths = @((Join-Path $pf 'Neovim\bin\nvim.exe'), (Join-Path $shim 'nvim.exe')) }
+        [pscustomobject]@{ Id = 'yazi';        Name = 'Yazi';             Paths = @((Join-Path $shim 'yazi.exe'), (Join-Path $h 'Tools\yazi\*\yazi.exe')) }
+        [pscustomobject]@{ Id = 'neohtop';     Name = 'NeoHtop';          Paths = @((Join-Path $local 'Programs\neohtop\NeoHtop.exe'), (Join-Path $pf 'NeoHtop\NeoHtop.exe'), (Join-Path $shim 'neohtop.exe')) }
+        [pscustomobject]@{ Id = 'qutebrowser'; Name = 'qutebrowser';      Paths = @((Join-Path $pf 'qutebrowser\qutebrowser.exe'), (Join-Path $shim 'qutebrowser.exe')) }
+        [pscustomobject]@{ Id = '7zip';        Name = '7-Zip';            Paths = @((Join-Path $pf '7-Zip\7zFM.exe')) }
+        [pscustomobject]@{ Id = 'lightwan';    Name = 'LightWAN';         Paths = @((Join-Path $pf 'LightWAN\LightWAN.exe'), (Join-Path $pf86 'LightWAN\LightWAN.exe')) }
+        [pscustomobject]@{ Id = 'wt';          Name = 'Windows Terminal'; Paths = @((Join-Path $local 'Microsoft\WindowsApps\wt.exe')) }
+        [pscustomobject]@{ Id = 'ghidra';      Name = 'Ghidra';           Paths = @((Join-Path $apps 'ghidra\current\ghidraRun.bat')) }
+        [pscustomobject]@{ Id = 'x64dbg';      Name = 'x64dbg';           Paths = @((Join-Path $shim 'x64dbg.exe'), (Join-Path $apps 'x64dbg\current\release\x64\x64dbg.exe')) }
+        [pscustomobject]@{ Id = 'imhex';       Name = 'ImHex';            Paths = @((Join-Path $shim 'imhex.exe')) }
+        [pscustomobject]@{ Id = 'tailscale';   Name = 'Tailscale';        Paths = @((Join-Path $pf 'Tailscale\tailscale-ipn.exe')) }
+    )
+}
+
+# Returns the first existing path for a known app id, or $null. Supports wildcards
+# so versioned extract dirs (Tools\yazi\*) resolve without extra bookkeeping.
+function Resolve-KnownApp([string]$Id) {
+    $entry = Get-KnownAppTable | Where-Object { $_.Id -eq $Id } | Select-Object -First 1
+    if (-not $entry) { return $null }
+    foreach ($p in $entry.Paths) {
+        if (-not $p) { continue }
+        if ($p -match '\*') {
+            $g = Get-ChildItem -Path $p -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($g) { return $g.FullName }
+            continue
+        }
+        if (Test-Path -LiteralPath $p) { return $p }
+    }
+    return $null
+}

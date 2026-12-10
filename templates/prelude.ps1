@@ -272,3 +272,22 @@ function Ensure-ScoopBucketsReady([string[]]$BucketNames = @('main','extras','ve
     }
     return $scoopPs1
 }
+
+# Resolve the tailscale.exe that is actually present, so templates stay one-liners.
+function Get-TailscaleExe {
+    $candidates = @(
+        (Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'),
+        (Join-Path ${env:ProgramFiles(x86)} 'Tailscale\tailscale.exe'),
+        (Join-Path (Get-SandboxUserHome) 'scoop\shims\tailscale.exe'),
+        (Join-Path (Get-SandboxUserHome) 'scoop\apps\tailscale\current\tailscale.exe')
+    )
+    foreach ($p in $candidates) {
+        if ($p -and (Test-Path -LiteralPath $p)) {
+            $env:PATH = "$(Split-Path -Parent $p);$env:PATH"
+            return $p
+        }
+    }
+    $g = Get-Command tailscale.exe -ErrorAction SilentlyContinue
+    if ($g) { return $g.Source }
+    throw 'tailscale not installed, run the install template first'
+}

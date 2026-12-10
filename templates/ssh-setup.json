@@ -2,34 +2,6 @@
   "groupId": "ssh-setup",
   "templates": [
     {
-      "id": "tailscale-oneclick-setup",
-      "title": "🌐 一键安装并启动 Tailscale",
-      "subtitle": "安装并注册 tailscaled 守护进程；填 AuthKey 自动入网，留空返回网页授权链接",
-      "api": "ps-exec",
-      "usePrelude": true,
-      "timeoutMs": 600000,
-      "tags": ["Tailscale", "组网"],
-      "params": [
-        {
-          "key": "authKey",
-          "label": "AuthKey（可选，留空走浏览器登录）",
-          "type": "text",
-          "default": "",
-          "placeholder": "tskey-auth-..."
-        }
-      ],
-      "command": "$f=Join-Path (Get-SandboxDownloadsDir) 'wb.ps1';iwr '{{url:scripts/wb.ps1}}' -OutFile $f -UseBasicParsing;$t=Get-Content -LiteralPath $f -Raw -Encoding UTF8;[IO.File]::WriteAllText($f,$t,(New-Object Text.UTF8Encoding($true)));& powershell -NoProfile -ExecutionPolicy Bypass -File $f -Action tailscale -AuthKey {{ps:authKey}} 2>&1|Out-String"
-    },
-    {
-      "id": "tailscale-status-check",
-      "title": "查看 Tailscale 组网状态",
-      "subtitle": "服务状态、本机 Tailscale IPv4 与在线节点",
-      "api": "ps-exec",
-      "usePrelude": true,
-      "tags": ["Tailscale", "状态"],
-      "command": "$h=Get-SandboxUserHome;$env:PATH=\"$(Join-Path $h 'scoop\\shims');$env:ProgramFiles\\Tailscale;$env:PATH\";$s=Get-Service Tailscale -ErrorAction SilentlyContinue;if($s){$s|Select-Object Name,Status,StartType|Format-Table -AutoSize|Out-String}else{'tailscale service not installed'};if(Get-Command tailscale.exe -ErrorAction SilentlyContinue){'ip4: '+(& tailscale.exe ip -4 2>&1);& tailscale.exe status 2>&1|Out-String}"
-    },
-    {
       "id": "sshd-enable-service",
       "title": "🔐 一键安装并配置 OpenSSH (sshd)",
       "subtitle": "安装 Scoop openssh、提权注册启动 sshd、放行 22 端口、写公钥",
@@ -48,7 +20,7 @@
           "placeholder": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
         }
       ],
-      "command": "$f=Join-Path (Get-SandboxDownloadsDir) 'wb.ps1';iwr '{{url:scripts/wb.ps1}}' -OutFile $f -UseBasicParsing;$t=Get-Content -LiteralPath $f -Raw -Encoding UTF8;[IO.File]::WriteAllText($f,$t,(New-Object Text.UTF8Encoding($true)));& powershell -NoProfile -ExecutionPolicy Bypass -File $f -Action sshd -PubKey {{b64:pubKeys}} 2>&1|Out-String"
+      "command": "$f=Join-Path (Get-SandboxDownloadsDir) 'wb.ps1';iwr '{{url:scripts/wb.ps1}}' -OutFile $f -UseBasicParsing;$x=Get-Content -LiteralPath $f -Raw -Encoding UTF8;[IO.File]::WriteAllText($f,$x,(New-Object Text.UTF8Encoding($true)));& powershell -NoProfile -ExecutionPolicy Bypass -File $f -Action sshd -PubKey {{b64:pubKeys}} 2>&1|Out-String"
     },
     {
       "id": "ssh-service-status",

@@ -11,6 +11,20 @@
       "file": "./sandbox-quick.json"
     },
     {
+      "id": "tailscale",
+      "name": "Tailscale 组网",
+      "icon": "🌐",
+      "description": "安装启动、入网、状态/节点/IP、ping 排障、serve 反代、出口节点、断开与卸载",
+      "file": "./tailscale.json"
+    },
+    {
+      "id": "ssh-setup",
+      "name": "SSHD 远程登录",
+      "icon": "🔐",
+      "description": "OpenSSH (sshd) 服务注册与公钥配置、状态检查、密钥生成",
+      "file": "./ssh-setup.json"
+    },
+    {
       "id": "python-scoop",
       "name": "Scoop & 环境复现",
       "icon": "🐍",
@@ -23,13 +37,6 @@
       "icon": "🔬",
       "description": "Ghidra / x64dbg / ImHex / JDK25 部署，LightWAN / WezTerm / Neovim 国内直装",
       "file": "./china-apps.json"
-    },
-    {
-      "id": "ssh-setup",
-      "name": "SSHD & Tailscale 组网",
-      "icon": "🌐",
-      "description": "OpenSSH (sshd) 服务注册与公钥配置、Tailscale 组网、密钥生成",
-      "file": "./ssh-setup.json"
     }
   ]
 }

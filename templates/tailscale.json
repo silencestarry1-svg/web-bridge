@@ -1,0 +1,178 @@
+{
+  "groupId": "tailscale",
+  "templates": [
+    {
+      "id": "ts-install",
+      "title": "🌐 安装 Tailscale 并启动服务",
+      "subtitle": "装 tailscaled 并注册为系统服务；填 AuthKey 直接入网，留空返回网页授权链接",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "timeoutMs": 600000,
+      "tags": ["Tailscale", "安装"],
+      "params": [
+        {
+          "key": "authKey",
+          "label": "AuthKey（可选，留空走浏览器登录）",
+          "type": "text",
+          "default": "",
+          "placeholder": "tskey-auth-..."
+        }
+      ],
+      "command": "$f=Join-Path (Get-SandboxDownloadsDir) 'wb.ps1';iwr '{{url:scripts/wb.ps1}}' -OutFile $f -UseBasicParsing;$x=Get-Content -LiteralPath $f -Raw -Encoding UTF8;[IO.File]::WriteAllText($f,$x,(New-Object Text.UTF8Encoding($true)));& powershell -NoProfile -ExecutionPolicy Bypass -File $f -Action tailscale -AuthKey {{ps:authKey}} 2>&1|Out-String"
+    },
+    {
+      "id": "ts-up",
+      "title": "⬆️ 登录入网 (tailscale up)",
+      "subtitle": "带参数重新 up：AuthKey、主机名、接受子网路由、开启 Tailscale SSH",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "timeoutMs": 300000,
+      "tags": ["Tailscale", "入网"],
+      "params": [
+        {
+          "key": "authKey",
+          "label": "AuthKey（留空则复用已有登录态）",
+          "type": "text",
+          "default": "",
+          "placeholder": "tskey-auth-..."
+        },
+        {
+          "key": "hostname",
+          "label": "主机名（留空用默认）",
+          "type": "text",
+          "default": "",
+          "placeholder": "sandbox-01"
+        },
+        {
+          "key": "acceptRoutes",
+          "label": "接受子网路由 --accept-routes",
+          "type": "switch",
+          "default": false
+        },
+        {
+          "key": "ssh",
+          "label": "开启 Tailscale SSH --ssh",
+          "type": "switch",
+          "default": false
+        }
+      ],
+      "command": "$t=Get-TailscaleExe;$a=@('up');$k={{ps:authKey}}.Trim();if($k){$a+=@('--authkey',$k)};$h={{ps:hostname}}.Trim();if($h){$a+=@('--hostname',$h)};if({{acceptRoutes}}){$a+='--accept-routes'};if({{ssh}}){$a+='--ssh'};& $t @a 2>&1|Out-String"
+    },
+    {
+      "id": "ts-status",
+      "title": "📊 组网状态总览",
+      "subtitle": "后端状态、本机主机名与 Tailscale IP、节点在线数、客户端版本",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "tags": ["Tailscale", "状态"],
+      "command": "$t=Get-TailscaleExe;$r=(& $t status --json 2>$null|Out-String);if(-not $r.Trim()){throw 'tailscale status returned nothing, is tailscaled running?'};$j=$r|ConvertFrom-Json;$p=@($j.Peer.PSObject.Properties.Value);[PSCustomObject]@{Backend=$j.BackendState;Self=$j.Self.HostName;IPs=($j.Self.TailscaleIPs -join ', ');Peers=$p.Count;Online=@($p|Where-Object{$_.Online}).Count;Version=$j.Version}|Format-List|Out-String"
+    },
+    {
+      "id": "ts-ip",
+      "title": "🔢 本机 Tailscale IP",
+      "subtitle": "输出本机分配到的 100.x 地址，方便填到别处",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "tags": ["Tailscale", "IP"],
+      "command": "$t=Get-TailscaleExe;& $t ip -4 2>&1|Out-String"
+    },
+    {
+      "id": "ts-peers",
+      "title": "👥 节点列表",
+      "subtitle": "全部节点的主机名、IP、系统、在线状态与最后出现时间",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "tags": ["Tailscale", "节点"],
+      "command": "$t=Get-TailscaleExe;$r=(& $t status --json 2>$null|Out-String);if(-not $r.Trim()){throw 'tailscale status returned nothing'};$j=$r|ConvertFrom-Json;$p=@($j.Peer.PSObject.Properties.Value);if($p.Count -eq 0){'no peers'};$p|Select-Object HostName,@{N='IP';E={$_.TailscaleIPs[0]}},OS,Online,@{N='LastSeen';E={$_.LastSeen}}|Sort-Object Online -Descending|Format-Table -AutoSize|Out-String"
+    },
+    {
+      "id": "ts-ping",
+      "title": "📡 节点连通性测试",
+      "subtitle": "对目标节点做 4 次 tailscale ping，含直连/中继路径",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "timeoutMs": 120000,
+      "tags": ["Tailscale", "排障"],
+      "params": [
+        {
+          "key": "target",
+          "label": "目标（主机名或 100.x 地址）",
+          "type": "text",
+          "default": "",
+          "placeholder": "peer-hostname"
+        }
+      ],
+      "command": "$t=Get-TailscaleExe;$g={{ps:target}}.Trim();if(-not $g){throw 'target is required, fill the peer name or 100.x ip'};& $t ping -c 4 $g 2>&1|Out-String"
+    },
+    {
+      "id": "ts-serve",
+      "title": "🔗 把本地端口暴露到 tailnet",
+      "subtitle": "tailscale serve --bg 反代本机端口，仅同 tailnet 节点可访问",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "timeoutMs": 120000,
+      "tags": ["Tailscale", "Serve"],
+      "params": [
+        {
+          "key": "port",
+          "label": "本地端口",
+          "type": "number",
+          "default": 59997,
+          "min": 1,
+          "max": 65535
+        }
+      ],
+      "command": "$t=Get-TailscaleExe;$p={{num:port}};& $t serve --bg (\"http://127.0.0.1:$p\") 2>&1|Out-String;'--- current serve config ---';& $t serve status 2>&1|Out-String"
+    },
+    {
+      "id": "ts-exit-node",
+      "title": "🚪 出口节点设置",
+      "subtitle": "把自己宣告为出口节点，或让本机走指定出口节点",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "timeoutMs": 120000,
+      "tags": ["Tailscale", "ExitNode"],
+      "params": [
+        {
+          "key": "action",
+          "label": "动作",
+          "type": "select",
+          "default": "advertise",
+          "options": [
+            { "label": "宣告本机为出口节点", "value": "advertise" },
+            { "label": "让本机走指定出口节点", "value": "use" },
+            { "label": "取消出口节点设置", "value": "off" }
+          ]
+        },
+        {
+          "key": "exitNode",
+          "label": "出口节点（主机名或 100.x，仅 use 生效）",
+          "type": "text",
+          "default": "",
+          "placeholder": "exit-node-host"
+        }
+      ],
+      "command": "$t=Get-TailscaleExe;$m={{ps:action}};$e={{ps:exitNode}}.Trim();if($m -eq 'advertise'){& $t set --advertise-exit-node 2>&1|Out-String}elseif($m -eq 'use'){if(-not $e){throw 'exit node is required for use mode'};& $t set --exit-node=$e 2>&1|Out-String}else{& $t set --exit-node= 2>&1|Out-String};'--- status ---';& $t status 2>&1|Out-String"
+    },
+    {
+      "id": "ts-down",
+      "title": "⏹️ 断开组网 (tailscale down)",
+      "subtitle": "保留登录态，仅断开当前连接",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "tags": ["Tailscale", "断开"],
+      "command": "$t=Get-TailscaleExe;& $t down 2>&1|Out-String"
+    },
+    {
+      "id": "ts-uninstall",
+      "title": "🗑️ 卸载 Tailscale",
+      "subtitle": "停服务并静默卸载（保留登录态文件）",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "confirm": true,
+      "timeoutMs": 300000,
+      "tags": ["Tailscale", "卸载"],
+      "command": "$s=Get-Service Tailscale -ErrorAction SilentlyContinue;if($s){Stop-Service Tailscale -Force -ErrorAction SilentlyContinue};$u=Join-Path $env:ProgramFiles 'Tailscale\\uninstall.exe';if(Test-Path -LiteralPath $u){Start-Process -FilePath $u -ArgumentList '/S' -Wait}else{$u2=Join-Path (Get-SandboxUserHome) 'scoop\\apps\\tailscale';if(Test-Path -LiteralPath $u2){Remove-Item -LiteralPath $u2 -Recurse -Force}};Get-Service Tailscale -ErrorAction SilentlyContinue|Select-Object Name,Status|Format-Table -AutoSize|Out-String"
+    }
+  ]
+}

@@ -14,11 +14,12 @@
 3. **四层彻底解耦，日常维护只改 JSON**
    - **接口层**（`config/endpoints.json`）：独立定义主机环境与 HTTP 协议映射。
    - **快照母版**（`config/scoopfile.json`）：保存你的满意环境清单（软件桶 + 应用 + Pip 库）。
-   - **模板层**（`templates/*.json`）：内置四大临时沙箱专属模板包：
-     - `sandbox-quick.json`：一键唤起商店安装 **Windows Terminal**、快速打开 **Outlook**、原子切换目录执行 **`checkHealth.ps1`**、云机剪贴板读写。
-     - `python-scoop.json`：**南京大学镜像 (`mirror.nju.edu.cn`) 免代理全新安装 Scoop 与最新版 Python**、**📤 导出当前满意环境快照**、**⚡ 新沙箱一键完整复现**。
-     - `china-apps.json`：国内镜像一键直装 **LightWAN**、**开局三件套 (`LightWAN + WezTerm + Neovim`)**、按需安装 **Yazi / NeoHtop / qutebrowser / 7-Zip** 及已装软件盘点。
-     - `ssh-setup.json`：Scoop **OpenSSH 服务注册与公钥配置**、状态检查与密钥生成。
+  - **模板层**（`templates/*.json`）：内置五大临时沙箱专属模板包：
+    - `sandbox-quick.json`：一键唤起商店安装 **Windows Terminal**、快速打开 **Outlook**、原子切换目录执行 **`checkHealth.ps1`**、云机剪贴板读写。
+    - `tailscale.json`：**安装启动 tailscaled**、**登录入网 (`up`)**、状态 / 节点 / IP 一览、`ping` 排障、`serve` 反代本机端口、**出口节点**、断开与卸载。
+    - `python-scoop.json`：**南京大学镜像 (`mirror.nju.edu.cn`) 免代理全新安装 Scoop 与最新版 Python**、**📤 导出当前满意环境快照**、**⚡ 新沙箱一键完整复现**。
+    - `china-apps.json`：国内镜像一键直装 **LightWAN**、**开局三件套 (`LightWAN + WezTerm + Neovim`)**、按需安装 **Yazi / NeoHtop / qutebrowser / 7-Zip** 及已装软件盘点。
+    - `ssh-setup.json`：Scoop **OpenSSH 服务注册与公钥配置**、状态检查与密钥生成。
 
 ---
 

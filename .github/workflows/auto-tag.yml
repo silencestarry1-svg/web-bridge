@@ -64,15 +64,18 @@ jobs:
           fi
           if [ -z "$CHANGED" ]; then
             # No previous tag (or an empty diff): fall back to everything the app loads.
-            CHANGED=$(git ls-files 'templates/*.json' 'templates/*.ps1' 'src/*.js' 'src/**/*.js' 'styles/*.css' '*.html' 'bridge-mini.js')
+            CHANGED=$(git ls-files 'templates/*' 'src/*' 'styles/*' 'config/*' 'scripts/*' '*.html' 'bridge-mini.js')
           fi
 
           echo "purge candidates:"; echo "$CHANGED"
 
           purged=0
           for f in $CHANGED; do
+            # scripts/ and config/ matter as much as templates/: every install card
+            # downloads scripts/wb.ps1, and the app loads config/endpoints.json.
+            # Leaving them out meant an edited wb.ps1 kept serving stale for up to 12h.
             case "$f" in
-              templates/*|src/*|styles/*|*.html|bridge-mini.js) ;;
+              templates/*|src/*|styles/*|config/*|scripts/*|*.html|bridge-mini.js) ;;
               *) continue ;;
             esac
             for ref in main latest "${{ steps.bump.outputs.tag }}"; do

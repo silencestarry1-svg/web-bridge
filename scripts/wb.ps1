@@ -8,7 +8,7 @@
       wb init           -> 安装 Scoop + Python + Git + 7zip + sudo 并挂载 main/extras/versions/java 四大南大镜像桶
       wb buckets        -> 一键补齐 main / extras / versions (兼容 version) / java 南大镜像桶
       wb re             -> 一键安装逆向分析套件 (temurin25-jdk + ghidra + x64dbg + imhex + dark)
-      wb sshd           -> 一键安装配置 OpenSSH + 注册启动 sshd 服务 + PowerShell 默认终端
+      wb sshd           -> 启用并配置 sshd（优先系统内置 OpenSSH.Server 能力，失败退回 Scoop 版）+ 自启 + 放行 22 + PowerShell 默认终端
       wb tailscale      -> 一键安装配置 Tailscale + 注册启动 tailscaled 系统服务 + 获取组网登录链接
       wb export         -> 导出当前满意环境快照 JSON (自动复制到剪贴板并保存至 Downloads)
       wb reproduce      -> 从在线仓库 config/scoopfile.json 一键复现完整环境
@@ -254,45 +254,90 @@ function Install-ReverseSuite([string[]]$Targets = @('temurin25-jdk', 'ghidra', 
 }
 
 function Setup-OpenSshService([string]$AuthorizedKeysText = '') {
-    $scoopPs1 = Ensure-ScoopCore
-    & $scoopPs1 install --no-update-scoop sudo openssh
-    $uHome = Get-SandboxUserHome
-    $installer = Join-Path $uHome 'scoop\apps\openssh\current\install-sshd.ps1'
-    if (-not (Test-Path -LiteralPath $installer)) { throw "未找到 install-sshd.ps1: $installer" }
-
-    Write-Step "配置并启动 OpenSSH (sshd) 系统服务"
-    $escapedInstaller = $installer.Replace("'", "''")
     $escapedKeys = ($AuthorizedKeysText -join "`n").Replace("'", "''")
 
+    # 1) 优先启用系统内置 OpenSSH.Server 能力：比 Scoop 版干净，且与
+    #    ssh-setup/sshd-standalone 卡片走同一条路，两边行为一致。
+    Write-Step "启用 OpenSSH Server（优先系统内置能力，不装 Scoop）"
+    $ensureCode = @'
+if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+    try { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null }
+    catch { Write-Output ('capability failed: ' + $_.Exception.Message) }
+}
+if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+    & dism.exe /Online /Add-Capability /CapabilityName:OpenSSH.Server~~~~0.0.1.0 /NoRestart | Out-String | Write-Output
+}
+'@
+    # 非管理员沙箱靠 Scoop sudo 才能静默提权；已有 Scoop 时补一个，但不为它去装 Scoop
+    if (-not (Test-IsAdmin)) {
+        $existingScoop = Join-Path (Get-SandboxUserHome) 'scoop\apps\scoop\current\bin\scoop.ps1'
+        if (Test-Path -LiteralPath $existingScoop) {
+            try { & $existingScoop install --no-update-scoop sudo } catch { Write-Host "补装 sudo 失败，将走 UAC 提权：$($_.Exception.Message)" -ForegroundColor Yellow }
+        }
+    }
+    Invoke-ElevatedBlock $ensureCode
+
+    # 2) 系统能力装不上才退回 Scoop 版 openssh
+    if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+        Write-Host "系统内置 OpenSSH.Server 不可用，回退到 Scoop 版 openssh" -ForegroundColor Yellow
+        $scoopPs1 = Ensure-ScoopCore
+        & $scoopPs1 install --no-update-scoop sudo openssh
+        $uHome = Get-SandboxUserHome
+        $installer = Join-Path $uHome 'scoop\apps\openssh\current\install-sshd.ps1'
+        if (-not (Test-Path -LiteralPath $installer)) { throw "未找到 install-sshd.ps1: $installer" }
+        $escapedInstaller = $installer.Replace("'", "''")
+        Invoke-ElevatedBlock "if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { & '$escapedInstaller' }"
+    }
+    if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { throw "sshd 未能注册为系统服务" }
+
+    # 3) 自启 + 启动 + 放行 22 + 默认 shell + 公钥。每步独立兜底，
+    #    否则装完服务却卡在防火墙那一步，整卡看起来是彻底失败。
+    Write-Step "配置并启动 OpenSSH (sshd) 系统服务"
     $elevatedCode = @"
 `$ErrorActionPreference = 'Stop'
-if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
-    & '$escapedInstaller'
-}
-Set-Service -Name sshd -StartupType Automatic
-Start-Service sshd
-New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
-Set-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value "`$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
-if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) {
-    New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
-}
+try { Set-Service -Name sshd -StartupType Automatic -ErrorAction Stop } catch { Write-Output ('startup type failed: ' + `$_.Exception.Message) }
+try { Start-Service sshd -ErrorAction Stop } catch { Write-Output ('start failed: ' + `$_.Exception.Message) }
+try {
+    if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) {
+        New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
+        Write-Output 'firewall rule added'
+    }
+} catch { Write-Output ('firewall step skipped: ' + `$_.Exception.Message) }
+try {
+    New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
+    Set-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value (Join-Path `$env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
+    Write-Output 'DefaultShell -> powershell'
+} catch { Write-Output ('default shell step skipped: ' + `$_.Exception.Message) }
+
 `$rawKeys = '$escapedKeys'.Trim()
 if (`$rawKeys) {
+    # 绝不能写 BOM：sshd_config 带 BOM 会让 sshd 启动即失败
+    # (Bad configuration option)，authorized_keys 带 BOM 会让第一把钥匙被静默丢弃。
+    `$utf8 = New-Object System.Text.UTF8Encoding(`$false)
     `$sshDir = Join-Path `$env:ProgramData 'ssh'
+    if (-not (Test-Path -LiteralPath `$sshDir)) { New-Item -ItemType Directory -Force -Path `$sshDir | Out-Null }
     `$cfg = Join-Path `$sshDir 'sshd_config'
-    `$cfgText = Get-Content -LiteralPath `$cfg -Raw
-    if (`$cfgText -notmatch '(?m)^\s*PubkeyAuthentication\s+yes') {
-        Set-Content -LiteralPath `$cfg -Value ("PubkeyAuthentication yes`r`n" + `$cfgText) -Encoding UTF8
+    if (Test-Path -LiteralPath `$cfg) {
+        `$cfgText = Get-Content -LiteralPath `$cfg -Raw
+        if (`$cfgText -notmatch '(?m)^\s*PubkeyAuthentication\s+yes') {
+            [IO.File]::WriteAllText(`$cfg, ('PubkeyAuthentication yes' + [Environment]::NewLine + `$cfgText), `$utf8)
+            Write-Output 'sshd_config: PubkeyAuthentication enabled'
+        }
+    } else {
+        Write-Output ('sshd_config missing, skipped: ' + `$cfg)
     }
     `$authFile = Join-Path `$sshDir 'administrators_authorized_keys'
     `$lines = @(`$rawKeys -split '\r?\n' | ForEach-Object { `$_.Trim() } | Where-Object { `$_ })
-    Set-Content -LiteralPath `$authFile -Value `$lines -Encoding UTF8
+    [IO.File]::WriteAllLines(`$authFile, `$lines, `$utf8)
     & icacls.exe `$authFile /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
-    Restart-Service sshd
+    if (`$LASTEXITCODE -ne 0) { Write-Output ('WARNING: icacls exit ' + `$LASTEXITCODE + ', sshd will reject keys with loose ACLs') }
+    Write-Output ('wrote ' + `$lines.Count + ' key(s) -> ' + `$authFile)
+    try { Restart-Service sshd -ErrorAction Stop } catch { Write-Output ('restart failed: ' + `$_.Exception.Message) }
 }
 "@
     Invoke-ElevatedBlock $elevatedCode
     Get-Service sshd | Select-Object Name, Status, StartType | Format-Table -AutoSize
+    try { Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress, LocalPort | Format-Table -AutoSize } catch {}
 }
 
 function Setup-TailscaleDaemon([string]$Key = '') {
@@ -455,7 +500,7 @@ function Invoke-MenuLoop {
         Write-Host "  [1] 初始化 Scoop + 四大南大镜像桶 (main/extras/versions/java) + Python"
         Write-Host "  [2] 单独补齐软件桶 (extras / versions / java)"
         Write-Host "  [3] 一键安装逆向套件 (Temurin JDK 25 + Ghidra + x64dbg + ImHex)"
-        Write-Host "  [4] 一键安装配置 OpenSSH + 启动 sshd 服务"
+        Write-Host "  [4] 启用并配置 sshd (优先系统内置 OpenSSH，失败退回 Scoop)"
         Write-Host "  [5] 一键安装配置 Tailscale + 启动 tailscaled 服务并登录"
         Write-Host "  [6] 从仓库 config/scoopfile.json 一键复现环境"
         Write-Host "  [7] 导出当前满意环境配置 (scoopfile-export.json)"

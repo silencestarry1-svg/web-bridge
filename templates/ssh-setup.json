@@ -80,8 +80,8 @@
     },
     {
       "id": "sshd-enable-service",
-      "title": "🧰 装 Scoop 版 OpenSSH 并配服务（备选）",
-      "subtitle": "走 Scoop 装 openssh 再注册 sshd；系统内置能力装不上时再用这张",
+      "title": "🧰 一条龙配 sshd（内置优先 + Scoop 兜底）",
+      "subtitle": "跑 wb.ps1 -Action sshd：先试系统内置能力，装不上才退回 Scoop 版；再设自启/放行 22/可选写公钥",
       "api": "ps-exec",
       "usePrelude": true,
       "timeoutMs": 900000,

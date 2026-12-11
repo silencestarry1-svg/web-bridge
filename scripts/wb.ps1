@@ -9,7 +9,18 @@
       wb buckets        -> 一键补齐 main / extras / versions (兼容 version) / java 南大镜像桶
       wb re             -> 一键安装逆向分析套件 (temurin25-jdk + ghidra + x64dbg + imhex + dark)
       wb sshd           -> 启用并配置 sshd（优先系统内置 OpenSSH.Server 能力，失败退回 Scoop 版）+ 自启 + 放行 22 + PowerShell 默认终端
-      wb tailscale      -> 一键安装配置 Tailscale + 注册启动 tailscaled 系统服务 + 获取组网登录链接
+      wb tailscale      -> 一键：安装 Tailscale + 注册启动 tailscaled 服务 + 入网登录
+      wb ts-install     -> 只装 Tailscale 并注册服务（不登录）
+      wb ts-up          -> 只做登录入网，可加 -Hostname / -AcceptRoutes / -EnableSsh
+      wb ts-status      -> 组网状态总览（后端状态 / 本机 IP / 在线节点数 / 版本）
+      wb ts-ip          -> 只输出本机 Tailscale IP
+      wb ts-peers       -> 节点列表（主机名 / IP / 系统 / 在线 / 最后出现）
+      wb ts-ping        -> 连通性测试，需 -Target <主机名或 100.x>
+      wb ts-serve       -> 把本地端口反代到 tailnet，-Port 指定（默认 59997）；tailnet 没开 HTTPS 时加 -Http 80
+      wb ts-serve-off   -> 清除所有 serve 反代
+      wb ts-exit-node   -> 出口节点，-Mode advertise|use|off，use 需 -Target
+      wb ts-down        -> 断开组网（保留登录态）
+      wb ts-uninstall   -> 停服务并卸载
       wb export         -> 导出当前满意环境快照 JSON (自动复制到剪贴板并保存至 Downloads)
       wb reproduce      -> 从在线仓库 config/scoopfile.json 一键复现完整环境
       wb all            -> 全量一条龙部署 (init + re + sshd + tailscale)
@@ -18,7 +29,15 @@ param(
     [Parameter(Position = 0)][string]$Action = 'menu',
     [string]$Mirror = 'https://ghfast.top/',
     [string]$AuthKey = '',
-    [string]$PubKey = ''
+    [string]$PubKey = '',
+    # Tailscale 单项操作用
+    [string]$Target = '',
+    [int]$Port = 59997,
+    [int]$Http = 0,
+    [string]$Mode = 'advertise',
+    [string]$Hostname = '',
+    [switch]$AcceptRoutes,
+    [switch]$EnableSsh
 )
 
 $ErrorActionPreference = 'Stop'
@@ -340,71 +359,240 @@ if (`$rawKeys) {
     try { Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress, LocalPort | Format-Table -AutoSize } catch {}
 }
 
-function Setup-TailscaleDaemon([string]$Key = '') {
-    $scoopPs1 = Ensure-ScoopCore
-    Ensure-ScoopBuckets @('main', 'extras')
-    & $scoopPs1 install --no-update-scoop 7zip dark sudo
+function Get-TailscaleExe {
     $uHome = Get-SandboxUserHome
-    $tsDir = Join-Path $uHome 'scoop\apps\tailscale\current'
-    $tsExe = Join-Path $tsDir 'tailscale.exe'
-    $tsdExe = Join-Path $tsDir 'tailscaled.exe'
+    foreach ($p in @(
+        (Join-Path $uHome 'scoop\apps\tailscale\current\tailscale.exe'),
+        (Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'),
+        (Join-Path $uHome 'scoop\shims\tailscale.exe')
+    )) {
+        if (Test-Path -LiteralPath $p) { return $p }
+    }
+    $cmd = Get-Command tailscale.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    throw "未找到 tailscale.exe，请先执行: wb tailscale"
+}
 
-    Write-Step "安装并启动 Tailscale (tailscaled 守护服务)"
-    if (-not (Test-Path -LiteralPath $tsdExe)) {
-        $escapedScoop = $scoopPs1.Replace("'", "''")
-        Invoke-ElevatedBlock "& '$escapedScoop' install --no-update-scoop extras/tailscale"
+function Get-TailscaledExe {
+    $uHome = Get-SandboxUserHome
+    foreach ($p in @(
+        (Join-Path $uHome 'scoop\apps\tailscale\current\tailscaled.exe'),
+        (Join-Path $env:ProgramFiles 'Tailscale\tailscaled.exe')
+    )) {
+        if (Test-Path -LiteralPath $p) { return $p }
+    }
+    throw "未找到 tailscaled.exe，请先执行: wb tailscale"
+}
+
+# 统一出口：所有 tailscale 子命令都走这里，保证「无输出」被翻译成人话，
+# 而不是甩一个看不懂的 JSON 解析异常。$AsJson 时不追加退出码尾巴，否则
+# ConvertFrom-Json 会被污染。
+function Invoke-TailscaleCli {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [switch]$AsJson,
+        [switch]$AllowEmpty
+    )
+    $ts = Get-TailscaleExe
+    $out = (& $ts @Arguments 2>&1)
+    $code = $LASTEXITCODE
+    $text = (($out | Out-String).TrimEnd())
+
+    if (-not $text) {
+        if ($AllowEmpty) { return '' }
+        throw ("tailscale " + ($Arguments -join ' ') + " 无输出（退出码 $code），tailscaled 可能没在运行；先跑 wb tailscale")
+    }
+    if ($AsJson) { return $text }
+    if ($code -ne 0) { return ($text + "`n[exit=$code]") }
+    return $text
+}
+
+function Install-TailscaleDaemon {
+    # 已经装过就别再走一遍 Scoop 引导：这张卡会被反复点，重复装一次要几分钟
+    $tsdExe = $null
+    try { $tsdExe = Get-TailscaledExe } catch {}
+
+    if (-not $tsdExe) {
+        $scoopPs1 = Ensure-ScoopCore
+        Ensure-ScoopBuckets @('main', 'extras')
+        & $scoopPs1 install --no-update-scoop 7zip dark sudo
+
+        Write-Step "安装 Tailscale"
+        $uHome = Get-SandboxUserHome
+        $scoopTsd = Join-Path $uHome 'scoop\apps\tailscale\current\tailscaled.exe'
+        if (-not (Test-Path -LiteralPath $scoopTsd)) {
+            $escapedScoop = $scoopPs1.Replace("'", "''")
+            Invoke-ElevatedBlock "& '$escapedScoop' install --no-update-scoop extras/tailscale"
+        }
+
+        if (-not (Test-Path -LiteralPath $scoopTsd)) {
+            # Scoop 没解出 MSI 时直接装官方 MSI。用 -latest- 而不是钉死版本号，
+            # 否则这里迟早指向一个已下架的旧包。
+            Write-Host "Scoop 版不可用，回退官方 MSI..." -ForegroundColor Yellow
+            $msi = Join-Path (Get-SandboxDownloadsDir) 'tailscale-setup-latest-amd64.msi'
+            Invoke-RobustDownload -Urls @('https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi') -DestPath $msi -ExpectedType 'MSI' -MinBytes 20000000 | Out-Null
+            $escapedMsi = $msi.Replace("'", "''")
+            Invoke-ElevatedBlock "Start-Process 'msiexec.exe' -ArgumentList '/i','$escapedMsi','/qn','/norestart' -Wait"
+        }
+        $tsdExe = Get-TailscaledExe
+    } else {
+        Write-Host "已检测到 tailscaled：$tsdExe，跳过安装" -ForegroundColor Green
     }
 
-    if (-not (Test-Path -LiteralPath $tsdExe)) {
-        # Fallback direct MSI install if Scoop MSI extraction was skipped
-        $msi = Join-Path (Get-SandboxDownloadsDir) 'tailscale-setup-amd64.msi'
-        Invoke-RobustDownload -Urls @('https://pkgs.tailscale.com/stable/tailscale-setup-1.106.4-amd64.msi') -DestPath $msi -ExpectedType 'MSI' -MinBytes 20000000 | Out-Null
-        $escapedMsi = $msi.Replace("'", "''")
-        Invoke-ElevatedBlock "Start-Process 'msiexec.exe' -ArgumentList '/i','$escapedMsi','/qn','/norestart' -Wait"
-        $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
-        $tsdExe = "$env:ProgramFiles\Tailscale\tailscaled.exe"
-    }
-
+    Write-Step "注册并启动 tailscaled 系统服务"
     $escapedTsd = $tsdExe.Replace("'", "''")
     $svcCode = @"
 if (-not (Get-Service Tailscale -ErrorAction SilentlyContinue)) {
     & '$escapedTsd' install-system-daemon
 }
-Set-Service -Name Tailscale -StartupType Automatic -ErrorAction SilentlyContinue
-if ((Get-Service Tailscale).Status -ne 'Running') {
-    Start-Service Tailscale
+try { Set-Service -Name Tailscale -StartupType Automatic -ErrorAction Stop } catch { Write-Output ('startup type failed: ' + `$_.Exception.Message) }
+if ((Get-Service Tailscale -ErrorAction SilentlyContinue).Status -ne 'Running') {
+    try { Start-Service Tailscale -ErrorAction Stop } catch { Write-Output ('start failed: ' + `$_.Exception.Message) }
 }
 "@
     Invoke-ElevatedBlock $svcCode
-    Get-Service Tailscale | Select-Object Name, Status, StartType | Format-Table -AutoSize
+    Get-Service Tailscale -ErrorAction SilentlyContinue | Select-Object Name, Status, StartType | Format-Table -AutoSize
+}
+
+function Connect-Tailscale([string]$Key = '', [string]$HostName = '', [switch]$AcceptRoutes, [switch]$EnableSsh) {
+    $ts = Get-TailscaleExe
+    $cliArgs = @('up')
+    if ($Key.Trim()) { $cliArgs += @('--auth-key', $Key.Trim(), '--unattended') }
+    if ($HostName.Trim()) { $cliArgs += @('--hostname', $HostName.Trim()) }
+    if ($AcceptRoutes) { $cliArgs += '--accept-routes' }
+    if ($EnableSsh) { $cliArgs += '--ssh' }
 
     if ($Key.Trim()) {
         Write-Host "正在使用 AuthKey 自动登录接入组网..." -ForegroundColor Cyan
-        & $tsExe up --auth-key=$($Key.Trim()) --unattended
-        & $tsExe status
-    } else {
-        Write-Host "正在拉起 Tailscale 登录授权（请在输出链接或弹出的浏览器页面完成登录）..." -ForegroundColor Yellow
-        $outLog = Join-Path $env:TEMP 'ts-up.out.txt'
-        $errLog = Join-Path $env:TEMP 'ts-up.err.txt'
-        Remove-Item $outLog, $errLog -Force -ErrorAction SilentlyContinue
-        $proc = Start-Process -FilePath $tsExe -ArgumentList 'up','--qr=false' -RedirectStandardOutput $outLog -RedirectStandardError $errLog -NoNewWindow -PassThru
-        $loginUrl = $null
-        for ($i = 0; $i -lt 16; $i++) {
-            Start-Sleep -Milliseconds 500
-            $combined = (@(Get-Content $outLog -ErrorAction SilentlyContinue) + @(Get-Content $errLog -ErrorAction SilentlyContinue)) -join "`n"
-            if ($combined -match '(https://login\.tailscale\.com/\S+)') {
-                $loginUrl = $Matches[1]
-                break
-            }
-            if ($proc.HasExited) { break }
+        & $ts @cliArgs 2>&1 | Out-String | Write-Host
+        Show-TailscaleStatus
+        return
+    }
+
+    Write-Host "正在拉起 Tailscale 登录授权（请在输出链接或弹出的浏览器页面完成登录）..." -ForegroundColor Yellow
+    $outLog = Join-Path $env:TEMP 'ts-up.out.txt'
+    $errLog = Join-Path $env:TEMP 'ts-up.err.txt'
+    Remove-Item $outLog, $errLog -Force -ErrorAction SilentlyContinue
+    $proc = Start-Process -FilePath $ts -ArgumentList ($cliArgs + '--qr=false') -RedirectStandardOutput $outLog -RedirectStandardError $errLog -NoNewWindow -PassThru
+    $loginUrl = $null
+    for ($i = 0; $i -lt 16; $i++) {
+        Start-Sleep -Milliseconds 500
+        $combined = (@(Get-Content $outLog -ErrorAction SilentlyContinue) + @(Get-Content $errLog -ErrorAction SilentlyContinue)) -join "`n"
+        if ($combined -match '(https://login\.tailscale\.com/\S+)') {
+            $loginUrl = $Matches[1]
+            break
         }
-        if ($loginUrl) {
-            Write-Host "`n>>> Tailscale 授权链接: $loginUrl" -ForegroundColor Green
-            try { Start-Process $loginUrl | Out-Null } catch {}
+        if ($proc.HasExited) { break }
+    }
+    if ($loginUrl) {
+        Write-Host "`n>>> Tailscale 授权链接: $loginUrl" -ForegroundColor Green
+        try { Start-Process $loginUrl | Out-Null } catch {}
+    } else {
+        & $ts status 2>&1 | Out-String | Write-Host
+    }
+}
+
+# 一键：装 + 起服务 + 入网
+function Setup-TailscaleDaemon([string]$Key = '', [string]$HostName = '', [switch]$AcceptRoutes, [switch]$EnableSsh) {
+    Install-TailscaleDaemon
+    Connect-Tailscale -Key $Key -HostName $HostName -AcceptRoutes:$AcceptRoutes -EnableSsh:$EnableSsh
+}
+
+function Show-TailscaleStatus {
+    $raw = Invoke-TailscaleCli -Arguments @('status', '--json') -AsJson
+    $j = $raw | ConvertFrom-Json
+    $peers = @($j.Peer.PSObject.Properties.Value)
+    [pscustomobject]@{
+        Backend = $j.BackendState
+        Self    = $j.Self.HostName
+        IPs     = ($j.Self.TailscaleIPs -join ', ')
+        Peers   = $peers.Count
+        Online  = @($peers | Where-Object { $_.Online }).Count
+        Version = $j.Version
+    } | Format-List | Out-String -Width 200 | Write-Output
+}
+
+function Show-TailscaleIp {
+    Invoke-TailscaleCli -Arguments @('ip', '-4') | Write-Output
+}
+
+function Show-TailscalePeers {
+    $raw = Invoke-TailscaleCli -Arguments @('status', '--json') -AsJson
+    $j = $raw | ConvertFrom-Json
+    $peers = @($j.Peer.PSObject.Properties.Value)
+    if ($peers.Count -eq 0) { Write-Output '当前 tailnet 没有其他节点'; return }
+    $peers |
+        Select-Object HostName, @{N = 'IP'; E = { $_.TailscaleIPs[0] } }, OS, Online, LastSeen |
+        Sort-Object Online -Descending |
+        Format-Table -AutoSize | Out-String -Width 200 | Write-Output
+}
+
+function Test-TailscalePeer([string]$Target = '') {
+    if (-not $Target.Trim()) { throw "缺少目标：wb ts-ping -Target <主机名或 100.x>" }
+    Invoke-TailscaleCli -Arguments @('ping', '-c', '4', $Target.Trim()) | Write-Output
+}
+
+function Set-TailscaleServe([int]$Port = 59997, [int]$Http = 0) {
+    if ($Http -gt 0) {
+        Invoke-TailscaleCli -Arguments @('serve', "--http=$Http", '--bg', ("http://127.0.0.1:$Port")) -AllowEmpty | Write-Output
+    } else {
+        # tailnet 没开 HTTPS 时 serve --bg 会一直阻塞（不是报错），所以先探 CertDomains
+        # 再决定要不要发这条命令，否则整次调用会挂到超时。
+        # 注意 @($null).Count 是 1，必须先过滤掉空值再计数，否则这个守卫形同虚设。
+        $j = Invoke-TailscaleCli -Arguments @('status', '--json') -AsJson | ConvertFrom-Json
+        if (@($j.CertDomains | Where-Object { $_ }).Count -eq 0) {
+            throw "tailnet 未开启 HTTPS（CertDomains 为空），serve --bg 会一直卡住不返回。请到 admin 控制台开启 HTTPS Certificates，或改用明文：wb ts-serve -Port $Port -Http 80"
+        }
+        Invoke-TailscaleCli -Arguments @('serve', '--bg', ("http://127.0.0.1:$Port")) -AllowEmpty | Write-Output
+    }
+    Write-Output '--- 当前 serve 配置 ---'
+    Invoke-TailscaleCli -Arguments @('serve', 'status') -AllowEmpty | Write-Output
+}
+
+function Clear-TailscaleServe {
+    Invoke-TailscaleCli -Arguments @('serve', 'reset') -AllowEmpty | Write-Output
+    Write-Output '--- 当前 serve 配置 ---'
+    Invoke-TailscaleCli -Arguments @('serve', 'status') -AllowEmpty | Write-Output
+}
+
+function Set-TailscaleExitNode([string]$Mode = 'advertise', [string]$Node = '') {
+    switch ($Mode.Trim().ToLowerInvariant()) {
+        'advertise' { Invoke-TailscaleCli -Arguments @('set', '--advertise-exit-node') -AllowEmpty | Write-Output }
+        'use' {
+            if (-not $Node.Trim()) { throw "use 模式需要出口节点：wb ts-exit-node -Mode use -Target <主机名或 100.x>" }
+            Invoke-TailscaleCli -Arguments @('set', ('--exit-node=' + $Node.Trim())) -AllowEmpty | Write-Output
+        }
+        'off' { Invoke-TailscaleCli -Arguments @('set', '--exit-node=') -AllowEmpty | Write-Output }
+        default { throw "未知模式: $Mode（可选 advertise / use / off）" }
+    }
+    Write-Output '--- 当前状态 ---'
+    Invoke-TailscaleCli -Arguments @('status') -AllowEmpty | Write-Output
+}
+
+function Stop-TailscaleConnection {
+    Invoke-TailscaleCli -Arguments @('down') -AllowEmpty | Write-Output
+}
+
+function Uninstall-Tailscale {
+    Write-Step "卸载 Tailscale"
+    $svc = Get-Service Tailscale -ErrorAction SilentlyContinue
+    if ($svc) {
+        try { Stop-Service Tailscale -Force -ErrorAction Stop } catch { Write-Host "停服务失败：$($_.Exception.Message)" -ForegroundColor Yellow }
+    }
+    $msiUninstaller = Join-Path $env:ProgramFiles 'Tailscale\uninstall.exe'
+    if (Test-Path -LiteralPath $msiUninstaller) {
+        $escaped = $msiUninstaller.Replace("'", "''")
+        Invoke-ElevatedBlock "Start-Process '$escaped' -ArgumentList '/S' -Wait"
+    } else {
+        $scoopApp = Join-Path (Get-SandboxUserHome) 'scoop\apps\tailscale'
+        if (Test-Path -LiteralPath $scoopApp) {
+            $escaped = $scoopApp.Replace("'", "''")
+            Invoke-ElevatedBlock "Remove-Item -LiteralPath '$escaped' -Recurse -Force -ErrorAction SilentlyContinue"
         } else {
-            & $tsExe status 2>&1 | Out-String | Write-Host
+            Write-Host "未发现 Tailscale 安装痕迹" -ForegroundColor DarkGray
         }
     }
+    Get-Service Tailscale -ErrorAction SilentlyContinue | Select-Object Name, Status | Format-Table -AutoSize
 }
 
 function Show-EnvironmentStatus {
@@ -495,6 +683,58 @@ function Invoke-ReproduceFromCloud {
     Write-Host "在线快照环境复现全部完成！" -ForegroundColor Green
 }
 
+function Invoke-TailscaleMenu {
+    while ($true) {
+        Write-Host "`n------------- Tailscale 单项操作 -------------" -ForegroundColor Cyan
+        Write-Host "  [1] 组网状态总览"
+        Write-Host "  [2] 本机 Tailscale IP"
+        Write-Host "  [3] 节点列表"
+        Write-Host "  [4] 节点连通性测试 (ping)"
+        Write-Host "  [5] 把本地端口暴露到 tailnet (serve)"
+        Write-Host "  [c] 清除 serve 反代"
+        Write-Host "  [6] 出口节点设置 (advertise / use / off)"
+        Write-Host "  [7] 重新登录入网 (up)"
+        Write-Host "  [8] 断开组网 (down)"
+        Write-Host "  [9] 卸载 Tailscale"
+        Write-Host "  [b] 返回上级"
+        $c = Read-Host "请输入编号并回车"
+        try {
+            switch ($c.Trim().ToLowerInvariant()) {
+                '1' { Show-TailscaleStatus }
+                '2' { Show-TailscaleIp }
+                '3' { Show-TailscalePeers }
+                '4' {
+                    $t = Read-Host "目标主机名或 100.x"
+                    Test-TailscalePeer -Target $t
+                }
+                '5' {
+                    $p = Read-Host "本地端口 (回车用默认 59997)"
+                    $pv = 59997
+                    if ($p.Trim()) { [void][int]::TryParse($p.Trim(), [ref]$pv) }
+                    $h = Read-Host "走明文 HTTP 请填端口 (回车用 HTTPS；没开 HTTPS 时这里填 80)"
+                    $hv = 0
+                    if ($h.Trim()) { [void][int]::TryParse($h.Trim(), [ref]$hv) }
+                    Set-TailscaleServe -Port $pv -Http $hv
+                }
+                '6' {
+                    $m = Read-Host "模式 advertise / use / off"
+                    $n = ''
+                    if ($m.Trim().ToLowerInvariant() -eq 'use') { $n = Read-Host "出口节点主机名或 100.x" }
+                    Set-TailscaleExitNode -Mode $m.Trim() -Node $n
+                }
+                'c' { Clear-TailscaleServe }
+                '7' { Connect-Tailscale -Key $AuthKey }
+                '8' { Stop-TailscaleConnection }
+                '9' { Uninstall-Tailscale }
+                'b' { return }
+                default { Write-Host "无效选项，请重输" -ForegroundColor Yellow }
+            }
+        } catch {
+            Write-Host $_.Exception.Message -ForegroundColor Red
+        }
+    }
+}
+
 function Invoke-MenuLoop {
     while ($true) {
         Write-Host "`n================ Web Bridge 沙箱本地控制台 (wb) ================" -ForegroundColor Cyan
@@ -506,6 +746,7 @@ function Invoke-MenuLoop {
         Write-Host "  [6] 从仓库 config/scoopfile.json 一键复现环境"
         Write-Host "  [7] 导出当前满意环境配置 (scoopfile-export.json)"
         Write-Host "  [8] 全量一条龙部署 (1 + 3 + 4 + 5)"
+        Write-Host "  [9] Tailscale 单项操作 (状态/IP/节点/ping/serve/出口节点/断开)"
         Write-Host "  [0] 查看当前环境与服务状态"
         Write-Host "  [q] 退出"
         $choice = Read-Host "请输入编号并回车"
@@ -514,15 +755,16 @@ function Invoke-MenuLoop {
             '2' { Ensure-ScoopBuckets @('main','extras','versions','java') }
             '3' { Install-ReverseSuite }
             '4' { Setup-OpenSshService -AuthorizedKeysText $PubKey }
-            '5' { Setup-TailscaleDaemon -Key $AuthKey }
+            '5' { Setup-TailscaleDaemon -Key $AuthKey -HostName $Hostname -AcceptRoutes:$AcceptRoutes -EnableSsh:$EnableSsh }
             '6' { Invoke-ReproduceFromCloud }
             '7' { Export-EnvSnapshot }
             '8' {
                 Install-BaseFoundation
                 Install-ReverseSuite
                 Setup-OpenSshService -AuthorizedKeysText $PubKey
-                Setup-TailscaleDaemon -Key $AuthKey
+                Setup-TailscaleDaemon -Key $AuthKey -HostName $Hostname -AcceptRoutes:$AcceptRoutes -EnableSsh:$EnableSsh
             }
+            '9' { Invoke-TailscaleMenu }
             '0' { Show-EnvironmentStatus }
             'q' { break }
             default { Write-Host "无效选项，请重输" -ForegroundColor Yellow }
@@ -531,22 +773,37 @@ function Invoke-MenuLoop {
 }
 
 switch ($Action.ToLowerInvariant()) {
-    'status'    { Show-EnvironmentStatus }
-    'init'      { Install-BaseFoundation }
-    'buckets'   { Ensure-ScoopBuckets @('main','extras','versions','java') }
-    're'        { Install-ReverseSuite }
-    'sshd'      { Setup-OpenSshService -AuthorizedKeysText $PubKey }
-    'tailscale' { Setup-TailscaleDaemon -Key $AuthKey }
-    'reproduce' { Invoke-ReproduceFromCloud }
-    'export'    { Export-EnvSnapshot }
-    'all'       {
+    'status'        { Show-EnvironmentStatus }
+    'init'          { Install-BaseFoundation }
+    'buckets'       { Ensure-ScoopBuckets @('main','extras','versions','java') }
+    're'            { Install-ReverseSuite }
+    'sshd'          { Setup-OpenSshService -AuthorizedKeysText $PubKey }
+    'tailscale'     { Setup-TailscaleDaemon -Key $AuthKey -HostName $Hostname -AcceptRoutes:$AcceptRoutes -EnableSsh:$EnableSsh }
+    'ts-install'    { Install-TailscaleDaemon }
+    'ts-up'         { Connect-Tailscale -Key $AuthKey -HostName $Hostname -AcceptRoutes:$AcceptRoutes -EnableSsh:$EnableSsh }
+    'ts-status'     { Show-TailscaleStatus }
+    'ts-ip'         { Show-TailscaleIp }
+    'ts-peers'      { Show-TailscalePeers }
+    'ts-ping'       { Test-TailscalePeer -Target $Target }
+    'ts-serve'      { Set-TailscaleServe -Port $Port -Http $Http }
+    'ts-serve-off'  { Clear-TailscaleServe }
+    'ts-exit-node'  { Set-TailscaleExitNode -Mode $Mode -Node $Target }
+    'ts-down'       { Stop-TailscaleConnection }
+    'ts-uninstall'  { Uninstall-Tailscale }
+    'reproduce'     { Invoke-ReproduceFromCloud }
+    'export'        { Export-EnvSnapshot }
+    'all'           {
         Install-BaseFoundation
         Install-ReverseSuite
         Setup-OpenSshService -AuthorizedKeysText $PubKey
-        Setup-TailscaleDaemon -Key $AuthKey
+        Setup-TailscaleDaemon -Key $AuthKey -HostName $Hostname -AcceptRoutes:$AcceptRoutes -EnableSsh:$EnableSsh
     }
-    'menu'      { Invoke-MenuLoop }
-    default     {
-        Write-Host "用法: wb [menu|status|init|buckets|re|sshd|tailscale|reproduce|export|all]" -ForegroundColor Yellow
+    'menu'          { Invoke-MenuLoop }
+    default         {
+        Write-Host "用法: wb <action> [参数]" -ForegroundColor Yellow
+        Write-Host "  menu | status | init | buckets | re | sshd | tailscale | reproduce | export | all" -ForegroundColor Yellow
+        Write-Host "  ts-install | ts-up | ts-status | ts-ip | ts-peers | ts-ping | ts-serve | ts-serve-off | ts-exit-node | ts-down | ts-uninstall" -ForegroundColor Yellow
+        Write-Host "参数: -AuthKey <key>  -PubKey <keys>  -Target <host|100.x>  -Port <n>  -Http <port>  -Mode advertise|use|off" -ForegroundColor Yellow
+        Write-Host "      -Hostname <name>  -AcceptRoutes  -EnableSsh" -ForegroundColor Yellow
     }
 }

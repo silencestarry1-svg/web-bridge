@@ -16,7 +16,7 @@
    - **快照母版**（`config/scoopfile.json`）：保存你的满意环境清单（软件桶 + 应用 + Pip 库）。
   - **模板层**（`templates/*.json`）：内置五大临时沙箱专属模板包：
     - `sandbox-quick.json`：一键唤起商店安装 **Windows Terminal**、快速打开 **Outlook**、原子切换目录执行 **`checkHealth.ps1`**、云机剪贴板读写。
-    - `tailscale.json`：**安装启动 tailscaled**、**登录入网 (`up`)**、状态 / 节点 / IP 一览、`ping` 排障、`serve` 反代本机端口、**出口节点**、断开与卸载。
+    - `tailscale.json`：**一键装 Tailscale 并入网**、**只装服务不登录**、**登录入网 (`up`)**、状态 / 节点 / IP 一览、`ping` 排障、`serve` 反代本机端口（默认明文 HTTP，避开未开 HTTPS 时的卡死）与**清除反代**、**出口节点**、断开与卸载。
     - `python-scoop.json`：**南京大学镜像 (`mirror.nju.edu.cn`) 免代理全新安装 Scoop 与最新版 Python**、**📤 导出当前满意环境快照**、**⚡ 新沙箱一键完整复现**。
     - `china-apps.json`：国内镜像一键直装 **LightWAN**、**开局三件套 (`LightWAN + WezTerm + Neovim`)**、按需安装 **Yazi / NeoHtop / qutebrowser / 7-Zip** 及已装软件盘点。
     - `ssh-setup.json`：Scoop **OpenSSH 服务注册与公钥配置**、状态检查与密钥生成。
@@ -84,3 +84,37 @@ node scripts/check-commands.mjs
 ```
 
 它会检查 ASCII、长度、占位符残留、重复 id、prelude 编码，并打印每条命令的编译后长度。
+
+---
+
+## 五、`scripts/wb.ps1` 命令行（网页卡片与终端共用同一套逻辑）
+
+沙箱里可以直接 `wb <action>`，也可以只点卡片——两边走的是同一份实现。
+
+**一键类**
+
+| 命令 | 作用 |
+| --- | --- |
+| `wb tailscale` | 装 Tailscale + 注册启动 tailscaled + 入网登录 |
+| `wb all` | init + 逆向套件 + sshd + tailscale |
+| `wb sshd` | 启用并配置 sshd（优先系统内置 OpenSSH.Server，失败退回 Scoop） |
+
+**Tailscale 单项**
+
+| 命令 | 作用 |
+| --- | --- |
+| `wb ts-install` | 只装并注册服务，不登录 |
+| `wb ts-up [-Hostname x] [-AcceptRoutes] [-EnableSsh]` | 只做登录入网 |
+| `wb ts-status` / `wb ts-ip` / `wb ts-peers` | 状态总览 / 本机 IP / 节点列表 |
+| `wb ts-ping -Target <host 或 100.x>` | 连通性测试 |
+| `wb ts-serve [-Port 59997] [-Http 80]` | 把本地端口反代到 tailnet |
+| `wb ts-serve-off` | 清除所有 serve 反代 |
+| `wb ts-exit-node [-Mode advertise/use/off] [-Target <node>]` | 出口节点 |
+| `wb ts-down` / `wb ts-uninstall` | 断开组网 / 卸载 |
+
+两个坑已经写进代码，别再踩：
+
+- **`tailscale serve --bg` 在没开 HTTPS 的 tailnet 上会一直阻塞**（不报错、不返回，直到超时）。
+  所以 `ts-serve` 会先探 `CertDomains`，为空就立刻给出可操作的报错，默认改走 `--http=80` 明文。
+- **`@($null).Count` 等于 1**。用 `@($j.CertDomains).Count -eq 0` 判断「空」是错的，必须先
+  `Where-Object { $_ }` 过滤再计数，否则守卫形同虚设。

@@ -3,12 +3,12 @@
   "templates": [
     {
       "id": "ts-install",
-      "title": "🌐 安装 Tailscale 并启动服务",
-      "subtitle": "装 tailscaled 并注册为系统服务；填 AuthKey 直接入网，留空返回网页授权链接",
+      "title": "🌐 一键装 Tailscale 并入网",
+      "subtitle": "装 tailscaled + 注册系统服务 + 入网；填 AuthKey 直接登录，留空返回网页授权链接",
       "api": "ps-exec",
       "usePrelude": true,
       "timeoutMs": 600000,
-      "tags": ["Tailscale", "安装"],
+      "tags": ["Tailscale", "安装", "一键"],
       "params": [
         {
           "key": "authKey",
@@ -19,6 +19,16 @@
         }
       ],
       "command": "$f=Join-Path (Get-SandboxDownloadsDir) 'wb.ps1';iwr '{{url:scripts/wb.ps1}}' -OutFile $f -UseBasicParsing;$x=Get-Content -LiteralPath $f -Raw -Encoding UTF8;[IO.File]::WriteAllText($f,$x,(New-Object Text.UTF8Encoding($true)));& powershell -NoProfile -ExecutionPolicy Bypass -File $f -Action tailscale -AuthKey {{ps:authKey}} 2>&1|Out-String"
+    },
+    {
+      "id": "ts-service-only",
+      "title": "⚙️ 只装 Tailscale 服务（不登录）",
+      "subtitle": "只装 tailscaled 并注册启动系统服务，不碰登录态；后续用 ts-up 单独入网",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "timeoutMs": 600000,
+      "tags": ["Tailscale", "安装"],
+      "command": "$f=Join-Path (Get-SandboxDownloadsDir) 'wb.ps1';iwr '{{url:scripts/wb.ps1}}' -OutFile $f -UseBasicParsing;$x=Get-Content -LiteralPath $f -Raw -Encoding UTF8;[IO.File]::WriteAllText($f,$x,(New-Object Text.UTF8Encoding($true)));& powershell -NoProfile -ExecutionPolicy Bypass -File $f -Action ts-install 2>&1|Out-String"
     },
     {
       "id": "ts-up",
@@ -107,7 +117,7 @@
     {
       "id": "ts-serve",
       "title": "🔗 把本地端口暴露到 tailnet",
-      "subtitle": "tailscale serve --bg 反代本机端口，仅同 tailnet 节点可访问",
+      "subtitle": "默认走明文 HTTP（tailnet 没开 HTTPS 也能用）；httpPort 填 0 才走 HTTPS，且需 admin 控制台已开启 HTTPS Certificates",
       "api": "ps-exec",
       "usePrelude": true,
       "timeoutMs": 120000,
@@ -120,9 +130,27 @@
           "default": 59997,
           "min": 1,
           "max": 65535
+        },
+        {
+          "key": "httpPort",
+          "label": "tailnet 上对外端口（0 = 走 HTTPS）",
+          "type": "number",
+          "default": 80,
+          "min": 0,
+          "max": 65535
         }
       ],
-      "command": "$t=Get-TailscaleExe;$p={{num:port}};& $t serve --bg (\"http://127.0.0.1:$p\") 2>&1|Out-String;'--- current serve config ---';& $t serve status 2>&1|Out-String"
+      "command": "$t=Get-TailscaleExe;$p={{num:port}};$h={{num:httpPort}};if($h -gt 0){& $t serve --http=$h --bg (\"http://127.0.0.1:$p\") 2>&1|Out-String}else{$j=(& $t status --json 2>$null|Out-String)|ConvertFrom-Json;if(@($j.CertDomains|Where-Object{$_}).Count -eq 0){throw 'tailnet has no HTTPS cert domain, serve --bg would hang forever; enable HTTPS Certificates in the admin console or set httpPort to 80'};& $t serve --bg (\"http://127.0.0.1:$p\") 2>&1|Out-String};'--- current serve config ---';& $t serve status 2>&1|Out-String"
+    },
+    {
+      "id": "ts-serve-off",
+      "title": "🚫 清除 serve 反代",
+      "subtitle": "serve reset：撤掉所有通过 tailnet 暴露的本地端口",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "timeoutMs": 120000,
+      "tags": ["Tailscale", "Serve"],
+      "command": "$t=Get-TailscaleExe;& $t serve reset 2>&1|Out-String;'--- current serve config ---';& $t serve status 2>&1|Out-String"
     },
     {
       "id": "ts-exit-node",

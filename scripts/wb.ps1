@@ -456,7 +456,8 @@ function Export-EnvSnapshot {
     }
     $out = ([ordered]@{ buckets = $cleanBuckets; apps = $cleanApps; pipPackages = $pipList }) | ConvertTo-Json -Depth 5
     $saveFile = Join-Path (Get-SandboxDownloadsDir) 'scoopfile-export.json'
-    Set-Content -LiteralPath $saveFile -Value $out -Encoding UTF8
+    # 无 BOM：这份 JSON 常被直接当 config/scoopfile.json 提交，而 JSON.parse 遇 BOM 会直接报错
+    [IO.File]::WriteAllText($saveFile, $out, (New-Object System.Text.UTF8Encoding($false)))
     try { Set-Clipboard -Value $out } catch {}
     Write-Host "已导出至 $saveFile 并复制到剪贴板！" -ForegroundColor Green
     Write-Output $out

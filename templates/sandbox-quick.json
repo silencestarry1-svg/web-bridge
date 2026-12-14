@@ -78,9 +78,9 @@
       "params": [
         {
           "key": "openWin",
-          "label": "同时弹出资源管理器",
+          "label": "同时弹出资源管理器（受限沙箱可关闭）",
           "type": "switch",
-          "default": true
+          "default": false
         }
       ],
       "command": "$d=Get-SandboxDownloadsDir;if({{openWin}}){Start-GuiOrLauncher -FilePath 'explorer.exe' -ArgumentList @($d)|Out-Null};Get-ChildItem -LiteralPath $d -Force|Sort-Object LastWriteTime -Descending|Select-Object Mode,@{N='MB';E={if($_.PSIsContainer){'<DIR>'}else{[math]::Round($_.Length/1MB,2)}}},LastWriteTime,Name|Format-Table -AutoSize|Out-String"

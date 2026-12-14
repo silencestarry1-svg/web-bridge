@@ -312,8 +312,8 @@ function Get-KnownAppTable {
         [pscustomobject]@{ Id = 'wt';          Name = 'Windows Terminal'; Paths = @((Join-Path $local 'Microsoft\WindowsApps\wt.exe')) }
         [pscustomobject]@{ Id = 'ghidra';      Name = 'Ghidra';           Paths = @((Join-Path $apps 'ghidra\current\ghidraRun.bat')) }
         [pscustomobject]@{ Id = 'x64dbg';      Name = 'x64dbg';           Paths = @((Join-Path $shim 'x64dbg.exe'), (Join-Path $apps 'x64dbg\current\release\x64\x64dbg.exe')) }
-        [pscustomobject]@{ Id = 'imhex';       Name = 'ImHex';            Paths = @((Join-Path $shim 'imhex.exe')) }
-        [pscustomobject]@{ Id = 'tailscale';   Name = 'Tailscale';        Paths = @((Join-Path $pf 'Tailscale\tailscale-ipn.exe')) }
+        [pscustomobject]@{ Id = 'imhex';       Name = 'ImHex';            Paths = @((Join-Path $shim 'imhex.exe'), (Join-Path $apps 'imhex\current\ImHex.exe'), (Join-Path $pf 'ImHex\imhex.exe')) }
+        [pscustomobject]@{ Id = 'tailscale';   Name = 'Tailscale';        Paths = @((Join-Path $pf 'Tailscale\tailscale-ipn.exe'), (Join-Path $apps 'tailscale\current\tailscale-ipn.exe'), (Join-Path $shim 'tailscale-ipn.exe')) }
     )
 }
 

@@ -47,7 +47,7 @@
           "placeholder": "C:\\Path\\To\\App.exe"
         }
       ],
-      "command": "$id={{ps:app}};$p={{ps:path}}.Trim();if($id -eq 'custom'){if(-not $p){throw 'path is required when app=custom'};if(-not(Test-Path -LiteralPath $p)){throw ('not found: '+$p)};Start-Process -FilePath $p;'launched: '+$p;return};$x=Resolve-KnownApp $id;if(-not $x){throw ($id+' is not installed, run the install template first')};Start-Process -FilePath $x;'launched: '+$x"
+      "command": "$id={{ps:app}};$p={{ps:path}}.Trim();if($id -eq 'custom'){if(-not $p){throw 'path is required when app=custom'};if(-not(Test-Path -LiteralPath $p)){throw ('not found: '+$p)};Start-Process -FilePath $p -WorkingDirectory (Split-Path -Parent $p);'launched: '+$p;return};$x=Resolve-KnownApp $id;if(-not $x){throw ($id+' is not installed, run the install template first')};Start-Process -FilePath $x -WorkingDirectory (Split-Path -Parent $x);'launched: '+$x"
     },
     {
       "id": "install-dev-analysis-suite",

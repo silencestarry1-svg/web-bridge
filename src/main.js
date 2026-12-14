@@ -1,281 +1,574 @@
 import { createStore } from "./core/state.js";
 import {
-  detectEnvironmentId,
-  resolveActiveEndpoint,
-  executeCommandSyncStart
+  detectDefaultUrls,
+  checkAgentHealth,
+  autoProbeAgentUrls,
+  killAgentTask,
+  executeAgentStreamSyncStart,
+  executeTaskManagerSyncStart
 } from "./core/transport.js";
 import {
   fetchJsonResource,
   loadTemplateCatalog,
   assembleCatalog
 } from "./core/template-engine.js";
-import { createEndpointBar } from "./ui/endpoint-bar.js";
-import { createTemplatePanel } from "./ui/template-panel.js";
-import { createConsolePanel } from "./ui/console-panel.js";
-import { escapeHtml, showToast } from "./ui/dom.js";
+import { showToast } from "./ui/dom.js";
+import { createTopbar } from "./ui/topbar.js";
+import { createCommandView } from "./ui/command-view.js";
+import { createFilesView } from "./ui/files-view.js";
+import { createAppsView } from "./ui/apps-view.js";
+import { createTmBootstrapView, buildBootstrapCommand } from "./ui/tm-bootstrap-view.js";
+import { createTerminalDock } from "./ui/terminal-dock.js";
 
-async function bootstrapWorkbench() {
-  const appRoot = document.getElementById("app") || document.body;
+const NAV_ITEMS = [
+  { id: "commands", icon: "⚡", label: "命令" },
+  { id: "files", icon: "📁", label: "文件" },
+  { id: "apps", icon: "🚀", label: "应用" },
+  { id: "tm", icon: "🔧", label: "59997" }
+];
+
+async function bootstrapApp() {
+  const appEl = document.getElementById("app");
   const runtime = window.__WEB_BRIDGE_RUNTIME__ || {
-    mode: "module",
-    sha: "direct",
-    shortSha: "DIRECT",
-    sourceLabel: "Direct Module",
-    baseRoot: new URL("../", import.meta.url).href
+    mode: "local",
+    isSelfHosted: false,
+    sha: "local",
+    shortSha: "LOCAL",
+    sourceLabel: "本地开发",
+    baseRoot: new URL("../", import.meta.url).href,
+    forceUpdateApp: () => location.reload()
   };
-
-  const baseRoot = runtime.baseRoot || new URL("../", import.meta.url).href;
-  const isLocal = runtime.mode === "local";
 
   let endpointsConfig;
   let repoGroups = [];
+  let catalog = { groups: [], allTemplates: [] };
 
   try {
-    const endpointsUrl = new URL("config/endpoints.json", baseRoot).toString();
-    endpointsConfig = await fetchJsonResource(endpointsUrl, isLocal);
-    const initialCatalog = await loadTemplateCatalog(baseRoot, {
-      bustCache: isLocal,
-      customTemplates: []
-    });
-    repoGroups = initialCatalog.groups;
+    endpointsConfig = await fetchJsonResource(new URL("config/endpoints.json", runtime.baseRoot).toString());
   } catch (err) {
-    appRoot.innerHTML = `
-      <div style="max-width:560px;margin:40px auto;padding:20px;border-radius:12px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b">
-        <h3 style="margin-top:0">⚠️ 初始化配置与模板失败</h3>
-        <p>${escapeHtml(err.message)}</p>
-        <button onclick="location.reload()" style="padding:8px 16px;border:0;border-radius:6px;background:#dc2626;color:#fff;cursor:pointer">重新加载</button>
-      </div>
-    `;
+    appEl.innerHTML = `<div style="padding:32px;color:#b91c1c;font-family:system-ui">加载 config/endpoints.json 失败：${err.message}</div>`;
     return;
   }
 
   const store = createStore(runtime);
+  const detected = detectDefaultUrls(endpointsConfig);
+  const initPatch = {};
 
-  // Auto-select environment on first visit based on User-Agent (MuMu Android vs Cloud PC Desktop)
-  if (!store.getState().selectedEnvId) {
-    store.setState(
-      { selectedEnvId: detectEnvironmentId(endpointsConfig) },
-      { persist: true, notify: false }
-    );
+  // When opened directly from wb_server.py (http://127.0.0.1:18999/ or http://10.0.2.2:18999/),
+  // always bind agentBaseUrl to current same-origin so MuMu never sticks on stale 127.0.0.1!
+  if (runtime.isSelfHosted && location.port) {
+    initPatch.agentBaseUrl = location.origin;
+    initPatch.backendMode = "agent";
+  } else if (!store.getState().agentBaseUrl) {
+    initPatch.agentBaseUrl = detected.agentBaseUrl;
+  }
+  if (!store.getState().tmBaseUrl) {
+    initPatch.tmBaseUrl = detected.tmBaseUrl;
+  }
+  if (Object.keys(initPatch).length) {
+    store.setState(initPatch, { persist: true, notify: false });
   }
 
-  function getCatalog() {
-    return assembleCatalog(repoGroups, store.getState().customTemplates);
+  try {
+    const loaded = await loadTemplateCatalog(runtime.baseRoot, {
+      customTemplates: store.getState().customTemplates
+    });
+    repoGroups = loaded.groups.filter((g) => !g.isCustomGroup);
+    catalog = loaded;
+  } catch (err) {
+    showToast("模板目录加载异常: " + err.message, 4000);
   }
 
-  function getEndpointsConfig() {
-    return endpointsConfig;
-  }
-
-  // Build application skeleton layout
-  appRoot.innerHTML = `
-    <div class="wb-shell">
-      <header class="wb-topbar">
-        <div class="wb-brand">
-          <div class="wb-logo">WB</div>
-          <div>
-            <div class="wb-brand-title">Web Bridge 云机工作台</div>
-            <div class="wb-brand-sub">免粘贴模块化命令面板 · 云机 (127.0.0.1) & MuMu (10.0.2.2) 双端自适应</div>
-          </div>
-        </div>
-        <div class="wb-topbar-actions">
-          <span class="wb-runtime-pill" id="wb-runtime-badge" title="当前加载的代码源与版本提交">
-            📦 ${escapeHtml(runtime.sourceLabel || runtime.shortSha)}
-          </span>
-          <button type="button" class="btn btn-secondary btn-sm" id="wb-btn-hot-tpl" title="无需刷新页面，直接拉取最新接口配置与命令模板">
-            🔄 热更新模板
-          </button>
-          <button type="button" class="btn btn-ghost btn-sm" id="wb-btn-pull-code" title="绕过所有缓存拉取 GitHub 最新提交并重载整个工作台">
-            ⚡ 拉取最新代码
-          </button>
-        </div>
-      </header>
-
-      <div id="wb-endpoint-slot"></div>
-
-      <div class="wb-mobile-switch" id="wb-mobile-switch">
-        <button type="button" class="btn btn-primary" data-mob-tab="templates">🧩 命令模板库</button>
-        <button type="button" class="btn btn-secondary" data-mob-tab="console" id="wb-mob-console-btn">💻 终端与回显</button>
+  // Mount Full-Viewport Web Desktop Shell
+  appEl.innerHTML = `
+    <div class="wbd-app">
+      <header class="wbd-topbar" id="wbd-topbar"></header>
+      <div id="wbd-alert-strip"></div>
+      <div class="wbd-mobile-bar" id="wbd-mobile-bar">
+        <button type="button" class="wbd-top-btn active" id="mob-btn-ws">🖥️ 工作区</button>
+        <button type="button" class="wbd-top-btn" id="mob-btn-term">💻 终端</button>
       </div>
-
-      <main class="wb-main-grid">
-        <section id="wb-left-col"></section>
-        <aside id="wb-right-col"></aside>
-      </main>
+      <div class="wbd-body">
+        <nav class="wbd-rail" id="wbd-rail"></nav>
+        <main class="wbd-workspace" id="wbd-workspace">
+          <div id="pane-commands" style="height:100%"></div>
+          <div id="pane-files" style="height:100%;display:none"></div>
+          <div id="pane-apps" style="height:100%;display:none"></div>
+          <div id="pane-tm" style="height:100%;display:none"></div>
+        </main>
+        <div class="wbd-resizer" id="wbd-resizer" title="拖动调整终端面板宽度"></div>
+        <aside class="wbd-terminal-dock" id="wbd-terminal"></aside>
+      </div>
     </div>
   `;
 
-  const endpointSlot = appRoot.querySelector("#wb-endpoint-slot");
-  const leftCol = appRoot.querySelector("#wb-left-col");
-  const rightCol = appRoot.querySelector("#wb-right-col");
-  const runtimeBadge = appRoot.querySelector("#wb-runtime-badge");
-  const mobConsoleBtn = appRoot.querySelector("#wb-mob-console-btn");
+  const topbarSlot = appEl.querySelector("#wbd-topbar");
+  const alertSlot = appEl.querySelector("#wbd-alert-strip");
+  const railSlot = appEl.querySelector("#wbd-rail");
+  const workspaceEl = appEl.querySelector("#wbd-workspace");
+  const resizerEl = appEl.querySelector("#wbd-resizer");
+  const terminalEl = appEl.querySelector("#wbd-terminal");
+  const mobWsBtn = appEl.querySelector("#mob-btn-ws");
+  const mobTermBtn = appEl.querySelector("#mob-btn-term");
 
-  function handleRunCommand({ taskId, title, apiId, command, timeoutMs }) {
-    const state = store.getState();
-    const activeEnv = resolveActiveEndpoint(endpointsConfig, state);
-    const urlInput = document.getElementById("wb-endpoint-url-input");
-    const effectiveBaseUrl =
-      state.selectedEnvId === "custom"
-        ? (urlInput ? urlInput.value.trim() : state.customBaseUrl) || activeEnv.baseUrl
-        : activeEnv.baseUrl;
+  const paneMap = {
+    commands: appEl.querySelector("#pane-commands"),
+    files: appEl.querySelector("#pane-files"),
+    apps: appEl.querySelector("#pane-apps"),
+    tm: appEl.querySelector("#pane-tm")
+  };
 
-    const apis = (endpointsConfig && endpointsConfig.apis) || {};
-    const apiDef = apis[apiId] || apis[endpointsConfig.defaultApi || "ps-exec"];
+  // Apply persisted terminal width on desktop
+  const applyTerminalWidth = (px) => {
+    const clamped = Math.max(300, Math.min(Math.round(window.innerWidth * 0.72), Number(px) || 480));
+    terminalEl.style.width = `${clamped}px`;
+  };
+  applyTerminalWidth(store.getState().terminalWidthPx);
 
-    // CRITICAL: Start fetch synchronously on the user click stack BEFORE updating UI state
-    const execPromise = executeCommandSyncStart({
-      baseUrl: effectiveBaseUrl,
-      apiId,
-      apiDef,
-      command,
-      title,
-      envLabel: activeEnv.name,
-      timeoutMs: timeoutMs || state.timeoutMs || endpointsConfig.defaultTimeoutMs || 120000
-    });
+  // Drag resizer
+  let dragging = false;
+  resizerEl.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    dragging = true;
+    resizerEl.classList.add("dragging");
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const width = Math.max(300, Math.min(Math.round(window.innerWidth * 0.72), window.innerWidth - e.clientX));
+    terminalEl.style.width = `${width}px`;
+  });
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    resizerEl.classList.remove("dragging");
+    const finalWidth = parseInt(terminalEl.style.width, 10) || 480;
+    store.setState({ terminalWidthPx: finalWidth }, { persist: true, notify: false });
+  });
 
-    store.setState(
-      {
-        runningTaskId: taskId || "__running__",
-        mobileTab: "console"
-      },
-      { persist: false, notify: true }
+  // Mobile switcher
+  mobWsBtn.onclick = () => store.setState({ mobilePane: "workspace" }, { persist: false, notify: true });
+  mobTermBtn.onclick = () => store.setState({ mobilePane: "terminal" }, { persist: false, notify: true });
+
+  // ── Core Actions ────────────────────────────────────────────────────────
+
+  let terminalDock;
+  let filesView;
+  let appsView;
+  let commandView;
+
+  async function probeAgent(overrideUrl, { silent = false } = {}) {
+    const s = store.getState();
+    const targetUrl = overrideUrl || s.agentBaseUrl;
+    const health = await checkAgentHealth(targetUrl, s.agentToken, 3000);
+    const patch = { agentHealth: health };
+    if (health.online && health.info) {
+      if (!s.terminalCwd && health.info.downloads) patch.terminalCwd = health.info.downloads;
+      if (!s.fsPath && health.info.downloads) patch.fsPath = health.info.downloads;
+    }
+    store.setState(patch, { persist: Boolean(patch.terminalCwd || patch.fsPath), notify: true });
+    if (!silent) {
+      showToast(health.online ? `🟢 自有服务端已连接 (${health.latencyMs}ms)` : `🟠 连接失败: ${health.message}`);
+    }
+    if (health.online && filesView) {
+      filesView.resetLoaded();
+    }
+    return health;
+  }
+
+  async function autoDetectAgent() {
+    const s = store.getState();
+    const candidates = Array.from(
+      new Set([
+        s.agentBaseUrl,
+        detected.agentBaseUrl,
+        "http://127.0.0.1:18999",
+        "http://10.0.2.2:18999"
+      ].filter(Boolean))
     );
+    showToast("正在探测本机与 MuMu 自有服务端...");
+    const found = await autoProbeAgentUrls(candidates, s.agentToken);
+    if (found) {
+      const patch = {
+        agentBaseUrl: found.url,
+        backendMode: "agent",
+        agentHealth: found.health
+      };
+      if (found.health.info && found.health.info.downloads) {
+        if (!s.terminalCwd) patch.terminalCwd = found.health.info.downloads;
+        if (!s.fsPath) patch.fsPath = found.health.info.downloads;
+      }
+      store.setState(patch);
+      if (filesView) filesView.resetLoaded();
+      showToast(`🟢 自动发现自有服务端: ${found.url}`);
+    } else {
+      store.setState({
+        agentHealth: { status: "fail", online: false, info: null, latencyMs: null, message: "未发现" }
+      });
+      showToast("未探测到运行中的 :18999 服务，可点击「59997」一键部署启动", 3500);
+    }
+  }
 
-    execPromise.then((record) => {
+  function runCommand({
+    title = "执行命令",
+    command,
+    shell = "ps",
+    cwd,
+    timeoutMs,
+    forceBackend,
+    baseUrlOverride
+  }) {
+    const state = store.getState();
+    if (state.runningTask) {
+      showToast("当前已有任务在运行，请等待完成或点击中止");
+      return Promise.resolve(null);
+    }
+
+    const backend = forceBackend || state.backendMode || "agent";
+    const effCwd = cwd !== undefined ? cwd : state.terminalCwd || "";
+    const effTimeoutMs = Number(timeoutMs) || state.timeoutMs || 180000;
+
+    let started;
+    if (backend === "agent") {
+      const targetUrl = baseUrlOverride || state.agentBaseUrl;
+      const headerPrefix = `$ [${new Date().toLocaleTimeString("zh-CN", { hour12: false })}] ${title} (Agent · ${
+        shell === "cmd" ? "CMD" : "PS"
+      }${effCwd ? " @ " + effCwd : ""})\n${"─".repeat(44)}\n`;
+
+      // Start fetch synchronously on the user gesture stack!
+      started = executeAgentStreamSyncStart({
+        baseUrl: targetUrl,
+        token: state.agentToken,
+        command,
+        shell,
+        cwd: effCwd,
+        title,
+        timeoutSec: Math.round(effTimeoutMs / 1000),
+        onChunk: (_chunk, fullText) => {
+          const cur = store.getState().runningTask;
+          if (cur && cur.taskId === started.taskId) {
+            cur.liveText = headerPrefix + fullText;
+            if (terminalDock) terminalDock.updateLiveOutput(cur.liveText);
+          }
+        }
+      });
+
       store.setState(
         {
-          runningTaskId: null,
-          pingState: record.ok
-            ? { status: "ok", latencyMs: record.durationMs, message: `在线 ${record.durationMs}ms` }
-            : state.pingState
+          runningTask: {
+            taskId: started.taskId,
+            title,
+            backend: "agent",
+            startedAt: Date.now(),
+            liveText: headerPrefix + "⏳ 等待输出...\n"
+          },
+          mobilePane: window.innerWidth <= 960 ? "terminal" : state.mobilePane
         },
-        { persist: false, notify: false }
+        { persist: false, notify: true }
       );
-      store.addHistoryEntry(record);
+    } else {
+      const targetUrl = baseUrlOverride || state.tmBaseUrl;
+      started = executeTaskManagerSyncStart({
+        baseUrl: targetUrl,
+        shell,
+        command,
+        title,
+        timeoutMs: effTimeoutMs
+      });
+
+      store.setState(
+        {
+          runningTask: {
+            taskId: started.taskId,
+            title,
+            backend: "taskmanager",
+            startedAt: Date.now(),
+            liveText: `⏳ 正在通过 59997 (${targetUrl}) 同步执行 [${title}]...\n`
+          },
+          mobilePane: window.innerWidth <= 960 ? "terminal" : state.mobilePane
+        },
+        { persist: false, notify: true }
+      );
+    }
+
+    if (terminalDock) terminalDock.showOutputTab();
+
+    return started.promise.then((result) => {
+      store.setState({ runningTask: null }, { persist: false, notify: false });
+      store.addHistoryEntry(result);
+      return result;
     });
   }
 
-  const endpointBar = createEndpointBar({
-    container: endpointSlot,
-    store,
-    getEndpointsConfig
-  });
+  async function killCurrentTask() {
+    const s = store.getState();
+    if (!s.runningTask || s.runningTask.backend !== "agent") return;
+    showToast("正在中止运行中的命令...");
+    await killAgentTask(s.agentBaseUrl, s.agentToken, s.runningTask.taskId);
+  }
 
-  let consolePanel;
-  const templatePanel = createTemplatePanel({
-    container: leftCol,
-    store,
-    getCatalog,
-    getEndpointsConfig,
-    onRunCommand: handleRunCommand,
-    onSendToConsole: (draft) => {
-      if (consolePanel) consolePanel.setCommandDraft(draft);
-    }
-  });
-
-  consolePanel = createConsolePanel({
-    container: rightCol,
-    store,
-    getEndpointsConfig,
-    onRunCommand: handleRunCommand,
-    onSaveAsTemplate: (draftTpl) => {
-      templatePanel.openTemplateEditorModal({ initialTemplate: draftTpl });
-    }
-  });
-
-  // Mobile tab switching
-  appRoot.querySelectorAll("[data-mob-tab]").forEach((btn) => {
-    btn.onclick = () => {
-      store.setState({ mobileTab: btn.getAttribute("data-mob-tab") }, { persist: false, notify: true });
-    };
-  });
-
-  // Hot-reload templates & endpoint configs without full page reload
-  appRoot.querySelector("#wb-btn-hot-tpl").onclick = async () => {
-    const btn = appRoot.querySelector("#wb-btn-hot-tpl");
-    btn.disabled = true;
-    btn.textContent = "⏳ 同步中...";
-    try {
-      let targetRoot = baseRoot;
-      let labelSuffix = "";
-
-      if (typeof runtime.resolveHotTemplateRoot === "function") {
-        try {
-          const hot = await runtime.resolveHotTemplateRoot();
-          if (hot && hot.root) {
-            targetRoot = hot.root;
-            labelSuffix = ` · ${hot.label}`;
+  function probeTm(tmUrl) {
+    const started = executeTaskManagerSyncStart({
+      baseUrl: tmUrl,
+      shell: "ps",
+      command: "$PSVersionTable.PSVersion.ToString()",
+      title: "探测 59997",
+      timeoutMs: 8000
+    });
+    store.setState(
+      { tmHealth: { status: "checking", online: false, latencyMs: null, message: "探测中..." } },
+      { persist: false, notify: true }
+    );
+    started.promise.then((res) => {
+      store.setState(
+        {
+          tmHealth: {
+            status: res.ok ? "ok" : "fail",
+            online: res.ok,
+            latencyMs: res.durationMs,
+            message: res.ok ? `PS ${String(res.outputText || "").trim()}` : res.outputText
           }
-        } catch (_) {}
-      }
-
-      const nextEndpoints = await fetchJsonResource(
-        new URL("config/endpoints.json", targetRoot).toString(),
-        true
+        },
+        { persist: false, notify: true }
       );
-      const nextCatalog = await loadTemplateCatalog(targetRoot, {
-        bustCache: true,
-        customTemplates: []
-      });
+      showToast(res.ok ? `🟢 59997 可用 (${res.durationMs}ms)` : "🔴 59997 不可达");
+    });
+  }
 
-      endpointsConfig = nextEndpoints;
-      repoGroups = nextCatalog.groups;
-
-      if (labelSuffix) {
-        runtimeBadge.textContent = `📦 热更完成${labelSuffix}`;
-      }
-      renderAll();
-      showToast("✅ 接口配置与命令模板已热更新！");
-    } catch (err) {
-      showToast("热更新失败: " + err.message);
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "🔄 热更新模板";
-    }
-  };
-
-  // Force pull latest full app code
-  appRoot.querySelector("#wb-btn-pull-code").onclick = () => {
-    if (typeof runtime.forceUpdateApp === "function") {
-      runtime.forceUpdateApp();
-    } else {
-      location.reload();
-    }
-  };
-
-  function syncMobileVisibility(state) {
-    const mobTab = state.mobileTab || "templates";
-    leftCol.classList.toggle("wb-hide-mobile", mobTab !== "templates");
-    rightCol.classList.toggle("wb-hide-mobile", mobTab !== "console");
-
-    appRoot.querySelectorAll("[data-mob-tab]").forEach((btn) => {
-      const active = btn.getAttribute("data-mob-tab") === mobTab;
-      btn.className = active ? "btn btn-primary" : "btn btn-secondary";
+  function bootstrapViaTm({ tmBaseUrl, port, token }) {
+    const cmd = buildBootstrapCommand({
+      baseRoot: runtime.baseRoot,
+      port,
+      token
+    });
+    const runPromise = runCommand({
+      title: `通过 59997 启动自有服务端 (:${port})`,
+      command: cmd,
+      shell: "ps",
+      timeoutMs: 120000,
+      forceBackend: "taskmanager",
+      baseUrlOverride: tmBaseUrl
     });
 
-    if (state.runningTaskId) {
-      mobConsoleBtn.textContent = "⏳ 执行中...";
-    } else if (state.lastResult) {
-      mobConsoleBtn.textContent = state.lastResult.ok ? "💻 终端 (🟢成功)" : "💻 终端 (🔴异常)";
+    runPromise.then(async (res) => {
+      if (!res || !res.ok) {
+        showToast("59997 部署命令未成功返回，请查看右侧终端日志", 4000);
+        return;
+      }
+      let host = "127.0.0.1";
+      try {
+        host = new URL(tmBaseUrl).hostname || "127.0.0.1";
+      } catch (_) {}
+      const newAgentUrl = `http://${host}:${port}`;
+      store.setState({ agentBaseUrl: newAgentUrl, backendMode: "agent" });
+      const health = await probeAgent(newAgentUrl, { silent: true });
+      if (health.online) {
+        showToast(`🎉 自有服务端已上线并自动接入 (${newAgentUrl})！`, 4000);
+      } else {
+        showToast(`部署脚本已执行，但浏览器暂无法直连 ${newAgentUrl}（若在 iframe 内，请直接打开该地址）`, 5000);
+      }
+    });
+  }
+
+  async function hotReloadTemplates() {
+    try {
+      showToast("正在拉取最新模板配置...");
+      let targetRoot = runtime.baseRoot;
+      let nextLabel = runtime.sourceLabel;
+      if (typeof runtime.resolveHotTemplateRoot === "function") {
+        const res = await runtime.resolveHotTemplateRoot();
+        targetRoot = res.root;
+        nextLabel = res.label;
+      }
+      const loaded = await loadTemplateCatalog(targetRoot, {
+        bustCache: true,
+        customTemplates: store.getState().customTemplates
+      });
+      repoGroups = loaded.groups.filter((g) => !g.isCustomGroup);
+      catalog = loaded;
+      store.setState(
+        { runtime: { ...store.getState().runtime, sourceLabel: nextLabel, baseRoot: targetRoot } },
+        { persist: false, notify: true }
+      );
+      showToast(`✅ 模板热更新完成 (${catalog.allTemplates.length} 条)`);
+    } catch (err) {
+      showToast("热更新失败: " + err.message, 3500);
+    }
+  }
+
+  // ── Mount Views ─────────────────────────────────────────────────────────
+
+  const topbar = createTopbar({
+    container: topbarSlot,
+    alertContainer: alertSlot,
+    store,
+    onProbeAgent: (url) => probeAgent(url),
+    onAutoDetectAgent: () => autoDetectAgent(),
+    onHotReloadTemplates: () => hotReloadTemplates(),
+    onForceUpdateApp: () => runtime.forceUpdateApp && runtime.forceUpdateApp()
+  });
+
+  commandView = createCommandView({
+    container: paneMap.commands,
+    store,
+    getCatalog: () => catalog,
+    onRunCommand: (opts) => runCommand(opts),
+    onSendToTerminal: ({ command, shell }) => {
+      terminalDock.setDraft(command, shell);
+      if (window.innerWidth <= 960) {
+        store.setState({ mobilePane: "terminal" }, { persist: false, notify: true });
+      }
+      showToast("已填入右侧终端输入框");
+    }
+  });
+
+  filesView = createFilesView({
+    container: paneMap.files,
+    store,
+    onRunInTerminal: (opts) => runCommand({ ...opts, forceBackend: "agent" }),
+    onOpenTerminalHere: (dirPath) => {
+      store.setState({ terminalCwd: dirPath, backendMode: "agent" });
+      terminalDock.focusInput();
+    }
+  });
+
+  appsView = createAppsView({
+    container: paneMap.apps,
+    store
+  });
+
+  const tmView = createTmBootstrapView({
+    container: paneMap.tm,
+    store,
+    onBootstrapViaTm: (opts) => bootstrapViaTm(opts),
+    onProbeTm: (url) => probeTm(url),
+    onProbeAgent: () => probeAgent(),
+    onRunTmDirect: ({ baseUrl, shell, command }) =>
+      runCommand({
+        title: "59997 直发执行",
+        command,
+        shell,
+        forceBackend: "taskmanager",
+        baseUrlOverride: baseUrl
+      })
+  });
+
+  terminalDock = createTerminalDock({
+    container: terminalEl,
+    store,
+    onRunCommand: (opts) => runCommand(opts),
+    onKillTask: () => killCurrentTask(),
+    onSaveAsTemplate: ({ command, api }) => {
+      store.setState({ activeNav: "commands" });
+      commandView.openEditorModal({
+        id: "custom_" + Date.now().toString(36),
+        title: "",
+        subtitle: "从终端保存的自定义命令",
+        api,
+        confirm: false,
+        params: [],
+        command,
+        isCustom: true
+      });
+    },
+    onSwitchHostAndRetry: (targetHost, failedItem) => {
+      const nextAgent = `http://${targetHost}:18999`;
+      const nextTm = `http://${targetHost}:59997`;
+      store.setState({ agentBaseUrl: nextAgent, tmBaseUrl: nextTm });
+      runCommand({
+        title: failedItem.title,
+        command: failedItem.command,
+        shell: failedItem.apiLabel && failedItem.apiLabel.includes("CMD") ? "cmd" : "ps",
+        forceBackend: failedItem.backend,
+        baseUrlOverride: failedItem.backend === "agent" ? nextAgent : nextTm
+      });
+    },
+    onGotoBootstrap: () => {
+      store.setState({ activeNav: "tm", mobilePane: "workspace" });
+    }
+  });
+
+  // ── Render Orchestrator ─────────────────────────────────────────────────
+
+  let lastRenderedNav = null;
+
+  function renderRail(state) {
+    railSlot.innerHTML = NAV_ITEMS.map(
+      (item) => `
+      <button
+        type="button"
+        class="wbd-rail-item ${state.activeNav === item.id ? "active" : ""}"
+        data-nav="${item.id}"
+        title="${item.label}"
+      >
+        <span class="ico">${item.icon}</span>
+        <span>${item.label}</span>
+      </button>
+    `
+    ).join("");
+
+    railSlot.querySelectorAll("[data-nav]").forEach((btn) => {
+      btn.onclick = () => {
+        store.setState({ activeNav: btn.getAttribute("data-nav"), mobilePane: "workspace" });
+      };
+    });
+  }
+
+  function syncMobileVisibility(state) {
+    const isNarrow = window.innerWidth <= 960;
+    if (isNarrow) {
+      const showTerm = state.mobilePane === "terminal";
+      workspaceEl.classList.toggle("wbd-hide-mob", showTerm);
+      terminalEl.classList.toggle("wbd-hide-mob", !showTerm);
+      mobWsBtn.classList.toggle("active", !showTerm);
+      mobTermBtn.classList.toggle("active", showTerm);
     } else {
-      mobConsoleBtn.textContent = "💻 终端与回显";
+      workspaceEl.classList.remove("wbd-hide-mob");
+      terminalEl.classList.remove("wbd-hide-mob");
     }
   }
 
   function renderAll() {
     const state = store.getState();
-    endpointBar.render();
-    templatePanel.render();
-    consolePanel.render();
+    catalog = assembleCatalog(repoGroups, state.customTemplates);
+
+    topbar.render();
+    renderRail(state);
     syncMobileVisibility(state);
+
+    for (const [id, el] of Object.entries(paneMap)) {
+      el.style.display = state.activeNav === id ? "block" : "none";
+    }
+
+    if (state.activeNav === "commands") commandView.render();
+    else if (state.activeNav === "files") filesView.render();
+    else if (state.activeNav === "apps") appsView.render();
+    else if (state.activeNav === "tm") tmView.render();
+
+    terminalDock.render();
+    lastRenderedNav = state.activeNav;
   }
 
-  store.subscribe(() => {
-    renderAll();
-  });
+  store.subscribe(renderAll);
+  window.addEventListener("resize", () => syncMobileVisibility(store.getState()));
 
   renderAll();
+
+  // Initial background probe for own backend server (:18999)
+  const firstHealth = await probeAgent(store.getState().agentBaseUrl, { silent: true });
+  if (!firstHealth.online && !runtime.isSelfHosted) {
+    const altUrl = store.getState().agentBaseUrl.includes("10.0.2.2")
+      ? "http://127.0.0.1:18999"
+      : "http://10.0.2.2:18999";
+    const altHealth = await checkAgentHealth(altUrl, store.getState().agentToken, 1600);
+    if (altHealth.online) {
+      const patch = { agentBaseUrl: altUrl, agentHealth: altHealth };
+      if (altHealth.info && altHealth.info.downloads) {
+        if (!store.getState().terminalCwd) patch.terminalCwd = altHealth.info.downloads;
+        if (!store.getState().fsPath) patch.fsPath = altHealth.info.downloads;
+      }
+      store.setState(patch);
+    }
+  }
 }
 
-bootstrapWorkbench();
+bootstrapApp();

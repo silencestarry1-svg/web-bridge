@@ -1,29 +1,48 @@
 {
-  "version": "2.1.0",
+  "version": "3.0.0",
   "autoDetectEnvironment": true,
-  "defaultTimeoutMs": 120000,
+  "defaultTimeoutMs": 180000,
+  "defaultAgentPort": 18999,
+  "defaultTaskManagerPort": 59997,
+  "agentEnvironments": [
+    {
+      "id": "agent-local",
+      "name": "云机本机",
+      "badge": "127.0.0.1:18999",
+      "baseUrl": "http://127.0.0.1:18999",
+      "description": "在云机桌面浏览器直连自有 Web Bridge 服务端"
+    },
+    {
+      "id": "agent-mumu",
+      "name": "MuMu 模拟器",
+      "badge": "10.0.2.2:18999",
+      "baseUrl": "http://10.0.2.2:18999",
+      "description": "在 MuMu 模拟器浏览器直连宿主机自有服务端（推荐直接访问 http://10.0.2.2:18999/）"
+    }
+  ],
   "environments": [
     {
       "id": "local-pc",
-      "name": "云机本机",
-      "badge": "127.0.0.1",
+      "name": "云机 59997",
+      "badge": "127.0.0.1:59997",
       "baseUrl": "http://127.0.0.1:59997",
-      "description": "在云机桌面浏览器（Chrome / Edge）直接访问本地 59997 服务",
-      "matchUserAgent": "Windows NT|Macintosh|X11"
+      "description": "云机本地内置 TaskManager 同步接口（用于一键部署自有服务端或备用）",
+      "matchUserAgent": "Windows NT|Macintosh"
     },
     {
       "id": "mumu-emulator",
-      "name": "MuMu 模拟器",
-      "badge": "10.0.2.2",
+      "name": "MuMu 59997",
+      "badge": "10.0.2.2:59997",
       "baseUrl": "http://10.0.2.2:59997",
-      "description": "在云机内的 MuMu 安卓模拟器浏览器中通过宿主机网关访问 59997 服务",
-      "matchUserAgent": "Android|MuMu"
+      "description": "MuMu 模拟器访问宿主机 TaskManager 59997 接口",
+      "matchUserAgent": "Android|MuMu|Linux"
     }
   ],
   "apis": {
     "ps-exec": {
-      "name": "PowerShell 同步执行",
+      "name": "PowerShell",
       "shortLabel": "PowerShell",
+      "shell": "ps",
       "method": "POST",
       "path": "/v1/taskmanager/exec",
       "query": {
@@ -42,8 +61,9 @@
       }
     },
     "cmd-exec": {
-      "name": "CMD 同步执行",
+      "name": "CMD",
       "shortLabel": "CMD",
+      "shell": "cmd",
       "method": "POST",
       "path": "/v1/taskmanager/exec",
       "query": {

@@ -1,5 +1,5 @@
-const STORAGE_KEY = "web_bridge_v2_4_state";
-const MAX_HISTORY = 35;
+const STORAGE_KEY = "web_bridge_v3_0_state";
+const MAX_HISTORY = 45;
 
 const memoryFallback = new Map();
 
@@ -20,22 +20,29 @@ function writeStorage(key, value) {
 }
 
 const DEFAULT_PERSISTED = {
-  selectedEnvId: null, // null means auto-detect on first run
-  customBaseUrl: "",
-  selectedApiId: "ps-exec",
+  backendMode: "agent", // "agent" (:18999 own server) | "taskmanager" (:59997 fallback)
+  agentBaseUrl: "",     // auto-filled on boot (same-origin or 127.0.0.1:18999 / 10.0.2.2:18999)
+  agentToken: "",
+  tmBaseUrl: "",        // auto-filled on boot (127.0.0.1:59997 / 10.0.2.2:59997)
+  activeNav: "commands", // "commands" | "files" | "apps" | "tm"
   activeGroupId: "all",
+  selectedTemplateId: "run-check-health",
+  terminalShell: "ps",
+  terminalCwd: "",
+  terminalWidthPx: 480,
+  fsPath: "",
   paramValues: {},
   favorites: [
-    "deploy-wb-cli",
-    "env-reproduce-snapshot",
-    "install-dev-analysis-suite",
-    "tailscale-oneclick-setup",
-    "sshd-enable-service",
-    "store-windows-terminal"
+    "run-check-health",
+    "wb-install",
+    "ts-install",
+    "sshd-standalone",
+    "app-list",
+    "env-reproduce-snapshot"
   ],
   customTemplates: [],
   history: [],
-  timeoutMs: 120000
+  timeoutMs: 180000
 };
 
 export function createStore(initialRuntime = {}) {
@@ -54,20 +61,21 @@ export function createStore(initialRuntime = {}) {
           history: Array.isArray(parsed.history) ? parsed.history.slice(0, MAX_HISTORY) : []
         };
       }
-    } catch (_) {
-      // Ignore corrupted local state
-    }
+    } catch (_) {}
   }
 
   let state = {
     ...persisted,
     searchQuery: "",
-    mobileTab: "templates", // "templates" | "console"
-    runningTaskId: null,
-    pingState: { status: "idle", latencyMs: null, message: "未检测" },
+    mobilePane: "workspace", // "workspace" | "terminal"
+    runningTask: null,       // { taskId, title, backend, startedAt, liveText }
     lastResult: null,
+    agentHealth: { status: "idle", online: false, info: null, latencyMs: null, message: "未连接" },
+    tmHealth: { status: "idle", online: false, latencyMs: null, message: "未检测" },
+    openFile: null,          // { path, name, content, savedContent, encoding, dirty }
     runtime: {
       mode: "local",
+      isSelfHosted: false,
       sha: "local",
       sourceLabel: "Local",
       baseRoot: "./",
@@ -79,10 +87,17 @@ export function createStore(initialRuntime = {}) {
 
   function savePersisted() {
     const snapshot = {
-      selectedEnvId: state.selectedEnvId,
-      customBaseUrl: state.customBaseUrl,
-      selectedApiId: state.selectedApiId,
+      backendMode: state.backendMode,
+      agentBaseUrl: state.agentBaseUrl,
+      agentToken: state.agentToken,
+      tmBaseUrl: state.tmBaseUrl,
+      activeNav: state.activeNav,
       activeGroupId: state.activeGroupId,
+      selectedTemplateId: state.selectedTemplateId,
+      terminalShell: state.terminalShell,
+      terminalCwd: state.terminalCwd,
+      terminalWidthPx: state.terminalWidthPx,
+      fsPath: state.fsPath,
       paramValues: state.paramValues,
       favorites: state.favorites,
       customTemplates: state.customTemplates,
@@ -121,12 +136,15 @@ export function createStore(initialRuntime = {}) {
 
   function setTemplateParam(templateId, key, value) {
     const prev = state.paramValues[templateId] || {};
-    setState({
-      paramValues: {
-        ...state.paramValues,
-        [templateId]: { ...prev, [key]: value }
-      }
-    }, { persist: true, notify: false });
+    setState(
+      {
+        paramValues: {
+          ...state.paramValues,
+          [templateId]: { ...prev, [key]: value }
+        }
+      },
+      { persist: true, notify: false }
+    );
   }
 
   function toggleFavorite(templateId) {

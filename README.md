@@ -1,120 +1,115 @@
-# Web Bridge · 临时云机沙箱与 MuMu 模块化命令工作台
+# Web Bridge v3 · 前后端分离的 Web 桌面与常驻终端
 
-专为**国内网络环境下的临时 Windows 云机沙箱 (`127.0.0.1:59997`) 与 MuMu 模拟器 (`10.0.2.2:59997`)** 打造：免自建服务器、免跨端手敲粘贴，开箱即用完成终端环境部署、国内镜像软件直装、跨目录脚本调用、满意环境一键导出复现与 SSH 服务配置。
+专为**云机沙箱、MuMu 模拟器及任意 Windows 主机**设计的轻量级 **Web 桌面 + 常驻流式终端**。
 
----
-
-## 一、核心特性
-
-1. **国内免代理极速加载 + 零 12 小时缓存滞后**
-   - 启动器并行竞速 GitHub SHA 接口与国内直连可达的 `data.jsdelivr.com` 自动标签元数据（配合 GitHub Actions 每次提交自动打 `v2.1.x` 标签并主动 Purge），在 `testingcf` / `fastly` / `gcore` / `cdn.jsdelivr.net` 四大镜像间自动择优。
-   - 右上角 **「🔄 热更新模板」** 支持直接走 `ghfast.top` / `gh-proxy.com` 国内镜像实时拉取最新 `templates/*.json`，无需开启代理、无需刷新页面。
-2. **云机桌面 & MuMu 模拟器双端通吃**
-   - 自动根据浏览器 UA 识别 **云机本机 (`127.0.0.1:59997`)** 与 **MuMu 模拟器 (`10.0.2.2:59997`)**，恢复纯净 CORS 简单请求并在点击调用栈内同步发起 `fetch`，彻底修复旧版在 MuMu 内核下失效的问题。
-3. **四层彻底解耦，日常维护只改 JSON**
-   - **接口层**（`config/endpoints.json`）：独立定义主机环境与 HTTP 协议映射。
-   - **快照母版**（`config/scoopfile.json`）：保存你的满意环境清单（软件桶 + 应用 + Pip 库）。
-  - **模板层**（`templates/*.json`）：内置五大临时沙箱专属模板包：
-    - `sandbox-quick.json`：一键唤起商店安装 **Windows Terminal**、快速打开 **Outlook**、原子切换目录执行 **`checkHealth.ps1`**、云机剪贴板读写。
-    - `tailscale.json`：**一键装 Tailscale 并入网**、**只装服务不登录**、**登录入网 (`up`)**、状态 / 节点 / IP 一览、`ping` 排障、`serve` 反代本机端口（默认明文 HTTP，避开未开 HTTPS 时的卡死）与**清除反代**、**出口节点**、断开与卸载。
-    - `python-scoop.json`：**南京大学镜像 (`mirror.nju.edu.cn`) 免代理全新安装 Scoop 与最新版 Python**、**📤 导出当前满意环境快照**、**⚡ 新沙箱一键完整复现**。
-    - `china-apps.json`：国内镜像一键直装 **LightWAN**、**开局三件套 (`LightWAN + WezTerm + Neovim`)**、按需安装 **Yazi / NeoHtop / qutebrowser / 7-Zip** 及已装软件盘点。
-    - `ssh-setup.json`：Scoop **OpenSSH 服务注册与公钥配置**、状态检查与密钥生成。
+v3.0.0 彻底重构为**前后端分离架构**：不再强绑定机器内置的 `59997` TaskManager 接口，而是提供零依赖的**自有服务端 (`server/wb_server.py`, 默认 `:18999`)**——可通过 `59997` **一键部署启动**，也可在任意机器**手动运行后接入**；同时保留独立的 `59997` 交互与救援窗口。
 
 ---
 
-## 二、入口链接（国内环境免代理可用，生成一次短链永久不变）
+## 一、v3.0.0 核心升级
 
-### 1. 极简固定骨架链接（推荐生成新短链永久使用）
-由于仓库中的 `bridge-mini.js` 与 `src/boot.js` 已内置实时版本解析与多 CDN 竞速，此链接永久无需修改：
-
-```text
-https://webmaker.app/create/?layout=full&settings=autoPreview%3Atrue&html=%3Cmeta%20charset%3D%22utf-8%22%3E%3Cmeta%20name%3D%22viewport%22%20content%3D%22width%3Ddevice-width%2Cinitial-scale%3D1%22%3E%3Cdiv%20id%3D%22app%22%3ELoading...%3C%2Fdiv%3E&js=Promise.any%28%5Bfetch%28%22https%3A%2F%2Fdata.jsdelivr.com%2Fv1%2Fpackage%2Fgh%2Fsilencestarry1-svg%2Fweb-bridge%22%2C%7Bcache%3A%22no-store%22%7D%29.then%28r%3D%3Er.json%28%29%29.then%28d%3D%3E%22v%22%2B%28d.tags.latest%7C%7Cd.versions%5B0%5D%29.replace%28%2F%5Ev%2F%2C%22%22%29%29%2Cfetch%28%22https%3A%2F%2Fapi.github.com%2Frepos%2Fsilencestarry1-svg%2Fweb-bridge%2Fcommits%2Fmain%22%2C%7Bheaders%3A%7BAccept%3A%22application%2Fvnd.github.sha%22%7D%2Ccache%3A%22no-store%22%7D%29.then%28r%3D%3Er.ok%3Fr.text%28%29%3APromise.reject%28%29%29%5D%29.catch%28%28%29%3D%3E%22main%22%29.then%28v%3D%3E%7Bvar%20s%3Ddocument.createElement%28%22script%22%29%3Bs.src%3D%22https%3A%2F%2Ftestingcf.jsdelivr.net%2Fgh%2Fsilencestarry1-svg%2Fweb-bridge%40%22%2Bv.trim%28%29%2B%22%2Fsrc%2Fboot.js%22%3Bs.onerror%3Dfunction%28%29%7Bvar%20f%3Ddocument.createElement%28%22script%22%29%3Bf.src%3D%22https%3A%2F%2Ffastly.jsdelivr.net%2Fgh%2Fsilencestarry1-svg%2Fweb-bridge%40%22%2Bv.trim%28%29%2B%22%2Fsrc%2Fboot.js%22%3Bdocument.head.appendChild%28f%29%7D%3Bdocument.head.appendChild%28s%29%7D%29%3B
-```
-
-### 2. GitHub Pages 顶层独立页（开启仓库 Settings → Pages → `main` / `root` 后可用）
-`https://silencestarry1-svg.github.io/web-bridge/`
-
-### 3. `@latest` 直连模块入口（推荐，绕开 CDN 包索引延迟）
-
-`data.jsdelivr.com` 的包索引刷新有延迟（可长达数小时），上面第 1 条链接靠索引解析版本，
-延迟期间会一直加载旧提交。这条链接直接以 `@latest` 拉 `src/main.js`（模块相对路径自动解析
-`@latest` 为根），跳过 `boot.js` 与索引，新 tag 推上去后通常立刻生效（jsDelivr 单文件缓存
-偶尔会短暂滞后几分钟，刷新即恢复）：
-
-```text
-https://webmaker.app/create/?layout=full&settings=autoPreview%3Atrue&html=%3Cmeta%20charset%3D%22utf-8%22%3E%3Cmeta%20name%3D%22viewport%22%20content%3D%22width%3Ddevice-width%2Cinitial-scale%3D1%22%3E%3Clink%20rel%3D%22stylesheet%22%20href%3D%22https%3A%2F%2Ftestingcf.jsdelivr.net%2Fgh%2Fsilencestarry1-svg%2Fweb-bridge%40latest%2Fstyles%2Fworkbench.css%22%3E%3Cdiv%20id%3D%22app%22%3ELoading...%3C%2Fdiv%3E&js=var%20s%3Ddocument.createElement(%22script%22)%3Bs.type%3D%22module%22%3Bs.src%3D%22https%3A%2F%2Ftestingcf.jsdelivr.net%2Fgh%2Fsilencestarry1-svg%2Fweb-bridge%40latest%2Fsrc%2Fmain.js%22%3Bs.onerror%3Dfunction()%7Bdocument.getElementById(%22app%22).textContent%3D%22main.js%20load%20failed%22%7D%3Bdocument.head.appendChild(s)%3B
-```
-
-判断当前跑的是哪一版：看右上角 `📦` 徽标。走这条链接会显示 `Direct Module`。
+1. **前后端分离 · 通用自有服务端 (`server/wb_server.py`, 零第三方依赖, Python 3.7+)**
+   - **同源托管前端 + 完整桌面 API**：启动后直接作为 Web 服务器对外提供前端页面与全套 REST / SSE 接口，支持可选 `X-WB-Token` 认证（适合 Tailscale 远程接入）。
+   - **流式终端 + 随时中止**：基于 UTF-8 临时脚本执行 PowerShell / CMD，支持任意长度脚本、完整中文无乱码、实时分块流式输出与 `Kill` 强杀进程树。
+   - **保留 `59997` 通道与一键引导**：在左侧 `🔧 59997` 视图中可一键通过 `59997` 拉起自有服务端，也可独立向 `59997` 发命令或作救援备用。
+2. **彻底解决 MuMu 模拟器不可用问题**
+   - **同源 HTTP 终极解法**：云机启动自有服务端后，在 MuMu 浏览器直接访问 **`http://10.0.2.2:18999/`** —— 100% 同源 HTTP，彻底避开 HTTPS→HTTP 混合内容拦截、CORS、跨源 iframe 权限策略与外部 CDN 延迟。
+   - **旧版 WebView 兼容**：`src/boot.js`、`bridge-mini.js` 与 Web Maker 短链骨架全部移除裸 `Promise.any`，修复 MuMu 桌面模式 UA 误判为 `127.0.0.1` 的问题，并自动将宿主机执行的资产 URL 中的 `10.0.2.2` 重写为 `127.0.0.1`。
+3. **优雅的 Web 桌面布局（零整页长滚动）**
+   - **命令与终端始终并列**：左侧紧凑可选命令列表 + 中间参数检视面板 + 右侧可拖拽宽度的常驻黑底终端（窄屏 / MuMu 自动切换「工作区 / 终端」标签）。
+   - **免系统 Explorer 的完整 Web 桌面**（专为受限沙箱打造）：
+     - `📁 文件`：盘符与常用目录书签、目录浏览、**内置深色代码编辑器**（自动识别 UTF-8 / UTF-8 BOM / GBK，`Ctrl+S` 保存、保存并运行）、新建文件/目录、上传/下载、重命名/删除、**「在此开终端」**。
+     - `🚀 应用`：自动扫描本机与 Scoop 已装软件一键启动、快速运行任意 `.exe` / `ms-windows-store://` / URL（支持管理员权限）、**实时进程查杀**、**跨端剪贴板读写同步**。
+     - `🔧 59997`：一键部署自有服务端、通用手动启动命令、独立 `59997` 交互控制台。
+4. **模板缺陷修复**
+   - Prelude 缓存按版本号命名（`wb-prelude-v3.0.0.ps1`），避免旧缓存遮蔽新增辅助函数；
+   - 修复 `ImHex`（Scoop 无 shim，实际路径 `scoop\apps\imhex\current\ImHex.exe`）与 `Tailscale`（补充 Scoop 路径）的检测；
+   - 修复 `app-open` 启动 `.bat`/工具时补齐工作目录；`open-downloads-dir` 默认不强弹受限的 `explorer.exe`。
 
 ---
 
-## 三、如何新增模板与接口
+## 二、快速使用方式
 
-- **只改模板**：直接编辑 `templates/*.json` 提交即可（或在网页内点击 **「＋ 新建模板」** 调通后点 **「⇄ 导出/导入模板 JSON」** 复制回仓库）。支持 `{{ps:变量}}` 自动单引号安全转义与 `{{num:变量}}` 数值校验。
-- **保存满意环境母版**：点击网页内的 **「📤 导出当前满意环境配置」**，将输出的 JSON 覆盖粘贴至 `config/scoopfile.json` 提交，后续新开沙箱点击 **「⚡ 一键复现满意环境」** 即可全自动还原。
-- **只改接口**：在 `config/endpoints.json` 中增改环境地址或 `apis` 映射，前端自动渲染下拉选项。
+### 方式 A：直接启动自有服务端（最稳，PC / MuMu / 任意机器通用）
+
+1. **在本地仓库直接启动**：
+   ```bash
+   python server/wb_server.py --host 0.0.0.0 --port 18999
+   # 如需通过 Tailscale 远程访问，建议加令牌：
+   python server/wb_server.py --host 0.0.0.0 --port 18999 --token your-secret
+   ```
+2. **或在任意 Windows PowerShell 零配置一键拉取并后台启动**（无需 git、无需 59997）：
+   ```powershell
+   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;$f=Join-Path $env:TEMP 'wb-start-server.ps1';iwr 'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1' -OutFile $f -UseBasicParsing;& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Port 18999
+   ```
+3. **浏览器直接打开（零跨域、零拦截）**：
+   - 云机 / 本机桌面：`http://127.0.0.1:18999/`
+   - MuMu 模拟器浏览器：`http://10.0.2.2:18999/`
+   - Tailscale 远程访问：`http://<你的100.x地址>:18999/`
 
 ---
 
-## 四、命令契约（v2.5.0 起强制）
+### 方式 B：免部署 Web 入口（适合云机先打开网页，再用 59997 一键启动自有服务端）
 
-v2.4.0 把 12.5 KB 的 `templates/prelude.ps1` 和 34 KB 的 `wb.ps1` base64 直接拼进了每条命令，
-导致大量模板在沙箱侧执行失败。v2.5.0 起改为「下载一次 + dot-source」，并把规则写进编译器：
+1. **MuMu 兼容极简固定骨架链接（无 `Promise.any`，四镜像自动容灾，适合生成永久短链）**：
+   ```text
+   https://webmaker.app/create/?layout=full&settings=autoPreview%3Atrue&html=%3Cmeta%20charset%3D%22utf-8%22%3E%3Cmeta%20name%3D%22viewport%22%20content%3D%22width%3Ddevice-width%2Cinitial-scale%3D1%22%3E%3Cdiv%20id%3D%22app%22%3ELoading...%3C%2Fdiv%3E&js=var%20m%3D%5B%22testingcf%22%2C%22fastly%22%2C%22gcore%22%2C%22cdn%22%5D%2Ci%3D0%3B%28function%20n%28%29%7Bif%28i%3E%3Dm.length%29return%3Bvar%20s%3Ddocument.createElement%28%22script%22%29%3Bs.src%3D%22https%3A%2F%2F%22%2Bm%5Bi%2B%2B%5D%2B%22.jsdelivr.net%2Fgh%2Fsilencestarry1-svg%2Fweb-bridge%40latest%2Fsrc%2Fboot.js%22%3Bs.onerror%3Dn%3Bdocument.head.appendChild%28s%29%7D%29%28%29%3B
+   ```
+2. **GitHub Pages 顶层独立页**：
+   `https://silencestarry1-svg.github.io/web-bridge/`
 
-| 规则 | 原因 | 违反时 |
+打开后点击左侧 **`🔧 59997` →「🚀 通过 59997 一键部署并启动自有服务端」**，等待约 5 秒服务端启动完成即可自动接入，之后在 MuMu 里直接访问 `http://10.0.2.2:18999/` 即可获得满血体验。
+
+---
+
+## 三、自有服务端 API 一览 (`server/wb_server.py`)
+
+| 类别 | 接口 | 说明 |
 | --- | --- | --- |
-| 命令内不得有非 ASCII 字符（含 BOM、中文、全角标点） | 59997 把 body 交给 PowerShell 的 `-Command`；首字符为 U+FEFF 时第一条语句会变成未知命令 `?$ErrorActionPreference`；中文会按 ANSI/GBK 解码成乱码 | 编译期抛错，报出出错片段 |
-| 单条命令 ≤ 7000 字符 | Windows 命令行经 `cmd.exe` 只有 8191 字符预算 | 编译期抛错，提示改用下载脚本 |
-| 不再内联大段内容 | 同上，内联 34 KB base64 必然截断 | `{{b64asset}}` 超过 1500 字符直接拒绝 |
+| 状态 | `GET /api/health` | 版本、主机名、用户、Python 版本、PID、盘符、书签 |
+| 终端 | `POST /api/exec` / `POST /api/exec/stream` / `POST /api/exec/kill` | 同步执行 / 分块流式执行 / 强杀任务进程树 |
+| 文件 | `GET /api/fs/drives` `/list` `/read` `/download` | 盘符列表、目录遍历、智能编码读取、原始下载 |
+| 文件 | `POST /api/fs/write` `/upload` `/mkdir` `/rename` `/delete` | 原子保存（支持编码与 `.bak` 备份）、上传、增删改 |
+| 桌面 | `GET /api/apps` / `POST /api/launch` | 扫描本机与 Scoop 应用、独立启动程序/URL/管理员运行 |
+| 进程 | `GET /api/processes` / `POST /api/processes/kill` | 实时进程过滤列表与结束进程 |
+| 剪贴板 | `GET /api/clipboard` / `POST /api/clipboard` | 主机系统剪贴板读写 |
+| 兼容 | `POST /v1/taskmanager/exec` | 向下兼容原 59997 JSON 响应格式 |
 
-可用占位符：
+---
 
-- `{{ps:key}}` 单引号安全转义（路径、枚举值）
-- `{{num:key}}` 数值校验
-- `{{b64:key}}` 把中文等非 ASCII 输入按 UTF-8 base64 传输，命令体保持纯 ASCII（用于公钥、剪贴板文本）
-- `{{url:scripts/wb.ps1}}` 解析为当前 CDN 版本的绝对地址，让沙箱侧自己下载
-- `usePrelude: true` 只注入约 290 字符的引导头（缓存到 `~/Downloads/wb-prelude.ps1` 后 dot-source），不再内联 prelude
+## 四、模块结构与命令契约
 
-提交前跑一次校验：
+```text
+web-bridge/
+├── server/
+│   ├── wb_server.py            # 零依赖 Python 3.7+ 服务端（API + 同源静态 UI）
+│   └── start-server.ps1        # 纯 ASCII 一键同步静态资源并后台启动脚本
+├── config/
+│   ├── endpoints.json          # 自有服务端 (:18999) 与 59997 端点配置
+│   └── scoopfile.json          # 满意环境快照母版
+├── templates/                  # 五大命令模板包（只改 JSON 即可增改命令）
+│   ├── manifest.json
+│   ├── prelude.ps1             # 共享辅助函数（纯 ASCII，按版本缓存）
+│   ├── sandbox-quick.json
+│   ├── tailscale.json
+│   ├── ssh-setup.json
+│   ├── python-scoop.json
+│   └── china-apps.json
+├── scripts/
+│   ├── wb.ps1                  # 沙箱本地 CLI 全能脚本（网页与终端共用）
+│   └── check-commands.mjs      # 59997 命令契约静态校验器
+├── src/
+│   ├── boot.js                 # 无 Promise.any 启动器（本地同源 / 国内 CDN 竞速）
+│   ├── main.js                 # Web 桌面主壳与状态编排
+│   ├── core/                   # state.js / transport.js / template-engine.js
+│   └── ui/                     # topbar / command-view / files-view / apps-view / tm-bootstrap-view / terminal-dock
+└── styles/workbench.css        # 全视口 Web 桌面与响应式布局样式
+```
+
+### 命令契约校验（保留兼容 59997）
+
+当通过自有服务端 (`:18999`) 执行时，无字符集与长度限制；为确保仓库内置模板在未启动自有服务端、仍走 `59997` 时也 100% 可用，所有内置模板保持纯 ASCII 且编译后 ≤ 7000 字符。提交前运行：
 
 ```bash
 node scripts/check-commands.mjs
 ```
-
-它会检查 ASCII、长度、占位符残留、重复 id、prelude 编码，并打印每条命令的编译后长度。
-
----
-
-## 五、`scripts/wb.ps1` 命令行（网页卡片与终端共用同一套逻辑）
-
-沙箱里可以直接 `wb <action>`，也可以只点卡片——两边走的是同一份实现。
-
-**一键类**
-
-| 命令 | 作用 |
-| --- | --- |
-| `wb tailscale` | 装 Tailscale + 注册启动 tailscaled + 入网登录 |
-| `wb all` | init + 逆向套件 + sshd + tailscale |
-| `wb sshd` | 启用并配置 sshd（优先系统内置 OpenSSH.Server，失败退回 Scoop） |
-
-**Tailscale 单项**
-
-| 命令 | 作用 |
-| --- | --- |
-| `wb ts-install` | 只装并注册服务，不登录 |
-| `wb ts-up [-Hostname x] [-AcceptRoutes] [-EnableSsh]` | 只做登录入网 |
-| `wb ts-status` / `wb ts-ip` / `wb ts-peers` | 状态总览 / 本机 IP / 节点列表 |
-| `wb ts-ping -Target <host 或 100.x>` | 连通性测试 |
-| `wb ts-serve [-Port 59997] [-Http 80]` | 把本地端口反代到 tailnet |
-| `wb ts-serve-off` | 清除所有 serve 反代 |
-| `wb ts-exit-node [-Mode advertise/use/off] [-Target <node>]` | 出口节点 |
-| `wb ts-down` / `wb ts-uninstall` | 断开组网 / 卸载 |
-
-两个坑已经写进代码，别再踩：
-
-- **`tailscale serve --bg` 在没开 HTTPS 的 tailnet 上会一直阻塞**（不报错、不返回，直到超时）。
-  所以 `ts-serve` 会先探 `CertDomains`，为空就立刻给出可操作的报错，默认改走 `--http=80` 明文。
-- **`@($null).Count` 等于 1**。用 `@($j.CertDomains).Count -eq 0` 判断「空」是错的，必须先
-  `Where-Object { $_ }` 过滤再计数，否则守卫形同虚设。

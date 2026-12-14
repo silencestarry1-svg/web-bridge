@@ -1,0 +1,1037 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Web Bridge v3 Local Agent Server (Zero external dependencies, Python 3.7+)
+
+Provides a universal, standalone Windows/cross-platform HTTP + SSE backend so the
+Web Desktop & Terminal UI works completely independently of TaskManager (59997):
+  - Same-origin static UI hosting (eliminates MuMu Mixed-Content / CORS / iframe / CDN issues)
+  - Real-time streaming PowerShell / CMD execution via SSE + process termination
+  - Full Web File Manager & Editor API (drives, list, read/write with encoding, upload, download, mkdir, rename, delete)
+  - Detached Application Launcher & Installed Apps Scanner (zero Explorer dependency)
+  - Running Process Monitor & Kill API
+  - Host Clipboard Read / Write API
+
+Usage:
+  python wb_server.py --host 0.0.0.0 --port 18999 [--root <web-bridge-dir>] [--token <optional-token>]
+"""
+
+import argparse
+import base64
+import ctypes
+import glob
+import http.server
+import json
+import mimetypes
+import os
+import platform
+import queue
+import shutil
+import socketserver
+import string
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import uuid
+from pathlib import Path
+
+SERVER_VERSION = "3.0.0"
+STARTED_AT = time.time()
+
+# Active running processes keyed by task_id -> {proc, cwd, cmd, started_at}
+ACTIVE_TASKS = {}
+ACTIVE_TASKS_LOCK = threading.Lock()
+
+# Optional bearer token (disabled by default for local loopback/emulator frictionless use)
+AUTH_TOKEN = ""
+STATIC_ROOT = Path(__file__).resolve().parent.parent
+
+
+def get_sandbox_user_home() -> Path:
+    cg = Path(r"C:\Users\cloudgame0")
+    if cg.is_dir():
+        return cg
+    return Path.home()
+
+
+def get_downloads_dir() -> Path:
+    d = get_sandbox_user_home() / "Downloads"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def is_admin() -> bool:
+    if os.name != "nt":
+        return os.geteuid() == 0
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def decode_bytes_smart(raw: bytes):
+    """Decode bytes cleanly, detecting BOM / UTF-8 / UTF-16 / GBK fallback."""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw[3:].decode("utf-8", errors="replace"), "utf-8-bom"
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace"), "utf-16"
+    try:
+        return raw.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        try:
+            return raw.decode("gb18030"), "gbk"
+        except UnicodeDecodeError:
+            return raw.decode("utf-8", errors="replace"), "utf-8"
+
+
+def decode_console_line(raw: bytes) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("gb18030", errors="replace")
+
+
+def list_windows_drives():
+    drives = []
+    if os.name != "nt":
+        total, used, free = shutil.disk_usage("/")
+        return [{"path": "/", "label": "/", "totalGb": round(total / 1e9, 1), "freeGb": round(free / 1e9, 1)}]
+    bitmask = ctypes.windll.kernel32.GetLogicalDrives()
+    for i, letter in enumerate(string.ascii_uppercase):
+        if bitmask & (1 << i):
+            p = f"{letter}:\\"
+            info = {"path": p, "label": f"{letter}:", "totalGb": None, "freeGb": None}
+            try:
+                usage = shutil.disk_usage(p)
+                info["totalGb"] = round(usage.total / (1024 ** 3), 1)
+                info["freeGb"] = round(usage.free / (1024 ** 3), 1)
+            except OSError:
+                pass
+            drives.append(info)
+    return drives
+
+
+def get_quick_bookmarks():
+    home = get_sandbox_user_home()
+    candidates = [
+        ("Downloads", home / "Downloads"),
+        ("User Home", home),
+        ("Desktop", home / "Desktop"),
+        ("Scoop", home / "scoop"),
+        ("Tools", home / "Tools"),
+        ("CloudGameBundle", Path(r"D:\CloudGameBundle")),
+        ("D: Drive", Path(r"D:\\")),
+        ("C: Drive", Path(r"C:\\")),
+    ]
+    out = []
+    for name, p in candidates:
+        if p.exists():
+            out.append({"name": name, "path": str(p)})
+    return out
+
+
+def scan_known_apps():
+    home = get_sandbox_user_home()
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    local = os.environ.get("LOCALAPPDATA", str(home / "AppData" / "Local"))
+    shims = home / "scoop" / "shims"
+    apps_dir = home / "scoop" / "apps"
+
+    registry = [
+        ("wt", "Windows Terminal", "Terminal", [
+            os.path.join(local, r"Microsoft\WindowsApps\wt.exe"),
+        ]),
+        ("wezterm", "WezTerm", "Terminal", [
+            os.path.join(pf, r"WezTerm\wezterm-gui.exe"),
+            os.path.join(pf, r"WezTerm\wezterm.exe"),
+            str(apps_dir / "wezterm" / "current" / "wezterm-gui.exe"),
+            str(shims / "wezterm-gui.exe"),
+            str(shims / "wezterm.exe"),
+        ]),
+        ("powershell", "Windows PowerShell", "Terminal", [
+            os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+        ]),
+        ("cmd", "Command Prompt", "Terminal", [
+            os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), r"System32\cmd.exe"),
+        ]),
+        ("nvim", "Neovim", "Editor", [
+            os.path.join(pf, r"Neovim\bin\nvim.exe"),
+            str(apps_dir / "neovim" / "current" / "bin" / "nvim.exe"),
+            str(shims / "nvim.exe"),
+        ]),
+        ("yazi", "Yazi File Manager", "Tools", [
+            str(shims / "yazi.exe"),
+            str(home / "Tools" / "yazi" / "*" / "yazi.exe"),
+            str(home / "Tools" / "yazi" / "yazi.exe"),
+        ]),
+        ("7zip", "7-Zip File Manager", "Tools", [
+            os.path.join(pf, r"7-Zip\7zFM.exe"),
+            str(apps_dir / "7zip" / "current" / "7zFM.exe"),
+        ]),
+        ("lightwan", "LightWAN", "Network", [
+            os.path.join(pf, r"LightWAN\LightWAN.exe"),
+            os.path.join(pf86, r"LightWAN\LightWAN.exe"),
+        ]),
+        ("tailscale", "Tailscale", "Network", [
+            os.path.join(pf, r"Tailscale\tailscale-ipn.exe"),
+            str(apps_dir / "tailscale" / "current" / "tailscale-ipn.exe"),
+            str(shims / "tailscale-ipn.exe"),
+        ]),
+        ("ghidra", "Ghidra", "Analysis", [
+            str(apps_dir / "ghidra" / "current" / "ghidraRun.bat"),
+        ]),
+        ("x64dbg", "x64dbg", "Analysis", [
+            str(apps_dir / "x64dbg" / "current" / "release" / "x64" / "x64dbg.exe"),
+            str(shims / "x64dbg.exe"),
+        ]),
+        ("imhex", "ImHex", "Analysis", [
+            str(apps_dir / "imhex" / "current" / "ImHex.exe"),
+            os.path.join(pf, r"ImHex\imhex-gui.exe"),
+            str(shims / "imhex.exe"),
+        ]),
+        ("neohtop", "NeoHtop", "Monitor", [
+            os.path.join(local, r"Programs\neohtop\NeoHtop.exe"),
+            os.path.join(pf, r"NeoHtop\NeoHtop.exe"),
+            str(shims / "neohtop.exe"),
+        ]),
+        ("qutebrowser", "qutebrowser", "Browser", [
+            os.path.join(pf, r"qutebrowser\qutebrowser.exe"),
+            str(shims / "qutebrowser.exe"),
+        ]),
+        ("chrome", "Google Chrome", "Browser", [
+            os.path.join(pf, r"Google\Chrome\Application\chrome.exe"),
+            os.path.join(pf86, r"Google\Chrome\Application\chrome.exe"),
+            os.path.join(local, r"Google\Chrome\Application\chrome.exe"),
+        ]),
+        ("edge", "Microsoft Edge", "Browser", [
+            os.path.join(pf86, r"Microsoft\Edge\Application\msedge.exe"),
+            os.path.join(pf, r"Microsoft\Edge\Application\msedge.exe"),
+        ]),
+        ("notepad", "Notepad", "Editor", [
+            os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), r"System32\notepad.exe"),
+        ]),
+    ]
+
+    results = []
+    for app_id, name, category, patterns in registry:
+        found_path = None
+        for pat in patterns:
+            if "*" in pat:
+                matches = glob.glob(pat)
+                if matches:
+                    found_path = matches[0]
+                    break
+            elif os.path.isfile(pat):
+                found_path = pat
+                break
+        results.append({
+            "id": app_id,
+            "name": name,
+            "category": category,
+            "installed": bool(found_path),
+            "path": found_path or "",
+        })
+
+    # Also discover Scoop-installed apps dynamically
+    scoop_apps = []
+    if apps_dir.is_dir():
+        for entry in sorted(apps_dir.iterdir()):
+            if entry.is_dir() and entry.name != "scoop":
+                cur = entry / "current"
+                if cur.is_dir():
+                    scoop_apps.append({"name": entry.name, "dir": str(cur)})
+
+    return {"known": results, "scoop": scoop_apps}
+
+
+def build_shell_command(command: str, shell: str = "ps"):
+    """Build subprocess args and optional temp script path (avoids 8191-char limit & UTF-8 mojibake)."""
+    shell_key = (shell or "ps").lower()
+    if shell_key == "cmd":
+        fd, tmp_path = tempfile.mkstemp(prefix="wb_cmd_", suffix=".cmd")
+        os.close(fd)
+        wrapped = "@echo off\r\nchcp 65001 >nul\r\n" + command.replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n"
+        Path(tmp_path).write_bytes(wrapped.encode("utf-8"))
+        return ["cmd.exe", "/d", "/c", tmp_path], tmp_path
+
+    # Default: Windows PowerShell with UTF-8 BOM script file so Chinese/Unicode & multi-line scripts work 100%
+    fd, tmp_path = tempfile.mkstemp(prefix="wb_ps_", suffix=".ps1")
+    os.close(fd)
+    preamble = (
+        "[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)\r\n"
+        "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)\r\n"
+        "$OutputEncoding = New-Object System.Text.UTF8Encoding($false)\r\n"
+    )
+    script_body = preamble + command.replace("\r\n", "\n").replace("\n", "\r\n") + "\r\n"
+    # UTF-8 with BOM so Windows PowerShell 5.1 parses UTF-8 reliably
+    Path(tmp_path).write_bytes(b"\xef\xbb\xbf" + script_body.encode("utf-8"))
+    return ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", tmp_path], tmp_path
+
+
+def get_process_env():
+    env = os.environ.copy()
+    home = get_sandbox_user_home()
+    extra_bins = [
+        str(home / "scoop" / "shims"),
+        str(home / "Tools" / "bin"),
+        str(home / "scoop" / "apps" / "python" / "current"),
+        str(home / "scoop" / "apps" / "python" / "current" / "Scripts"),
+    ]
+    existing = env.get("PATH", "")
+    prefix = ";".join(p for p in extra_bins if os.path.isdir(p) and p.lower() not in existing.lower())
+    if prefix:
+        env["PATH"] = prefix + ";" + existing
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    return env
+
+
+def launch_program(target: str, args=None, cwd: str = "", admin: bool = False):
+    target = str(target or "").strip()
+    if not target:
+        raise ValueError("path or target URL is required")
+
+    work_dir = cwd.strip() if cwd else ""
+    if not work_dir and os.path.isfile(target):
+        work_dir = os.path.dirname(os.path.abspath(target))
+    if not work_dir or not os.path.isdir(work_dir):
+        work_dir = str(get_sandbox_user_home())
+
+    is_uri = "://" in target or target.lower().startswith("ms-")
+    arg_str = ""
+    if isinstance(args, list):
+        arg_str = subprocess.list2cmdline([str(x) for x in args])
+    elif isinstance(args, str):
+        arg_str = args.strip()
+
+    if os.name == "nt" and (is_uri or admin or target.lower().endswith((".bat", ".cmd", ".lnk", ".msc", ".cpl"))):
+        verb = "runas" if admin else "open"
+        rc = ctypes.windll.shell32.ShellExecuteW(
+            None,
+            verb,
+            target,
+            arg_str or None,
+            work_dir,
+            1,  # SW_SHOWNORMAL
+        )
+        if rc <= 32:
+            raise RuntimeError(f"ShellExecuteW failed with code {rc} for {target}")
+        return {"launched": target, "method": "ShellExecuteW", "cwd": work_dir, "pid": None}
+
+    cmd_list = [target]
+    if isinstance(args, list):
+        cmd_list.extend(str(x) for x in args)
+    elif isinstance(args, str) and args.strip():
+        import shlex
+        cmd_list.extend(shlex.split(args.strip(), posix=False))
+
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+
+    proc = subprocess.Popen(
+        cmd_list,
+        cwd=work_dir,
+        env=get_process_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=creationflags,
+    )
+    return {"launched": target, "method": "Popen", "cwd": work_dir, "pid": proc.pid}
+
+
+def list_running_processes(query: str = "", limit: int = 120):
+    ps_script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "$procs = Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 250 "
+        "Id, ProcessName, @{N='MemMB';E={[math]::Round($_.WorkingSet64/1MB,1)}}, "
+        "@{N='CPU';E={if($_.CPU){[math]::Round($_.CPU,1)}else{0}}}, "
+        "@{N='Path';E={$_.Path}}, MainWindowTitle;"
+        "$procs | ConvertTo-Json -Compress"
+    )
+    args, tmp = build_shell_command(ps_script, "ps")
+    try:
+        out = subprocess.check_output(args, stderr=subprocess.DEVNULL, env=get_process_env(), timeout=12)
+        text = decode_console_line(out).strip()
+        if not text:
+            return []
+        items = json.loads(text)
+        if isinstance(items, dict):
+            items = [items]
+        q = query.strip().lower()
+        result = []
+        for it in items:
+            name = str(it.get("ProcessName") or "")
+            path = str(it.get("Path") or "")
+            title = str(it.get("MainWindowTitle") or "")
+            pid = it.get("Id")
+            if q and (q not in name.lower() and q not in path.lower() and q not in title.lower() and q != str(pid)):
+                continue
+            result.append({
+                "pid": pid,
+                "name": name,
+                "memMb": it.get("MemMB") or 0,
+                "cpu": it.get("CPU") or 0,
+                "path": path,
+                "title": title,
+            })
+            if len(result) >= limit:
+                break
+        return result
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def read_host_clipboard() -> str:
+    args, tmp = build_shell_command("$c = Get-Clipboard -Raw; if ($c) { [Console]::Out.Write($c) }", "ps")
+    try:
+        out = subprocess.check_output(args, stderr=subprocess.DEVNULL, env=get_process_env(), timeout=8)
+        return decode_console_line(out)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def write_host_clipboard(text: str):
+    b64 = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    cmd = f"$t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')); Set-Clipboard -Value $t"
+    args, tmp = build_shell_command(cmd, "ps")
+    try:
+        subprocess.check_call(args, stderr=subprocess.DEVNULL, env=get_process_env(), timeout=8)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+class BridgeHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        # Compact console logging
+        sys.stderr.write(f"[wb-server] {self.address_string()} - {format % args}\n")
+
+    def _send_cors_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-WB-Token")
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Cache-Control", "no-store")
+
+    def _check_auth(self) -> bool:
+        if not AUTH_TOKEN:
+            return True
+        provided = self.headers.get("X-WB-Token") or ""
+        if not provided:
+            auth = self.headers.get("Authorization") or ""
+            if auth.lower().startswith("bearer "):
+                provided = auth[7:].strip()
+        if not provided:
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            provided = (qs.get("token") or [""])[0]
+        if provided != AUTH_TOKEN:
+            self._send_json(401, {"ok": False, "error": "Unauthorized: invalid or missing X-WB-Token"})
+            return False
+        return True
+
+    def _send_json(self, status: int, payload: dict):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json_body(self) -> dict:
+        length = int(self.headers.get("Content-Length") or "0")
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        if not raw.strip():
+            return {}
+        return json.loads(raw.decode("utf-8"))
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._send_cors_headers()
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path.startswith("/api/"):
+            if not self._check_auth():
+                return
+            try:
+                self._handle_api_get(path, qs)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+
+        # Serve static frontend files from STATIC_ROOT (enables same-origin http://10.0.2.2:18999/ on MuMu!)
+        self._serve_static(path)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path.startswith("/api/"):
+            if not self._check_auth():
+                return
+            try:
+                self._handle_api_post(path, qs)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+
+        # Backward-compatible drop-in support for /v1/taskmanager/exec if anything calls it directly
+        if path == "/v1/taskmanager/exec":
+            length = int(self.headers.get("Content-Length") or "0")
+            cmd_text = self.rfile.read(length).decode("utf-8", errors="replace")
+            shell = (qs.get("shell") or ["ps"])[0]
+            res = self._run_command_sync(cmd_text, shell=shell, cwd="", timeout_sec=180)
+            self._send_json(200, {"body": res["output"], "ret": {"exit_code": res["exitCode"]}})
+            return
+
+        self._send_json(404, {"ok": False, "error": f"Unknown POST route: {path}"})
+
+    # ── Static Frontend Hosting ──────────────────────────────────────────
+
+    def _serve_static(self, req_path: str):
+        rel = req_path.lstrip("/") or "index.html"
+        target = (STATIC_ROOT / rel).resolve()
+        try:
+            target.relative_to(STATIC_ROOT.resolve())
+        except ValueError:
+            self._send_json(403, {"ok": False, "error": "Forbidden path"})
+            return
+
+        if target.is_dir():
+            target = target / "index.html"
+
+        if not target.is_file():
+            self._send_json(404, {"ok": False, "error": f"Static file not found: {rel}"})
+            return
+
+        ctype, _ = mimetypes.guess_type(str(target))
+        if target.suffix.lower() in (".js", ".mjs"):
+            ctype = "application/javascript; charset=utf-8"
+        elif target.suffix.lower() == ".css":
+            ctype = "text/css; charset=utf-8"
+        elif target.suffix.lower() == ".json":
+            ctype = "application/json; charset=utf-8"
+        elif target.suffix.lower() == ".html":
+            ctype = "text/html; charset=utf-8"
+        elif not ctype:
+            ctype = "application/octet-stream"
+
+        data = target.read_bytes()
+        self.send_response(200)
+        self._send_cors_headers()
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    # ── REST GET Endpoints ───────────────────────────────────────────────
+
+    def _handle_api_get(self, path: str, qs: dict):
+        if path == "/api/health":
+            home = get_sandbox_user_home()
+            self._send_json(200, {
+                "ok": True,
+                "version": SERVER_VERSION,
+                "hostname": platform.node(),
+                "username": os.environ.get("USERNAME") or os.environ.get("USER") or "",
+                "home": str(home),
+                "downloads": str(get_downloads_dir()),
+                "cwd": os.getcwd(),
+                "isAdmin": is_admin(),
+                "pythonVersion": platform.python_version(),
+                "pid": os.getpid(),
+                "uptimeSec": int(time.time() - STARTED_AT),
+                "hasStaticUi": (STATIC_ROOT / "index.html").is_file(),
+                "drives": list_windows_drives(),
+                "bookmarks": get_quick_bookmarks(),
+            })
+            return
+
+        if path == "/api/fs/drives":
+            self._send_json(200, {
+                "ok": True,
+                "drives": list_windows_drives(),
+                "bookmarks": get_quick_bookmarks(),
+            })
+            return
+
+        if path == "/api/fs/list":
+            raw_path = (qs.get("path") or [str(get_downloads_dir())])[0]
+            target = Path(raw_path).expanduser()
+            if not target.exists():
+                self._send_json(404, {"ok": False, "error": f"Path does not exist: {raw_path}"})
+                return
+            if not target.is_dir():
+                target = target.parent
+
+            entries = []
+            try:
+                with os.scandir(str(target)) as it:
+                    for entry in it:
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                            entries.append({
+                                "name": entry.name,
+                                "path": entry.path,
+                                "isDir": is_dir,
+                                "size": 0 if is_dir else st.st_size,
+                                "mtime": int(st.st_mtime),
+                                "ext": "" if is_dir else Path(entry.name).suffix.lower(),
+                            })
+                        except OSError:
+                            entries.append({
+                                "name": entry.name,
+                                "path": entry.path,
+                                "isDir": False,
+                                "size": 0,
+                                "mtime": 0,
+                                "ext": "",
+                                "restricted": True,
+                            })
+            except PermissionError as exc:
+                self._send_json(403, {"ok": False, "error": f"Permission denied: {exc}"})
+                return
+
+            entries.sort(key=lambda e: (not e["isDir"], e["name"].lower()))
+            parent = str(target.parent) if str(target.parent) != str(target) else ""
+            self._send_json(200, {
+                "ok": True,
+                "path": str(target),
+                "parent": parent,
+                "entries": entries,
+            })
+            return
+
+        if path == "/api/fs/read":
+            raw_path = (qs.get("path") or [""])[0]
+            max_bytes = min(int((qs.get("maxBytes") or ["2097152"])[0]), 5 * 1024 * 1024)
+            target = Path(raw_path)
+            if not target.is_file():
+                self._send_json(404, {"ok": False, "error": f"File not found: {raw_path}"})
+                return
+            size = target.stat().st_size
+            if size > max_bytes:
+                self._send_json(413, {
+                    "ok": False,
+                    "error": f"File too large for inline editor ({round(size / 1048576, 2)} MB > {round(max_bytes / 1048576, 1)} MB). Use Download instead.",
+                    "size": size,
+                })
+                return
+            raw = target.read_bytes()
+            # Reject obvious binary files containing NUL bytes (except UTF-16)
+            if b"\x00" in raw[:4096] and not (raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff")):
+                self._send_json(415, {
+                    "ok": False,
+                    "isBinary": True,
+                    "size": size,
+                    "error": "Binary file cannot be edited as plain text. Use Download or Launch instead.",
+                })
+                return
+            content, encoding = decode_bytes_smart(raw)
+            self._send_json(200, {
+                "ok": True,
+                "path": str(target),
+                "name": target.name,
+                "size": size,
+                "encoding": encoding,
+                "content": content,
+            })
+            return
+
+        if path == "/api/fs/download":
+            raw_path = (qs.get("path") or [""])[0]
+            target = Path(raw_path)
+            if not target.is_file():
+                self._send_json(404, {"ok": False, "error": f"File not found: {raw_path}"})
+                return
+            data = target.read_bytes()
+            encoded_name = urllib.parse.quote(target.name)
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{encoded_name}")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if path == "/api/apps":
+            self._send_json(200, {"ok": True, **scan_known_apps()})
+            return
+
+        if path == "/api/processes":
+            q = (qs.get("q") or [""])[0]
+            self._send_json(200, {"ok": True, "processes": list_running_processes(q)})
+            return
+
+        if path == "/api/clipboard":
+            self._send_json(200, {"ok": True, "text": read_host_clipboard()})
+            return
+
+        self._send_json(404, {"ok": False, "error": f"Unknown GET endpoint: {path}"})
+
+    # ── REST POST Endpoints ──────────────────────────────────────────────
+
+    def _run_command_sync(self, command: str, shell: str = "ps", cwd: str = "", timeout_sec: int = 180):
+        work_dir = cwd if (cwd and os.path.isdir(cwd)) else str(get_sandbox_user_home())
+        args, tmp_file = build_shell_command(command, shell)
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.Popen(
+                args,
+                cwd=work_dir,
+                env=get_process_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            try:
+                raw_out, _ = proc.communicate(timeout=max(5, int(timeout_sec)))
+                exit_code = proc.returncode
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raw_out, _ = proc.communicate()
+                exit_code = -1
+                raw_out += b"\n[wb-server] Command timed out and was terminated.\n"
+            output = decode_console_line(raw_out)
+            return {
+                "ok": exit_code == 0,
+                "exitCode": exit_code,
+                "durationMs": int((time.monotonic() - t0) * 1000),
+                "cwd": work_dir,
+                "output": output,
+            }
+        finally:
+            try:
+                os.remove(tmp_file)
+            except OSError:
+                pass
+
+    def _handle_exec_stream(self, body: dict):
+        command = str(body.get("command") or "")
+        shell = str(body.get("shell") or "ps")
+        cwd = str(body.get("cwd") or "")
+        timeout_sec = int(body.get("timeoutSec") or 600)
+        task_id = str(body.get("taskId") or uuid.uuid4().hex[:10])
+
+        if not command.strip():
+            self._send_json(400, {"ok": False, "error": "Empty command"})
+            return
+
+        work_dir = cwd if (cwd and os.path.isdir(cwd)) else str(get_sandbox_user_home())
+        args, tmp_file = build_shell_command(command, shell)
+
+        self.send_response(200)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        def emit(event_name: str, data_obj: dict):
+            payload_bytes = f"event: {event_name}\ndata: {json.dumps(data_obj, ensure_ascii=False)}\n\n".encode("utf-8")
+            frame = f"{len(payload_bytes):x}\r\n".encode("ascii") + payload_bytes + b"\r\n"
+            self.wfile.write(frame)
+            self.wfile.flush()
+
+        t0 = time.monotonic()
+        proc = subprocess.Popen(
+            args,
+            cwd=work_dir,
+            env=get_process_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+
+        with ACTIVE_TASKS_LOCK:
+            ACTIVE_TASKS[task_id] = {"proc": proc, "startedAt": t0, "cwd": work_dir}
+
+        q = queue.Queue()
+
+        def reader_thread():
+            try:
+                while True:
+                    chunk = proc.stdout.read(2048)
+                    if not chunk:
+                        break
+                    q.put(("chunk", decode_console_line(chunk)))
+            except Exception as exc:
+                q.put(("error", str(exc)))
+            finally:
+                q.put(("eof", None))
+
+        rt = threading.Thread(target=reader_thread, daemon=True)
+        rt.start()
+
+        try:
+            emit("start", {"taskId": task_id, "pid": proc.pid, "cwd": work_dir, "shell": shell})
+            deadline = t0 + max(5, timeout_sec)
+            while True:
+                remaining = max(0.05, deadline - time.monotonic())
+                if time.monotonic() >= deadline:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    emit("chunk", {"text": "\n[wb-server] Execution timeout reached; process terminated.\n"})
+                    break
+                try:
+                    kind, payload = q.get(timeout=min(0.4, remaining))
+                except queue.Empty:
+                    if proc.poll() is not None and not rt.is_alive():
+                        break
+                    continue
+                if kind == "chunk":
+                    emit("chunk", {"text": payload})
+                elif kind == "error":
+                    emit("chunk", {"text": f"\n[stream error] {payload}\n"})
+                elif kind == "eof":
+                    break
+
+            exit_code = proc.wait(timeout=5)
+            emit("done", {
+                "taskId": task_id,
+                "exitCode": exit_code,
+                "ok": exit_code == 0,
+                "durationMs": int((time.monotonic() - t0) * 1000),
+            })
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        finally:
+            with ACTIVE_TASKS_LOCK:
+                ACTIVE_TASKS.pop(task_id, None)
+            try:
+                os.remove(tmp_file)
+            except OSError:
+                pass
+
+    def _handle_api_post(self, path: str, qs: dict):
+        if path == "/api/exec/stream":
+            body = self._read_json_body()
+            self._handle_exec_stream(body)
+            return
+
+        body = self._read_json_body()
+
+        if path == "/api/exec":
+            cmd = str(body.get("command") or "")
+            if not cmd.strip():
+                self._send_json(400, {"ok": False, "error": "Empty command"})
+                return
+            res = self._run_command_sync(
+                cmd,
+                shell=str(body.get("shell") or "ps"),
+                cwd=str(body.get("cwd") or ""),
+                timeout_sec=int(body.get("timeoutSec") or 180),
+            )
+            self._send_json(200, res)
+            return
+
+        if path == "/api/exec/kill":
+            task_id = str(body.get("taskId") or "")
+            killed = False
+            with ACTIVE_TASKS_LOCK:
+                item = ACTIVE_TASKS.get(task_id)
+                if item and item["proc"].poll() is None:
+                    try:
+                        if os.name == "nt":
+                            subprocess.call(
+                                ["taskkill.exe", "/F", "/T", "/PID", str(item["proc"].pid)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                            )
+                        else:
+                            item["proc"].kill()
+                        killed = True
+                    except OSError:
+                        pass
+            self._send_json(200, {"ok": True, "killed": killed, "taskId": task_id})
+            return
+
+        if path == "/api/fs/write":
+            raw_path = str(body.get("path") or "").strip()
+            content = str(body.get("content") if body.get("content") is not None else "")
+            encoding = str(body.get("encoding") or "utf-8").lower()
+            make_backup = bool(body.get("backup", False))
+            if not raw_path:
+                self._send_json(400, {"ok": False, "error": "path is required"})
+                return
+            target = Path(raw_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            backup_path = ""
+            if make_backup and target.is_file():
+                backup_path = str(target) + ".bak-" + time.strftime("%Y%m%d-%H%M%S")
+                shutil.copy2(str(target), backup_path)
+            if encoding == "utf-8-bom":
+                raw_bytes = b"\xef\xbb\xbf" + content.encode("utf-8")
+            elif encoding == "gbk":
+                raw_bytes = content.encode("gb18030", errors="replace")
+            elif encoding == "utf-16":
+                raw_bytes = content.encode("utf-16")
+            else:
+                raw_bytes = content.encode("utf-8")
+            tmp_target = target.with_name(target.name + ".wbtmp")
+            tmp_target.write_bytes(raw_bytes)
+            os.replace(str(tmp_target), str(target))
+            self._send_json(200, {
+                "ok": True,
+                "path": str(target),
+                "size": len(raw_bytes),
+                "encoding": encoding,
+                "backup": backup_path,
+            })
+            return
+
+        if path == "/api/fs/upload":
+            dir_path = str(body.get("dir") or str(get_downloads_dir())).strip()
+            name = os.path.basename(str(body.get("name") or "").strip())
+            b64 = str(body.get("base64") or "")
+            if not name:
+                self._send_json(400, {"ok": False, "error": "name is required"})
+                return
+            dest_dir = Path(dir_path)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / name
+            raw_bytes = base64.b64decode(b64)
+            dest.write_bytes(raw_bytes)
+            self._send_json(200, {"ok": True, "path": str(dest), "size": len(raw_bytes)})
+            return
+
+        if path == "/api/fs/mkdir":
+            raw_path = str(body.get("path") or "").strip()
+            if not raw_path:
+                self._send_json(400, {"ok": False, "error": "path is required"})
+                return
+            Path(raw_path).mkdir(parents=True, exist_ok=True)
+            self._send_json(200, {"ok": True, "path": raw_path})
+            return
+
+        if path == "/api/fs/rename":
+            src = str(body.get("from") or "").strip()
+            dst = str(body.get("to") or "").strip()
+            if not src or not dst:
+                self._send_json(400, {"ok": False, "error": "from and to are required"})
+                return
+            os.replace(src, dst)
+            self._send_json(200, {"ok": True, "from": src, "to": dst})
+            return
+
+        if path == "/api/fs/delete":
+            raw_path = str(body.get("path") or "").strip()
+            if not raw_path or len(raw_path) <= 3:
+                self._send_json(400, {"ok": False, "error": "Refusing to delete empty or drive root path"})
+                return
+            target = Path(raw_path)
+            if not target.exists():
+                self._send_json(404, {"ok": False, "error": f"Path not found: {raw_path}"})
+                return
+            if target.is_dir():
+                shutil.rmtree(str(target))
+            else:
+                target.unlink()
+            self._send_json(200, {"ok": True, "deleted": raw_path})
+            return
+
+        if path == "/api/launch":
+            info = launch_program(
+                target=str(body.get("path") or ""),
+                args=body.get("args"),
+                cwd=str(body.get("cwd") or ""),
+                admin=bool(body.get("admin", False)),
+            )
+            self._send_json(200, {"ok": True, **info})
+            return
+
+        if path == "/api/processes/kill":
+            pid = int(body.get("pid") or 0)
+            if pid <= 4 or pid == os.getpid():
+                self._send_json(400, {"ok": False, "error": f"Refusing to kill protected PID {pid}"})
+                return
+            if os.name == "nt":
+                rc = subprocess.call(
+                    ["taskkill.exe", "/F", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if rc != 0:
+                    self._send_json(500, {"ok": False, "error": f"taskkill failed with exit code {rc}"})
+                    return
+            else:
+                os.kill(pid, 9)
+            self._send_json(200, {"ok": True, "killedPid": pid})
+            return
+
+        if path == "/api/clipboard":
+            write_host_clipboard(str(body.get("text") or ""))
+            self._send_json(200, {"ok": True})
+            return
+
+        self._send_json(404, {"ok": False, "error": f"Unknown POST endpoint: {path}"})
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    global AUTH_TOKEN, STATIC_ROOT
+    parser = argparse.ArgumentParser(description="Web Bridge v3 Standalone Local Agent Server")
+    parser.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=18999, help="Listen port (default: 18999)")
+    parser.add_argument("--root", default="", help="Static frontend directory containing index.html")
+    parser.add_argument("--token", default="", help="Optional API token (header X-WB-Token)")
+    args = parser.parse_args()
+
+    AUTH_TOKEN = args.token.strip()
+    if args.root:
+        STATIC_ROOT = Path(args.root).resolve()
+
+    server = ThreadingHTTPServer((args.host, args.port), BridgeHandler)
+    print(
+        f"[wb-server v{SERVER_VERSION}] Listening on http://{args.host}:{args.port} "
+        f"(PC: http://127.0.0.1:{args.port} | MuMu: http://10.0.2.2:{args.port}) "
+        f"| staticRoot={STATIC_ROOT} | uiReady={(STATIC_ROOT / 'index.html').is_file()}",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[wb-server] Shutting down.", flush=True)
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

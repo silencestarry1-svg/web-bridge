@@ -1,30 +1,20 @@
 /**
- * Declarative Template Engine
+ * Declarative Template Engine (v3)
  *
- * Loads modular JSON template packs (`templates/manifest.json` -> `templates/*.json`),
- * merges user-created local templates, validates parameter forms, and safely compiles
- * PowerShell / CMD command strings (`{{ps:var}}`, `{{num:var}}`, `{{b64:var}}`, `{{url:path}}`).
- *
- * HARD RULES enforced at compile time (these exist because of real sandbox failures):
- * 1. No BOM / no non-ASCII inside a compiled command. The 59997 exec endpoint hands the
- *    body to `powershell -Command`, which does NOT strip a leading U+FEFF: the first
- *    statement becomes the unknown token `?$ErrorActionPreference` and the call reports
- *    failure. Chinese text inside the body is also mangled whenever the service decodes
- *    the body as ANSI/GBK instead of UTF-8.
- * 2. No giant inline payloads. The prelude (12.5 KB) and wb.ps1 base64 (34 KB) used to be
- *    concatenated into every command, blowing past the Windows command line budget
- *    (8191 chars through cmd.exe). They are downloaded once and dot-sourced instead.
+ * Fixes v2.5.12 issues:
+ * - Version-stamped prelude cache path (`wb-prelude-v<ver>.ps1`) so updated helper functions
+ *   (like Get-TailscaleExe / Get-KnownAppTable) never get shadowed by a stale cached file.
+ * - Resolves Downloads directory safely even if 59997 runs under SYSTEM/service profile.
+ * - Dual execution contract:
+ *   * `strictTaskManager = true` (when executing over :59997) enforces ASCII-only & <= 7000 chars.
+ *   * `strictTaskManager = false` (when executing over own wb_server.py :18999) allows full UTF-8 & any length.
  */
 
 let cachedPreludeUrl = "";
 let cachedBaseRoot = "";
-let cachedAssets = {};
+let cachedManifestVersion = "3.0.0";
 
-/** Windows command line is 8191 chars via cmd.exe; keep a safety margin. */
 export const MAX_COMMAND_LENGTH = 7000;
-
-/** Where the shared helper prelude is cached on the sandbox machine. */
-const PRELUDE_CACHE_PATH = "$env:USERPROFILE\\Downloads\\wb-prelude.ps1";
 
 export function escapePowerShellSingleQuoted(value) {
   const str = String(value ?? "");
@@ -41,7 +31,6 @@ function encodeUtf8Base64(str) {
   return btoa(bin);
 }
 
-/** True when the string is pure ASCII (no BOM, no CJK, no smart quotes). */
 export function isAsciiOnly(text) {
   return !/[^\x00-\x7F]/.test(String(text ?? ""));
 }
@@ -68,28 +57,49 @@ export function getDefaultParamsForTemplate(template, savedValues = {}) {
   return values;
 }
 
-/**
- * Short ASCII preamble that makes sure the shared helper prelude exists locally,
- * then dot-sources it. ~250 chars instead of the old 12.5 KB inline dump.
- */
 export function buildPreludePreamble() {
   if (!cachedPreludeUrl) return "";
+  const safeVer = String(cachedManifestVersion || "3.0.0").replace(/[^a-zA-Z0-9._-]/g, "");
   const url = cachedPreludeUrl;
   return (
     "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;" +
-    '$P="' + PRELUDE_CACHE_PATH + '";' +
+    "$D=if(Test-Path 'C:\\Users\\cloudgame0\\Downloads'){'C:\\Users\\cloudgame0\\Downloads'}elseif(Test-Path \"$env:USERPROFILE\\Downloads\"){\"$env:USERPROFILE\\Downloads\"}else{$env:TEMP};" +
+    `$P=Join-Path $D 'wb-prelude-v${safeVer}.ps1';` +
     "if(!(Test-Path -LiteralPath $P)){iwr '" + url + "' -OutFile $P -UseBasicParsing};" +
     "if(!(Test-Path -LiteralPath $P)){throw 'prelude unavailable: " + url + "'};" +
     ". $P;"
   );
 }
 
-export function compileTemplateCommand(template, rawValues = {}, { includePrelude = true } = {}) {
+function rewriteHostReachableUrl(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    // MuMu uses 10.0.2.2 to reach the Windows host; commands run ON the Windows host where
+    // 10.0.2.2 is unreachable and loopback is 127.0.0.1.
+    if (u.hostname === "10.0.2.2") {
+      u.hostname = "127.0.0.1";
+      return u.toString();
+    }
+  } catch (_) {}
+  return urlStr;
+}
+
+export function resolveAssetUrl(relPath) {
+  const raw = !cachedBaseRoot
+    ? new URL(relPath, window.location.href).toString()
+    : new URL(String(relPath).trim(), cachedBaseRoot).toString();
+  return rewriteHostReachableUrl(raw);
+}
+
+export function compileTemplateCommand(
+  template,
+  rawValues = {},
+  { includePrelude = true, strictTaskManager = true } = {}
+) {
   const params = Array.isArray(template.params) ? template.params : [];
   const paramMap = new Map(params.map((p) => [p.key, p]));
   const values = getDefaultParamsForTemplate(template, rawValues);
 
-  // Validate declared parameters up front
   for (const param of params) {
     const val = values[param.key];
     if (param.required && String(val ?? "").trim() === "") {
@@ -117,40 +127,20 @@ export function compileTemplateCommand(template, rawValues = {}, { includePrelud
 
   const rawCommand = String(template.command || "").replace(/^\uFEFF/, "");
 
-  // 1) {{url:relative/path}} -> absolute CDN URL resolved against the loaded asset root
   const withUrls = rawCommand.replace(/\{\{\s*url\s*:\s*([^}]+?)\s*\}\}/g, (_, relPath) => {
-    if (!cachedBaseRoot) {
-      throw new Error("资源根地址尚未初始化，无法解析 {{url:" + relPath + "}}");
-    }
-    return new URL(String(relPath).trim(), cachedBaseRoot).toString();
+    return resolveAssetUrl(relPath);
   });
 
-  // 2) {{b64:key}} -> UTF-8 base64 decoded inside PowerShell, so CJK input stays ASCII on the wire
   const withB64 = withUrls.replace(/\{\{\s*b64\s*:\s*([a-zA-Z0-9_-]+)\s*\}\}/g, (_, key) => {
     const val = values[key] !== undefined ? values[key] : "";
     return "[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encodeUtf8Base64(val) + "'))";
   });
 
-  // 3) {{b64asset:name}} -> small embedded assets only (kept for backward compatibility)
-  const withAssets = withB64.replace(/\{\{\s*b64asset\s*:\s*([a-zA-Z0-9_-]+)\s*\}\}/g, (_, assetKey) => {
-    const assetContent = cachedAssets[assetKey];
-    if (!assetContent) {
-      throw new Error("未找到内嵌资源: " + assetKey);
-    }
-    if (assetContent.length > 1500) {
-      throw new Error(
-        "内嵌资源过大 (" + assetContent.length + " 字符): " + assetKey +
-        "，请改用 {{url:scripts/xxx}} 让沙箱侧下载，避免命令超长"
-      );
-    }
-    return "'" + encodeUtf8Base64(assetContent) + "'";
-  });
-
-  // 4) {{ps:key}} / {{num:key}} / {{raw:key}} / {{key}}
-  const compiled = withAssets.replace(/\{\{\s*(?:(ps|num|raw)\s*:\s*)?([a-zA-Z0-9_-]+)\s*\}\}/g, (_, mode, key) => {
+  const compiled = withB64.replace(/\{\{\s*(?:(ps|num|raw)\s*:\s*)?([a-zA-Z0-9_-]+)\s*\}\}/g, (_, mode, key) => {
     const paramDef = paramMap.get(key);
     const val = values[key] !== undefined ? values[key] : "";
-    const effectiveMode = mode || (paramDef && paramDef.quote === "ps" ? "ps" : paramDef && paramDef.type === "number" ? "num" : "raw");
+    const effectiveMode =
+      mode || (paramDef && paramDef.quote === "ps" ? "ps" : paramDef && paramDef.type === "number" ? "num" : "raw");
 
     if (effectiveMode === "ps") {
       return escapePowerShellSingleQuoted(val);
@@ -168,36 +158,28 @@ export function compileTemplateCommand(template, rawValues = {}, { includePrelud
     return String(val ?? "");
   });
 
-  const finalCommand = template.usePrelude && includePrelude
-    ? buildPreludePreamble() + compiled
-    : compiled;
+  const finalCommand = template.usePrelude && includePrelude ? buildPreludePreamble() + compiled : compiled;
 
-  assertCommandExecutable(template, finalCommand);
+  if (strictTaskManager) {
+    assertCommandExecutable(template, finalCommand);
+  }
   return finalCommand;
 }
 
-/**
- * Rejects payloads that cannot survive the sandbox exec path, with an actionable message
- * instead of a silent `CommandNotFoundException` on the machine.
- */
 export function assertCommandExecutable(template, command) {
   const label = (template && (template.title || template.id)) || "command";
   const text = String(command ?? "");
-
   const bad = text.match(/[^\x00-\x7F]/);
   if (bad) {
     const idx = bad.index;
     const ctx = text.slice(Math.max(0, idx - 24), idx + 24);
     throw new Error(
-      `模板「${label}」编译后含非 ASCII 字符，沙箱侧会乱码或报 CommandNotFoundException。` +
-      `请把命令文案改为英文；中文输入请用 {{b64:参数名}} 传参。片段: ...${ctx}...`
+      `模板「${label}」通过 59997 执行时不能含非 ASCII 字符（可切换至自有服务端 :18999 或使用 {{b64:参数}}）。片段: ...${ctx}...`
     );
   }
-
   if (text.length > MAX_COMMAND_LENGTH) {
     throw new Error(
-      `模板「${label}」编译后 ${text.length} 字符，超过安全上限 ${MAX_COMMAND_LENGTH}。` +
-      `请改为下载脚本后执行（{{url:scripts/xxx}}），不要把大段内容内联进命令。`
+      `模板「${label}」编译后 ${text.length} 字符，超过 59997 安全上限 ${MAX_COMMAND_LENGTH}（建议切换至自有服务端 :18999 执行）。`
     );
   }
 }
@@ -208,9 +190,7 @@ export function shouldRequireConfirm(template, rawValues = {}) {
   if (template.confirmWhen && typeof template.confirmWhen === "object") {
     for (const [k, triggerValues] of Object.entries(template.confirmWhen)) {
       const list = Array.isArray(triggerValues) ? triggerValues.map(String) : [String(triggerValues)];
-      if (list.includes(String(values[k]))) {
-        return true;
-      }
+      if (list.includes(String(values[k]))) return true;
     }
     return false;
   }
@@ -219,30 +199,10 @@ export function shouldRequireConfirm(template, rawValues = {}) {
 
 export async function fetchJsonResource(url, bustCache = false) {
   const target = new URL(url, window.location.href);
-  if (bustCache) {
-    target.searchParams.set("_t", String(Date.now()));
-  }
-  const res = await fetch(target.toString(), {
-    cache: bustCache ? "no-store" : "default"
-  });
-  if (!res.ok) {
-    throw new Error(`加载配置文件失败 (${res.status}): ${target.pathname}`);
-  }
+  if (bustCache) target.searchParams.set("_t", String(Date.now()));
+  const res = await fetch(target.toString(), { cache: bustCache ? "no-store" : "default" });
+  if (!res.ok) throw new Error(`加载配置失败 (${res.status}): ${target.pathname}`);
   return res.json();
-}
-
-export async function fetchTextResource(url, bustCache = false) {
-  const target = new URL(url, window.location.href);
-  if (bustCache) {
-    target.searchParams.set("_t", String(Date.now()));
-  }
-  const res = await fetch(target.toString(), {
-    cache: bustCache ? "no-store" : "default"
-  });
-  if (!res.ok) {
-    throw new Error(`加载脚本资源失败 (${res.status}): ${target.pathname}`);
-  }
-  return res.text();
 }
 
 export async function loadTemplateCatalog(baseRootUrl, { bustCache = false, customTemplates = [] } = {}) {
@@ -250,22 +210,10 @@ export async function loadTemplateCatalog(baseRootUrl, { bustCache = false, cust
   const manifest = await fetchJsonResource(manifestUrl, bustCache);
   const groups = Array.isArray(manifest.groups) ? manifest.groups : [];
 
-  // Remember the asset root so {{url:...}} resolves against the same CDN/version
   cachedBaseRoot = baseRootUrl;
-
+  cachedManifestVersion = manifest.version || "3.0.0";
   if (manifest.prelude) {
-    cachedPreludeUrl = new URL(manifest.prelude, manifestUrl).toString();
-  }
-
-  if (manifest.assets && typeof manifest.assets === "object") {
-    const entries = await Promise.all(
-      Object.entries(manifest.assets).map(async ([k, relPath]) => {
-        const assetUrl = new URL(relPath, manifestUrl).toString();
-        const text = await fetchTextResource(assetUrl, bustCache);
-        return [k, text];
-      })
-    );
-    cachedAssets = Object.fromEntries(entries);
+    cachedPreludeUrl = rewriteHostReachableUrl(new URL(manifest.prelude, manifestUrl).toString());
   }
 
   const loadedGroups = await Promise.all(
@@ -279,10 +227,7 @@ export async function loadTemplateCatalog(baseRootUrl, { bustCache = false, cust
         groupIcon: group.icon || "📦",
         isCustom: false
       }));
-      return {
-        ...group,
-        templates
-      };
+      return { ...group, templates };
     })
   );
 
@@ -291,13 +236,12 @@ export async function loadTemplateCatalog(baseRootUrl, { bustCache = false, cust
 
 export function assembleCatalog(repoGroups, customTemplates = []) {
   const groups = repoGroups.map((g) => ({ ...g, templates: [...g.templates] }));
-
   if (Array.isArray(customTemplates) && customTemplates.length > 0) {
     groups.unshift({
       id: "local-custom",
       name: "我的自定义",
       icon: "✨",
-      description: "浏览器本地保存的自定义模板，可一键导出为 JSON 提交至仓库",
+      description: "浏览器本地保存的自定义模板",
       isCustomGroup: true,
       templates: customTemplates.map((t) => ({
         ...t,
@@ -308,10 +252,8 @@ export function assembleCatalog(repoGroups, customTemplates = []) {
       }))
     });
   }
-
-  const allTemplates = groups.flatMap((g) => g.templates);
   return {
     groups,
-    allTemplates
+    allTemplates: groups.flatMap((g) => g.templates)
   };
 }

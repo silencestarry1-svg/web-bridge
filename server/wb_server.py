@@ -41,7 +41,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "4.0.0"
+SERVER_VERSION = "4.0.1"
 STARTED_AT = time.time()
 
 # Active running processes/tasks keyed by task_id -> {proc, cancel, procs, cwd, started_at}
@@ -658,7 +658,10 @@ def trigger_self_upgrade(listen_port: int, base_url: str = "", token: str = "") 
         "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
         "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
     ]
-    tmp_starter = Path(tempfile.gettempdir()) / "wb-self-upgrade.ps1"
+    tmp_dir = Path(tempfile.gettempdir())
+    tmp_starter = tmp_dir / "wb-self-upgrade.ps1"
+    tmp_runner = tmp_dir / "wb-upgrade-runner.ps1"
+    upgrade_log = tmp_dir / "wb-self-upgrade.log"
     try:
         if tmp_starter.exists():
             tmp_starter.unlink()
@@ -673,38 +676,74 @@ def trigger_self_upgrade(listen_port: int, base_url: str = "", token: str = "") 
     def _ps_quote(v: str) -> str:
         return "'" + str(v).replace("'", "''") + "'"
 
-    ps_trampoline = (
-        "Start-Sleep -Milliseconds 600; "
-        f"& powershell.exe -NoProfile -ExecutionPolicy Bypass -File {_ps_quote(str(tmp_starter))} "
+    invoke_args = (
+        f"-NoProfile -ExecutionPolicy Bypass -File {_ps_quote(str(tmp_starter))} "
         f"-Port {int(listen_port)} -BaseUrl {_ps_quote(clean_base)} -AppRoot {_ps_quote(app_root)}"
     )
     if eff_token:
-        ps_trampoline += f" -Token {_ps_quote(eff_token)}"
+        invoke_args += f" -Token {_ps_quote(eff_token)}"
     if is_git_repo:
-        ps_trampoline += " -SkipSync"
+        invoke_args += " -SkipSync"
 
-    flags = 0
-    if os.name == "nt":
-        flags = (
-            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        )
-    subprocess.Popen(
-        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_trampoline],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=flags,
-        close_fds=True,
+    runner_script = (
+        "$ErrorActionPreference = 'Continue'\n"
+        f"$log = {_ps_quote(str(upgrade_log))}\n"
+        "\"[upgrade] started $(Get-Date -Format 's')\" | Set-Content -LiteralPath $log -Encoding UTF8\n"
+        "Start-Sleep -Milliseconds 700\n"
+        f"& powershell.exe {invoke_args} *>> $log\n"
+        "\"[upgrade] finished $(Get-Date -Format 's') exit=$LASTEXITCODE\" | Add-Content -LiteralPath $log -Encoding UTF8\n"
     )
+    tmp_runner.write_text(runner_script, encoding="utf-8-sig")
+
+    # Note: NEVER combine DETACHED_PROCESS (0x08) with CREATE_NO_WINDOW (0x08000000) for powershell.exe;
+    # on Windows PowerShell 5.1 that combination causes ConsoleHost to exit immediately with code 0.
+    cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(tmp_runner)]
+    spawned_pid = None
+    if os.name == "nt":
+        flag_candidates = [
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000),
+            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200),
+        ]
+        last_exc = None
+        for flags in flag_candidates:
+            try:
+                p = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags,
+                    close_fds=True,
+                )
+                spawned_pid = p.pid
+                last_exc = None
+                break
+            except OSError as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
+    else:
+        p = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+        spawned_pid = p.pid
+
     return {
         "ok": True,
         "oldPid": os.getpid(),
         "oldVersion": SERVER_VERSION,
+        "upgraderPid": spawned_pid,
         "port": int(listen_port),
         "appRoot": app_root,
         "isGitRepo": is_git_repo,
+        "logFile": str(upgrade_log),
         "message": "Upgrade scheduled; server will sync latest files and restart shortly.",
     }
 

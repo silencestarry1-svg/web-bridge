@@ -3,7 +3,7 @@
 # 1. Fast HTTP/2 keep-alive batch download via single curl.exe call (strict timeouts + mirror failover).
 # 2. Launches wb_server.py completely OUT of 59997's process tree & pipe handles via:
 #    Tier 1: WMI Win32_Process.Create (spawned by WmiPrvSE.exe -> zero inherited handles, never blocks 59997!)
-#    Tier 2: Win32 CreateProcessW (bInheritHandles=false, DETACHED_PROCESS | CREATE_NO_WINDOW | BREAKAWAY)
+#    Tier 2: Win32 CreateProcessW (bInheritHandles=false, CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | BREAKAWAY)
 #    Tier 3: Start-Process fallback (no redirected pipes; wb_server.py writes --log-file directly)
 # 3. Verifies http://127.0.0.1:<Port>/api/health and prints server.log on failure.
 param(
@@ -198,7 +198,7 @@ function Start-DetachedDaemon([string]$ExePath, [string]$ArgString, [string]$Wor
         }
     } catch {}
 
-    # Tier 2: Win32 CreateProcessW with bInheritHandles = false + DETACHED_PROCESS | CREATE_NO_WINDOW
+    # Tier 2: Win32 CreateProcessW with bInheritHandles = false + CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
     try {
         if (-not ('WbWin32Launcher' -as [type])) {
             Add-Type -TypeDefinition @"
@@ -227,8 +227,8 @@ public static class WbWin32Launcher {
 
     public static int Spawn(string cmdLine, string workDir) {
         uint[] flagSets = new uint[] {
-            0x00000008u | 0x00000200u | 0x08000000u | 0x01000000u,
-            0x00000008u | 0x00000200u | 0x08000000u
+            0x08000000u | 0x00000200u | 0x01000000u,
+            0x08000000u | 0x00000200u
         };
         foreach (uint flags in flagSets) {
             STARTUPINFO si = new STARTUPINFO();

@@ -70,6 +70,7 @@ async function bootstrapApp() {
 
   let endpointsConfig;
   let softwareCatalog = { items: [], presets: [] };
+  let vaultData = null;
   let repoGroups = [];
   let catalog = { groups: [], allTemplates: [] };
 
@@ -82,6 +83,9 @@ async function bootstrapApp() {
 
   try {
     softwareCatalog = await fetchJsonResource(new URL("config/software-catalog.json", runtime.baseRoot).toString());
+  } catch (_) {}
+  try {
+    vaultData = await fetchJsonResource(new URL("config/vault.enc.json", runtime.baseRoot).toString());
   } catch (_) {}
 
   const store = createStore(runtime);
@@ -797,6 +801,9 @@ async function bootstrapApp() {
       try {
         softwareCatalog = await fetchJsonResource(new URL("config/software-catalog.json", targetRoot).toString(), true);
       } catch (_) {}
+      try {
+        vaultData = await fetchJsonResource(new URL("config/vault.enc.json", targetRoot).toString(), true);
+      } catch (_) {}
       repoGroups = loaded.groups.filter((g) => !g.isCustomGroup);
       catalog = loaded;
       store.setState(
@@ -864,12 +871,44 @@ async function bootstrapApp() {
     container: paneMap.webos,
     store,
     getSoftwareCatalog: () => softwareCatalog,
+    getVaultObject: () => vaultData,
     getAutoWatchState: () => ({ watching: Boolean(autoWatchTimer), attempts: autoWatchAttempts }),
     getKeeperState: () => keeperState,
     onStartAutoWatch: (opts) => startAutoWatch(opts),
     onStopAutoWatch: () => stopAutoWatch(),
     onOneClickIgnite: (opts) => oneClickIgnite(opts),
     onKeeperAction: (act) => runKeeperAction(act),
+    onVaultUnlocked: async (decrypted, { igniteNow = false } = {}) => {
+      const cur = store.getState();
+      const patch = {};
+      if (decrypted && decrypted.deployProfile && typeof decrypted.deployProfile === "object") {
+        patch.deployProfile = { ...cur.deployProfile, ...decrypted.deployProfile };
+      }
+      if (decrypted && decrypted.ignitionConfig && typeof decrypted.ignitionConfig === "object") {
+        patch.ignitionConfig = { ...cur.ignitionConfig, ...decrypted.ignitionConfig };
+      }
+      if (decrypted && Array.isArray(decrypted.selectedSoftwareIds)) {
+        patch.selectedSoftwareIds = decrypted.selectedSoftwareIds;
+      }
+      if (decrypted && (decrypted.softwareInstallMode === "direct" || decrypted.softwareInstallMode === "scoop")) {
+        patch.softwareInstallMode = decrypted.softwareInstallMode;
+      }
+      if (decrypted && typeof decrypted.softwareAutoLaunch === "boolean") {
+        patch.softwareAutoLaunch = decrypted.softwareAutoLaunch;
+      }
+      store.setState(patch);
+      const after = store.getState();
+      if (after.agentHealth && after.agentHealth.online) {
+        try {
+          const snap = extractSyncableState(after);
+          await saveServerState(after.agentBaseUrl, after.agentToken, snap, false);
+          lastSyncedJson = JSON.stringify(snap);
+        } catch (_) {}
+      }
+      if (igniteNow) {
+        oneClickIgnite();
+      }
+    },
     onIgnitionComplete: () => {
       refreshTailscaleStatus({ silent: true });
       if (appsView) appsView.refreshApps();

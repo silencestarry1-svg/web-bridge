@@ -15,6 +15,7 @@ import {
   buildPortableIgnitionUrl,
   buildUniversalMiniCommands
 } from "../core/ignition-profile.js";
+import { decryptVaultPayload, encryptVaultPayload, buildVaultDataFromState } from "../core/vault.js";
 
 function formatUptime(sec) {
   const s = Number(sec) || 0;
@@ -51,12 +52,14 @@ export function createWebOsView({
   container,
   store,
   getSoftwareCatalog,
+  getVaultObject,
   getAutoWatchState,
   getKeeperState,
   onStartAutoWatch,
   onStopAutoWatch,
   onOneClickIgnite,
   onKeeperAction,
+  onVaultUnlocked,
   onAttachJob,
   onShowOutputInTerminal,
   onOpenFileInEditor,
@@ -78,6 +81,8 @@ export function createWebOsView({
   let showIgnLog = false;
   let embedProfileInMini = false;
   let miniCmdTab = "psShort"; // "psShort" | "cmdShort" | "pyShort" | "psHa"
+  let vaultUnlocked = false;
+  let vaultBusy = false;
   let ignLogText = "";
   let ignStream = null;
   let deployPort = 18999;
@@ -205,6 +210,90 @@ export function createWebOsView({
     }
   }
 
+  function renderVaultBarHtml(state) {
+    const vaultObj = typeof getVaultObject === "function" ? getVaultObject() : null;
+    if (!vaultObj || vaultObj.format !== "web-bridge-vault-v1") return "";
+    const hasKey = Boolean(state.deployProfile && String(state.deployProfile.tsAuthKey || "").trim());
+    if (vaultUnlocked || hasKey) {
+      return `
+        <div class="ign-watch-bar" style="background:#ecfdf5;border-color:#6ee7b7;color:#065f46;margin-bottom:10px">
+          <span>🔓 <strong>密文保险箱已解锁</strong>（Tailscale AuthKey、SSH 公钥与装机蓝图已载入并同步至本机）</span>
+          <button type="button" class="btn btn-ghost btn-xs" id="wos-vault-relock">🔐 重新输入口令解锁</button>
+        </div>
+      `;
+    }
+    return `
+      <div class="ign-watch-bar" style="background:#eef2ff;border-color:#a5b4fc;color:#312e81;margin-bottom:10px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;width:100%">
+          <span style="font-weight:700;white-space:nowrap">🔐 密文保险箱 (AES-256-GCM)</span>
+          <input
+            type="password"
+            id="wos-vault-pass"
+            placeholder="输入主口令自动填入 Tailscale AuthKey 与蓝图..."
+            autocomplete="off"
+            style="flex:1;min-width:190px;height:30px;padding:0 10px;border:1px solid #818cf8;border-radius:6px;background:#fff;font-size:12.5px"
+          />
+          <button type="button" class="btn btn-secondary btn-xs" id="wos-vault-unlock" ${vaultBusy ? "disabled" : ""}>
+            ${vaultBusy ? "⏳ 解密中..." : "🔓 解锁配置"}
+          </button>
+          <button type="button" class="btn btn-primary btn-xs" id="wos-vault-unlock-ignite" ${vaultBusy ? "disabled" : ""}>
+            🚀 解锁并立即点火
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindVaultEvents() {
+    const relockBtn = container.querySelector("#wos-vault-relock");
+    if (relockBtn) {
+      relockBtn.onclick = () => {
+        vaultUnlocked = false;
+        store.updateDeployProfile({ tsAuthKey: "" }, true);
+        render();
+      };
+    }
+    const passInput = container.querySelector("#wos-vault-pass");
+    const unlockBtn = container.querySelector("#wos-vault-unlock");
+    const unlockIgnBtn = container.querySelector("#wos-vault-unlock-ignite");
+    if (!passInput) return;
+
+    const doUnlock = async (igniteNow) => {
+      const vaultObj = typeof getVaultObject === "function" ? getVaultObject() : null;
+      const pass = passInput.value;
+      if (!pass) {
+        showToast("请输入密文保险箱主口令");
+        passInput.focus();
+        return;
+      }
+      vaultBusy = true;
+      render();
+      try {
+        const decrypted = await decryptVaultPayload(vaultObj, pass);
+        vaultUnlocked = true;
+        vaultBusy = false;
+        showToast("🔓 解密成功！Tailscale AuthKey 与点火蓝图已自动载入", 3600);
+        if (typeof onVaultUnlocked === "function") {
+          await onVaultUnlocked(decrypted, { igniteNow });
+        }
+        render();
+      } catch (err) {
+        vaultBusy = false;
+        showToast("❌ " + err.message, 3800);
+        render();
+      }
+    };
+
+    if (unlockBtn) unlockBtn.onclick = () => doUnlock(false);
+    if (unlockIgnBtn) unlockIgnBtn.onclick = () => doUnlock(true);
+    passInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        doUnlock(Boolean(e.shiftKey));
+      }
+    });
+  }
+
   function renderBlueprintHtml(state) {
     const ic = { ...DEFAULT_IGNITION_CONFIG, ...(state.ignitionConfig || {}) };
     const dp = state.deployProfile || {};
@@ -302,6 +391,7 @@ export function createWebOsView({
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button type="button" class="btn btn-primary btn-xs" id="bp-copy-mini">📋 复制当前 Mini 命令 (${miniCmd.length} 字符)</button>
             <button type="button" class="btn btn-secondary btn-xs" id="bp-copy-link">🔗 复制专属点火链接 (#ignite=...)</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="bp-encrypt-vault" title="用自定义口令将当前蓝图与 Tailscale AuthKey 加密为 AES-256-GCM 密文 JSON">🔒 生成加密 vault.enc.json</button>
             <span style="font-size:11px;color:var(--text-muted);align-self:center">启动后同时拉起 :18998 守护端口与 :${deployPort} WebOS</span>
           </div>
         </div>
@@ -390,6 +480,30 @@ export function createWebOsView({
         const url = buildPortableIgnitionUrl(cur);
         const ok = await copyTextSafe(url);
         showToast(ok ? "🔗 已复制带蓝图的专属点火链接（#ignite=... 仅客户端本地解析）" : "复制失败", 4000);
+      };
+    }
+
+    const encVaultBtn = box.querySelector("#bp-encrypt-vault");
+    if (encVaultBtn) {
+      encVaultBtn.onclick = async () => {
+        const pass = prompt("请输入用于加密 config/vault.enc.json 的主口令（仅本地浏览器 WebCrypto 加密，不上传服务器）:");
+        if (!pass || pass.length < 4) {
+          if (pass !== null) showToast("主口令长度至少 4 位");
+          return;
+        }
+        try {
+          const cur = store.getState();
+          const data = buildVaultDataFromState(cur);
+          const enc = await encryptVaultPayload(data, pass);
+          const txt = JSON.stringify(enc, null, 2) + "\n";
+          const ok = await copyTextSafe(txt);
+          if (onShowOutputInTerminal) {
+            onShowOutputInTerminal("已生成 AES-256-GCM 密文 vault.enc.json（可替换仓库 config/vault.enc.json）", txt);
+          }
+          showToast(ok ? "🔒 已用 AES-256-GCM 加密并复制密文 JSON（同步输出在右侧终端）" : "🔒 已生成密文 JSON，请从右侧终端复制", 4500);
+        } catch (err) {
+          showToast("加密失败: " + err.message, 3800);
+        }
       };
     }
   }
@@ -527,6 +641,8 @@ export function createWebOsView({
             </div>
           </div>
 
+          ${renderVaultBarHtml(s)}
+
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
             <button type="button" class="btn ${tmOnline ? "btn-success" : "btn-primary"}" id="wos-ign-copy-watch">
               📋 复制极简 Mini 点火命令并自动等待接管（通用 · 免 59997）
@@ -590,6 +706,7 @@ export function createWebOsView({
     }
     container.querySelector("#wos-goto-tm-raw").onclick = () => store.setState({ activeNav: "tm" });
 
+    bindVaultEvents();
     bindBlueprintEvents(s);
   }
 
@@ -694,6 +811,8 @@ export function createWebOsView({
               ign.status === "failed" ? "#ef4444" : ign.status === "done" ? "#10b981" : ign.status === "action_required" || ign.status === "partial" ? "#f59e0b" : "#2563eb"
             }"></div>
           </div>
+
+          ${renderVaultBarHtml(s)}
 
           <!-- 5 Stage Pipeline Cards -->
           <div class="ign-stage-grid">
@@ -1045,6 +1164,7 @@ export function createWebOsView({
       };
     });
 
+    bindVaultEvents();
     if (showBlueprint) bindBlueprintEvents(s);
 
     // Scroll live ignition log to bottom if visible

@@ -571,7 +571,8 @@ function Install-TailscaleDaemon {
             $msi = Join-Path (Get-SandboxDownloadsDir) 'tailscale-setup-latest-amd64.msi'
             Invoke-RobustDownload -Urls @('https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi') -DestPath $msi -ExpectedType 'MSI' -MinBytes 20000000 | Out-Null
             $escapedMsi = $msi.Replace("'", "''")
-            Invoke-ElevatedBlock "Start-Process 'msiexec.exe' -ArgumentList '/i','$escapedMsi','/qn','/norestart' -Wait"
+            Invoke-ElevatedBlock "Start-Process 'msiexec.exe' -ArgumentList '/i','$escapedMsi','/qn','/norestart','TS_NOLAUNCH=1','TS_UNATTENDEDMODE=always' -Wait"
+            try { Stop-Process -Name 'tailscale-ipn' -Force -ErrorAction SilentlyContinue } catch {}
         }
         $tsdExe = Get-TailscaledExe
     } else {

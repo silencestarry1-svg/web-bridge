@@ -197,7 +197,7 @@
         "type": "MSI",
         "destFile": "tailscale-setup-latest-amd64.msi",
         "minBytes": 20000000,
-        "silentArgs": "/qn /norestart"
+        "silentArgs": "/qn /norestart TS_NOLAUNCH=1 TS_UNATTENDEDMODE=always"
       },
       "scoop": {
         "bucket": "extras",

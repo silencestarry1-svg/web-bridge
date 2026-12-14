@@ -640,10 +640,9 @@ class IgnitionOrchestrator:
                     )
                 return
 
-            # ── Admin Path (Default fast Wintun system service) ──
-            # If not installed, download MSI outside lock and install under MSI_INSTALL_LOCK to prevent error 1618!
+            # ── Admin Path (100% Headless CLI: TS_NOLAUNCH=1 + tailscale.exe up --auth-key=file: --unattended) ──
             if not cur.get("installed"):
-                self._update_stage(sid, detail="正在下载 Tailscale 安装包...")
+                self._update_stage(sid, detail="正在下载 Tailscale 安装包（静默无弹窗）...")
                 dl_dir = self.hooks["get_downloads_dir"]()
                 msi_path = dl_dir / "tailscale-setup-latest-amd64.msi"
                 self.hooks["download_file_robust"](
@@ -655,30 +654,100 @@ class IgnitionOrchestrator:
                 )
                 if self.cancel_ev.is_set():
                     raise RuntimeError("cancelled")
-                self._update_stage(sid, detail="等待 Windows Installer 锁并静默安装 Tailscale...")
-                self._log("Tailscale", "正在静默安装 Tailscale MSI ...")
+                self._update_stage(sid, detail="等待 Windows Installer 锁并静默安装 Tailscale（禁用 GUI 弹窗）...")
+                self._log("Tailscale", "正在静默安装 Tailscale MSI (TS_NOLAUNCH=1 TS_UNATTENDEDMODE=always) ...")
                 with self.hooks["msi_lock"]:
                     if self.cancel_ev.is_set():
                         raise RuntimeError("cancelled")
                     rc = subprocess.call(
-                        ["msiexec.exe", "/i", str(msi_path), "/qn", "/norestart"],
+                        [
+                            "msiexec.exe",
+                            "/i",
+                            str(msi_path),
+                            "/qn",
+                            "/norestart",
+                            "TS_NOLAUNCH=1",
+                            "TS_UNATTENDEDMODE=always",
+                        ],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
                 if rc not in (0, 3010):
                     raise RuntimeError(f"Tailscale msiexec exit={rc}")
-                self._log("Tailscale", "✅ Tailscale MSI 安装完成")
+                self._log("Tailscale", "✅ Tailscale MSI 静默安装完成（无 GUI 窗口）")
 
-            # Run wb.ps1 -Action tailscale (starts service + runs non-blocking tailscale up)
-            self._update_stage(sid, detail="正在启动 tailscaled 服务并执行入网登录...")
-            wb_url = f"http://127.0.0.1:{listen_port}/scripts/wb.ps1"
-            prof_payload = {**deploy_profile, "wbUrl": wb_url}
-            prof_b64 = base64.b64encode(json.dumps(prof_payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
-            ps_code = (
-                f"$prof = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{prof_b64}')) | ConvertFrom-Json)\n"
-                f"Apply-SoftwarePostConfig -Id 'tailscale' -Profile $prof -AutoLaunch:$false\n"
+            # Close any stray tailscale-ipn GUI onboarding popup if already open, and ensure Tailscale service is Running
+            subprocess.call(
+                ["taskkill.exe", "/F", "/IM", "tailscale-ipn.exe"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=0x08000000 if os.name == "nt" else 0,
             )
-            out_text = self._run_ps_prelude(ps_code, "Tailscale", timeout_sec=360)
+            self._update_stage(sid, detail="正在启动 tailscaled 系统服务并等待管道就绪...")
+            tsd_exe = self.hooks["find_tailscaled_exe"]()
+            ts_exe = self.hooks["find_tailscale_exe"]()
+            svc_ensure_ps = (
+                "$ErrorActionPreference='Continue'; "
+                + (
+                    f"if(-not(Get-Service Tailscale -EA SilentlyContinue)){{ & '{tsd_exe.replace(chr(39), chr(39)*2)}' install-system-daemon 2>&1|Out-String|Write-Output }}; "
+                    if tsd_exe
+                    else ""
+                )
+                + "Set-Service -Name Tailscale -StartupType Automatic -EA SilentlyContinue; "
+                "Start-Service Tailscale -EA SilentlyContinue; "
+                "Get-Service Tailscale -EA SilentlyContinue | Select-Object Name,Status,StartType | Format-Table -AutoSize | Out-String | Write-Output"
+            )
+            self._run_ps_prelude(svc_ensure_ps, "Tailscale", timeout_sec=60)
+            if not ts_exe:
+                ts_exe = self.hooks["find_tailscale_exe"]()
+            if not ts_exe:
+                raise RuntimeError("tailscale.exe not found after install")
+
+            # Wait up to 10s for tailscaled IPC pipe to become responsive before running `tailscale up`
+            for _ in range(20):
+                probe = ts_fn()
+                if probe.get("backendState") and probe.get("backendState") != "Stopped":
+                    break
+                time.sleep(0.5)
+
+            # Pure CLI `tailscale up` (passes AuthKey via temporary file: path so key never leaks in CLI args!)
+            ts_key = str(deploy_profile.get("tsAuthKey") or "").strip()
+            ts_host = str(deploy_profile.get("tsHostname") or "").strip()
+            up_cmd = [ts_exe, "up", "--unattended", "--qr=false"]
+            tmp_key_file = None
+            try:
+                if ts_key:
+                    self._update_stage(sid, detail="正在通过终端 CLI 使用 AuthKey 无交互自动入网...")
+                    self._log("Tailscale", "正在执行纯终端无交互入网: tailscale up --auth-key=file:*** --unattended ...")
+                    tmp_key_file = self.data_dir / f".ts-key-{uuid.uuid4().hex[:6]}"
+                    tmp_key_file.write_text(ts_key, encoding="utf-8")
+                    up_cmd.extend([f"--auth-key=file:{tmp_key_file}", "--timeout=35s"])
+                else:
+                    self._update_stage(sid, detail="未填写 AuthKey，非阻塞获取网页授权链接...")
+                    self._log("Tailscale", "未检测到 AuthKey，通过终端 CLI 获取授权链接 (--timeout=12s)...")
+                    up_cmd.append("--timeout=12s")
+                if ts_host:
+                    up_cmd.append(f"--hostname={ts_host}")
+                if deploy_profile.get("tsAcceptRoutes"):
+                    up_cmd.append("--accept-routes")
+
+                up_proc = subprocess.run(
+                    up_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    env=self.hooks["get_process_env"](),
+                    timeout=50,
+                    creationflags=0x08000000 if os.name == "nt" else 0,
+                )
+                out_text = self.hooks["decode_console_line"](up_proc.stdout or b"")
+                if out_text.strip():
+                    self._log("Tailscale", out_text)
+            finally:
+                if tmp_key_file:
+                    try:
+                        tmp_key_file.unlink()
+                    except OSError:
+                        pass
 
             after = ts_fn()
             ip = str(after.get("selfIp") or "")
@@ -691,7 +760,7 @@ class IgnitionOrchestrator:
             if ip.startswith("100.") and after.get("backendState") == "Running":
                 _maybe_serve()
                 peers_on = after.get("onlinePeers", 0)
-                self._log("Tailscale", f"✅ Tailscale 组网成功: http://{ip}:{listen_port}/")
+                self._log("Tailscale", f"✅ Tailscale 终端无交互组网成功: http://{ip}:{listen_port}/")
                 self._update_stage(
                     sid,
                     status="done",
@@ -705,12 +774,12 @@ class IgnitionOrchestrator:
                     },
                 )
             elif auth_url:
-                self._log("Tailscale", f"🔗 需要网页授权登录（未提供 AuthKey）: {auth_url}")
+                self._log("Tailscale", f"🔗 需要网页授权登录（未提供 AuthKey 或 Key 已失效）: {auth_url}")
                 self._update_stage(
                     sid,
                     status="action_required",
                     finishedAt=int(time.time() * 1000),
-                    detail="服务已就绪 · 待点击网页授权登录（或填写 AuthKey 免交互）",
+                    detail="服务已就绪 · 请先解锁密文保险箱(含 AuthKey)后重试，或点击右侧网页授权",
                     meta={
                         "ip": ip,
                         "webosUrl": "",
@@ -724,7 +793,7 @@ class IgnitionOrchestrator:
                     sid,
                     status="action_required" if after.get("installed") else "failed",
                     finishedAt=int(time.time() * 1000),
-                    detail=f"Tailscale 状态: {bs}（请检查 AuthKey 或点击重试）",
+                    detail=f"Tailscale 状态: {bs}（请检查 AuthKey 是否有效后点击重试）",
                     meta={"ip": ip, "authUrl": auth_url, "backendState": bs},
                 )
         except Exception as exc:

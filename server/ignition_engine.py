@@ -1286,25 +1286,26 @@ class IgnitionOrchestrator:
                     self._log("WebOS", f"🚀 已拉起托管服务: {res['name']} (PID {res.get('pid')})")
                     started_svcs += 1
 
-            # 3. Optional Sandbox Check (uninstall -> install -> checkHealth)
+            # 3. Optional Sandbox Defender Uninstall (runs ONLY uninstall.ps1; install/checkHealth remain manual)
             if cfg.get("runSandboxCheck", False) and not self.cancel_ev.is_set():
                 defender_dir = Path(r"D:\CloudGameBundle\apps\defender\current")
-                if defender_dir.is_dir():
-                    self._update_stage(sid, detail="正在执行沙箱 Check (uninstall -> install -> checkHealth)...")
-                    self._log("WebOS", "🧪 检测到沙箱 Defender 目录，执行 uninstall -> install -> checkHealth ...")
+                uninst_ps1 = defender_dir / "uninstall.ps1"
+                if uninst_ps1.is_file():
+                    self._update_stage(sid, detail="正在执行沙箱组件卸载 (仅 uninstall.ps1)...")
+                    self._log("WebOS", "🧹 检测到沙箱 Defender 目录，仅执行 uninstall.ps1（不自动跑 install/checkHealth）...")
                     chk_ps = (
+                        "$ErrorActionPreference='Continue';"
                         "$d='D:\\CloudGameBundle\\apps\\defender\\current';"
                         "Set-Location -LiteralPath $d;"
-                        "foreach($f in @('uninstall.ps1','install.ps1','checkHealth.ps1')){"
-                        "if(Test-Path -LiteralPath (Join-Path $d $f)){Write-Output ('=== '+$f+' ===');"
-                        "& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d $f) 2>&1|Out-String|Write-Output}}"
+                        "Write-Output '=== uninstall.ps1 ===';"
+                        "& powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $d 'uninstall.ps1') 2>&1|Out-String|Write-Output"
                     )
                     try:
-                        self._run_ps_prelude(chk_ps, "SandboxCheck", timeout_sec=300)
+                        self._run_ps_prelude(chk_ps, "SandboxUninstall", timeout_sec=180)
                     except Exception as exc:
-                        self._log("WebOS", f"⚠️ Sandbox Check 返回异常: {exc}")
+                        self._log("WebOS", f"⚠️ uninstall.ps1 返回异常: {exc}")
                 else:
-                    self._log("WebOS", "ℹ️ 未检测到 D:\\CloudGameBundle\\apps\\defender\\current，跳过沙箱 Check")
+                    self._log("WebOS", "ℹ️ 未检测到 D:\\CloudGameBundle\\apps\\defender\\current\\uninstall.ps1，已跳过")
 
             # 4. Global custom postScript (if not already run inside software deploy)
             post_script = str(deploy_profile.get("postScript") or "").strip()

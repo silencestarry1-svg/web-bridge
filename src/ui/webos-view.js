@@ -543,7 +543,7 @@ export function createWebOsView({
           <label class="ign-chk"><input type="checkbox" data-ic="enableSoftware" ${ic.enableSoftware ? "checked" : ""} /> Stage 2C · 常用软件并发装机</label>
           <label class="ign-chk"><input type="checkbox" data-ic="enableWebos" ${ic.enableWebos ? "checked" : ""} /> Stage 3 · 插件热加载 & 沙箱体检</label>
           <label class="ign-chk"><input type="checkbox" data-ic="exposeTailscaleServe" ${ic.exposeTailscaleServe ? "checked" : ""} /> 可选 · Tailscale Serve 暴露 :${deployPort}</label>
-          <label class="ign-chk"><input type="checkbox" data-ic="runSandboxCheck" ${ic.runSandboxCheck ? "checked" : ""} /> 可选 · 自动跑沙箱 Check (uninstall→install→check)</label>
+          <label class="ign-chk"><input type="checkbox" data-ic="runSandboxCheck" ${ic.runSandboxCheck ? "checked" : ""} /> 可选 · 点火收官再执行一次 Defender uninstall.ps1（:18998 启动已自动跑过）</label>
         </div>
 
         <div style="margin-top:10px">

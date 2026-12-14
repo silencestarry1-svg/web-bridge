@@ -833,7 +833,8 @@ async function bootstrapApp() {
       port,
       keeperPort,
       token,
-      autoBootstrap: true
+      autoBootstrap: true,
+      autoUninstallDefender: autoBootCfg.autoUninstallDefender !== false
     });
     const runPromise = runCommand({
       title: isAutoBoot

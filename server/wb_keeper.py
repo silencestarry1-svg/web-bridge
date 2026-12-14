@@ -30,13 +30,14 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-KEEPER_VERSION = "4.5.0"
+KEEPER_VERSION = "4.5.2"
 STARTED_AT = time.time()
 
 AUTH_TOKEN = ""
 WEBOS_PORT = 18999
 KEEPER_PORT = 18998
 APP_ROOT = Path.home() / "Tools" / "web-bridge"
+DEFENDER_DIR = Path(r"D:\CloudGameBundle\apps\defender\current")
 DEFAULT_BASE_URL = "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/"
 PYTHON_EXE = sys.executable
 
@@ -50,6 +51,13 @@ CRASH_RESTARTS = 0
 LAST_OP_MSG = ""
 LAST_OP_AT = 0
 LIVE_OP_LINES = []
+DEFENDER_UNINSTALL_STATE = {
+    "ran": False,
+    "status": "idle",
+    "exitCode": None,
+    "detail": "待检测",
+    "outputTail": "",
+}
 
 
 def _append_op_log(line: str):
@@ -457,6 +465,82 @@ def start_upgrade_async(base_url: str = "") -> dict:
     return {"ok": True, "started": True, "alreadyRunning": False, "opPhase": "starting"}
 
 
+def do_auto_uninstall_defender(force: bool = False):
+    """Run ONLY D:\\CloudGameBundle\\apps\\defender\\current\\uninstall.ps1 once on :18998 Keeper startup.
+    Never executes install.ps1 or checkHealth.ps1 (those remain strictly manual).
+    """
+    global DEFENDER_UNINSTALL_STATE
+    script_path = DEFENDER_DIR / "uninstall.ps1"
+    if not script_path.is_file():
+        DEFENDER_UNINSTALL_STATE = {
+            "ran": False,
+            "status": "skipped",
+            "exitCode": None,
+            "detail": f"未检测到 {script_path}（非云沙箱环境已跳过）",
+            "outputTail": "",
+        }
+        return DEFENDER_UNINSTALL_STATE
+
+    marker = Path(tempfile.gettempdir()) / "wb-defender-uninstall.done"
+    if not force and marker.is_file():
+        DEFENDER_UNINSTALL_STATE = {
+            "ran": True,
+            "status": "done",
+            "exitCode": 0,
+            "detail": "本会话已自动执行过 uninstall.ps1（跳过重复执行）",
+            "outputTail": "",
+        }
+        return DEFENDER_UNINSTALL_STATE
+
+    DEFENDER_UNINSTALL_STATE = {
+        "ran": False,
+        "status": "running",
+        "exitCode": None,
+        "detail": "正在自动执行 defender uninstall.ps1 ...",
+        "outputTail": "",
+    }
+    _append_op_log(f"[Keeper] 🧹 检测到沙箱组件，启动后自动执行 {script_path}（仅执行 uninstall，不执行 install/checkHealth）...")
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)],
+            cwd=str(DEFENDER_DIR),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=90,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        raw = proc.stdout or b""
+        try:
+            out_txt = raw.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            out_txt = raw.decode("gb18030", errors="replace").strip()
+        ok = proc.returncode == 0
+        try:
+            marker.write_text(f"exit={proc.returncode} ts={int(time.time())}\n", encoding="utf-8")
+        except OSError:
+            pass
+        DEFENDER_UNINSTALL_STATE = {
+            "ran": True,
+            "status": "done" if ok else "failed",
+            "exitCode": proc.returncode,
+            "detail": f"已自动执行 uninstall.ps1 (exit={proc.returncode})",
+            "outputTail": out_txt[-1500:],
+        }
+        _append_op_log(f"[Keeper] {'✅' if ok else '⚠️'} 自动执行 uninstall.ps1 完成 (exit={proc.returncode})")
+        return DEFENDER_UNINSTALL_STATE
+    except Exception as exc:
+        DEFENDER_UNINSTALL_STATE = {
+            "ran": True,
+            "status": "failed",
+            "exitCode": -1,
+            "detail": f"自动执行 uninstall.ps1 异常: {exc}",
+            "outputTail": "",
+        }
+        _append_op_log(f"[Keeper] ⚠️ 自动执行 uninstall.ps1 异常: {exc}")
+        return DEFENDER_UNINSTALL_STATE
+
+
 def _watchdog_loop():
     global CRASH_RESTARTS
     consecutive_fails = 0
@@ -682,6 +766,7 @@ class KeeperHandler(http.server.BaseHTTPRequestHandler):
                 "uptimeSec": int(time.time() - STARTED_AT),
                 "lastOp": LAST_OP_MSG,
                 "lastOpAt": LAST_OP_AT,
+                "defenderUninstall": DEFENDER_UNINSTALL_STATE,
                 "webos": _probe_webos(1.5),
                 "serverLogTail": _read_server_log(2500),
                 "upgradeLogTail": _get_live_op_log(3500),
@@ -759,6 +844,7 @@ def main():
     ap.add_argument("--token", default="")
     ap.add_argument("--log-file", default="")
     ap.add_argument("--auto-bootstrap", action="store_true", help="Automatically install & launch WebOS (:18999) on startup if offline")
+    ap.add_argument("--no-auto-uninstall", action="store_true", help="Disable automatic defender uninstall.ps1 execution on Keeper startup")
     args = ap.parse_args()
 
     _configure_stdio(args.log_file)
@@ -778,6 +864,9 @@ def main():
     srv = ThreadingHTTPServer((args.host, KEEPER_PORT), KeeperHandler)
 
     threading.Thread(target=_watchdog_loop, daemon=True).start()
+
+    if not args.no_auto_uninstall:
+        threading.Thread(target=do_auto_uninstall_defender, daemon=True).start()
 
     if args.auto_bootstrap:
         def _auto_boot():

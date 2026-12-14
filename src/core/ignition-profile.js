@@ -211,7 +211,8 @@ export function buildDetachedTmBootstrapCommand({
   port = 18999,
   keeperPort = 18998,
   token = "",
-  autoBootstrap = true
+  autoBootstrap = true,
+  autoUninstallDefender = true
 } = {}) {
   const safePort = Math.max(1024, Math.min(65535, Number(port) || 18999));
   const safeKeeper = Math.max(1024, Math.min(65535, Number(keeperPort) || 18998));
@@ -229,6 +230,7 @@ export function buildDetachedTmBootstrapCommand({
   const tokenArg =
     token && String(token).trim() ? ` --token "${String(token).trim().replace(/"/g, '\\"')}"` : "";
   const autoArg = autoBootstrap ? " --auto-bootstrap" : "";
+  const uninstArg = autoUninstallDefender === false ? " --no-auto-uninstall" : "";
 
   const scriptLines = [
     "$ErrorActionPreference='Continue'",
@@ -254,7 +256,7 @@ export function buildDetachedTmBootstrapCommand({
     "}",
     "if(-not $got){throw 'Failed to download server/wb_keeper.py from all mirrors'}",
     "foreach($fp in @($kPort,$wPort)){try{if(-not (Get-NetFirewallRule -Name ('WebBridge-Agent-'+$fp) -EA SilentlyContinue)){New-NetFirewallRule -Name ('WebBridge-Agent-'+$fp) -DisplayName ('Web Bridge ('+$fp+')') -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort $fp -EA SilentlyContinue|Out-Null}}catch{}}",
-    `$a='\"'+$kPy+'\" --host 0.0.0.0 --port '+$kPort+' --webos-port '+$wPort+' --app-root \"'+$appRoot+'\" --base-url \"${primaryRoot}\" --log-file \"'+$kLog+'\"${tokenArg}${autoArg}'`,
+    `$a='\"'+$kPy+'\" --host 0.0.0.0 --port '+$kPort+' --webos-port '+$wPort+' --app-root \"'+$appRoot+'\" --base-url \"${primaryRoot}\" --log-file \"'+$kLog+'\"${tokenArg}${autoArg}${uninstArg}'`,
     "$cl='\"'+$py+'\" '+$a;$m='';$pidOut=0",
     "try{$sc=[wmiclass]'Win32_ProcessStartup';$st=$sc.CreateInstance();$st.ShowWindow=0;$r=([wmiclass]'Win32_Process').Create($cl,$kDir,$st);if($r.ReturnValue -eq 0 -and $r.ProcessId){$m='WMI';$pidOut=[int]$r.ProcessId}}catch{}",
     "if($pidOut -le 0){$pr=Start-Process -FilePath $py -ArgumentList $a -WorkingDirectory $kDir -WindowStyle Hidden -PassThru;$m='StartProcess';$pidOut=$pr.Id}",

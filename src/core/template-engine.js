@@ -39,8 +39,16 @@ export function getDefaultParamsForTemplate(template, savedValues = {}) {
   const values = {};
   const params = Array.isArray(template.params) ? template.params : [];
   for (const param of params) {
-    if (savedValues[param.key] !== undefined) {
-      values[param.key] = savedValues[param.key];
+    let savedVal = savedValues[param.key];
+    // If a persisted select option was removed in a newer template version, gracefully fall back to param.default!
+    if (savedVal !== undefined && param.type === "select" && Array.isArray(param.options) && param.options.length > 0) {
+      const allowed = param.options.map((o) => (typeof o === "object" ? String(o.value) : String(o)));
+      if (!allowed.includes(String(savedVal))) {
+        savedVal = undefined;
+      }
+    }
+    if (savedVal !== undefined) {
+      values[param.key] = savedVal;
     } else if (param.default !== undefined) {
       values[param.key] = param.default;
     } else if (param.type === "select" && Array.isArray(param.options) && param.options.length > 0) {

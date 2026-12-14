@@ -402,9 +402,9 @@ if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
     }
     if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { throw "sshd 未能注册为系统服务" }
 
-    # 3) 修复 ProgramData\ssh 配置/HostKey/ACL + 自启 + 启动 + 放行 22 + 默认 shell
+    # 3) 尝试修复并启动系统内置 sshd；若系统版仍无法启动，自动安装 Scoop 版现代 OpenSSH 并重新注册服务！
     Write-Step "配置并启动 OpenSSH (sshd) 系统服务"
-    $elevatedCode = @'
+    $startSshdBlock = @'
 $ErrorActionPreference = 'Continue'
 $sshData = Join-Path $env:ProgramData 'ssh'
 New-Item -ItemType Directory -Force -Path $sshData | Out-Null
@@ -413,8 +413,11 @@ $cfgFile = Join-Path $sshData 'sshd_config'
 if ((-not (Test-Path -LiteralPath $cfgFile)) -and (Test-Path -LiteralPath $defCfg)) {
     Copy-Item -LiteralPath $defCfg -Destination $cfgFile -Force -ErrorAction SilentlyContinue
 }
-$kg = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keygen.exe'
-if (Test-Path -LiteralPath $kg) {
+$kg = @(
+    (Join-Path (if (Test-Path 'C:\Users\cloudgame0') { 'C:\Users\cloudgame0' } else { $HOME }) 'scoop\apps\openssh\current\ssh-keygen.exe'),
+    (Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keygen.exe')
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if ($kg) {
     foreach ($kt in @('ed25519', 'rsa')) {
         $kf = Join-Path $sshData ("ssh_host_${kt}_key")
         if (-not (Test-Path -LiteralPath $kf)) {
@@ -428,16 +431,6 @@ if (Test-Path -LiteralPath $kg) {
 try { Set-Service -Name sshd -StartupType Automatic -ErrorAction Stop } catch { Write-Output ('startup type failed: ' + $_.Exception.Message) }
 try { Start-Service sshd -ErrorAction Stop } catch {
     Write-Output ('start failed: ' + $_.Exception.Message)
-    $sshdExe = Join-Path $env:SystemRoot 'System32\OpenSSH\sshd.exe'
-    if (Test-Path -LiteralPath $sshdExe) {
-        $tOut = (& $sshdExe -t -e 2>&1 | Out-String).Trim()
-        if ($tOut) { Write-Output ('sshd -t -e (rc=' + $LASTEXITCODE + '): ' + $tOut) }
-        else { Write-Output ('sshd -t -e exited rc=' + $LASTEXITCODE + ' (no stderr)') }
-    }
-    try {
-        $ev = Get-WinEvent -LogName 'OpenSSH/Operational' -MaxEvents 3 -ErrorAction SilentlyContinue
-        foreach ($e in $ev) { Write-Output ('[OpenSSH Event] ' + $e.Message) }
-    } catch {}
 }
 try {
     if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) {
@@ -451,7 +444,44 @@ try {
     Write-Output 'DefaultShell -> powershell'
 } catch { Write-Output ('default shell step skipped: ' + $_.Exception.Message) }
 '@
-    Invoke-ElevatedBlock $elevatedCode
+    Invoke-ElevatedBlock $startSshdBlock
+
+    # 3.5) 关键兜底：若系统自带 sshd 启动失败（云沙箱常见旧版内置残缺），自动改用 Scoop 版 OpenSSH 接管 sshd 服务！
+    $svcNow = Get-Service sshd -ErrorAction SilentlyContinue
+    $port22Now = Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue
+    if ((-not $svcNow) -or ($svcNow.Status -ne 'Running') -or (-not $port22Now)) {
+        Write-Step "系统内置 sshd 无法启动，自动通过 Scoop 安装现代版 OpenSSH 并接管服务"
+        $scoopPs1 = Ensure-ScoopCore
+        $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        & $scoopPs1 install --no-update-scoop sudo openssh 2>&1 | Out-String | Write-Output
+        $ErrorActionPreference = $prev
+        $uHome = Get-SandboxUserHome
+        $scoopOpenSshDir = Join-Path $uHome 'scoop\apps\openssh\current'
+        $installer = Join-Path $scoopOpenSshDir 'install-sshd.ps1'
+        $uninstaller = Join-Path $scoopOpenSshDir 'uninstall-sshd.ps1'
+        if (Test-Path -LiteralPath $installer) {
+            $escInst = $installer.Replace("'", "''")
+            $escUninst = $uninstaller.Replace("'", "''")
+            $escDefCfg = (Join-Path $scoopOpenSshDir 'sshd_config_default').Replace("'", "''")
+            $reRegCode = @"
+`$ErrorActionPreference = 'Continue'
+try { Stop-Service sshd -Force -ErrorAction SilentlyContinue } catch {}
+try { Stop-Service ssh-agent -Force -ErrorAction SilentlyContinue } catch {}
+if (Test-Path -LiteralPath '$escUninst') { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$escUninst' 2>&1 | Out-String | Write-Output }
+& sc.exe delete sshd 2>`$null | Out-Null
+Start-Sleep -Milliseconds 400
+`$sshData = Join-Path `$env:ProgramData 'ssh'
+New-Item -ItemType Directory -Force -Path `$sshData | Out-Null
+if (Test-Path -LiteralPath '$escDefCfg') {
+    Copy-Item -LiteralPath '$escDefCfg' -Destination (Join-Path `$sshData 'sshd_config') -Force -ErrorAction SilentlyContinue
+}
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '$escInst' 2>&1 | Out-String | Write-Output
+try { Set-Service -Name sshd -StartupType Automatic -ErrorAction SilentlyContinue } catch {}
+try { Start-Service sshd -ErrorAction Stop; Write-Output '[ok] Scoop sshd started!' } catch { Write-Output ('Scoop sshd start failed: ' + `$_.Exception.Message) }
+"@
+            Invoke-ElevatedBlock $reRegCode
+        }
+    }
 
     # 4) 如传入公钥则同时写入 administrators_authorized_keys 与 ~/.ssh/authorized_keys 并重启 sshd
     if ($AuthorizedKeysText -and $AuthorizedKeysText.Trim()) {

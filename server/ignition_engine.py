@@ -813,8 +813,8 @@ class IgnitionOrchestrator:
                 svc_mgr = self.hooks.get("service_manager")
                 home = self.hooks["get_sandbox_user_home"]()
                 sshd_candidates = [
-                    Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "sshd.exe",
                     home / "scoop" / "apps" / "openssh" / "current" / "sshd.exe",
+                    Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "sshd.exe",
                 ]
                 sshd_exe = next((p for p in sshd_candidates if p.is_file()), None)
                 if sshd_exe and svc_mgr:

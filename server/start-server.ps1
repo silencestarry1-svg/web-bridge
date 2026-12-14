@@ -87,18 +87,24 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
     $refTag = 'main'
     if ($cleanPrimary -match 'web-bridge@([^/]+)/') { $refTag = $Matches[1] }
 
-    $bases = New-Object System.Collections.Generic.List[string]
-    foreach ($b in @(
-        $cleanPrimary,
+    # Prefer fast China-reachable mirrors first; avoid trying slow/blocked github.io before mirrors!
+    $isPinnedFast = ($cleanPrimary -match '(?:ghfast\.top|gh-proxy\.com|ghproxy\.net|fastly\.jsdelivr\.net|testingcf\.jsdelivr\.net|gcore\.jsdelivr\.net)')
+    $candidates = @()
+    if ($isPinnedFast) { $candidates += $cleanPrimary }
+    $candidates += @(
         'https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
+        ("https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         ("https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         'https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
         ("https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         'https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
-        ("https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         ("https://cdn.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         'https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/'
-    )) {
+    )
+    if (-not $isPinnedFast -and $cleanPrimary) { $candidates += $cleanPrimary }
+
+    $bases = New-Object System.Collections.Generic.List[string]
+    foreach ($b in $candidates) {
         if ($b -and -not $bases.Contains($b)) { $bases.Add($b) }
     }
 
@@ -123,17 +129,20 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
         } catch {}
     }
 
-    function Invoke-SingleDownload([string]$Url, [string]$OutPath, [int]$MinLen = 64) {
+    function Invoke-SingleDownload([string]$Url, [string]$OutPath, [int]$MinLen = 64, [switch]$FastProbe) {
         $errs = New-Object System.Collections.Generic.List[string]
         Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
+        $connSec = if ($FastProbe) { '4' } else { '6' }
+        $maxSec = if ($FastProbe) { '9' } else { '14' }
+        $iwrSec = if ($FastProbe) { 8 } else { 14 }
 
         # Tier A: curl.exe (only pass --ssl-no-revoke if supported)
         if ($curlCmd) {
             $cArgs = New-Object System.Collections.Generic.List[string]
             $cArgs.Add('-fsSL')
             if ($curlNoRevoke) { $cArgs.Add('--ssl-no-revoke') }
-            $cArgs.Add('--connect-timeout'); $cArgs.Add('8')
-            $cArgs.Add('--max-time'); $cArgs.Add('22')
+            $cArgs.Add('--connect-timeout'); $cArgs.Add($connSec)
+            $cArgs.Add('--max-time'); $cArgs.Add($maxSec)
             $cArgs.Add('-A'); $cArgs.Add($ua)
             $cArgs.Add($Url)
             $cArgs.Add('-o'); $cArgs.Add($OutPath)
@@ -148,11 +157,15 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
             }
             $errs.Add("curl=$rc")
             Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
+            # During fast mirror probing, if curl hit DNS/connect/timeout (6,7,28), skip straight to next mirror!
+            if ($FastProbe -and ($rc -in @(6, 7, 28))) {
+                return [PSCustomObject]@{ Ok = $false; Method = ''; Err = ($errs -join '; ') }
+            }
         }
 
         # Tier B: Invoke-WebRequest with -UserAgent (NEVER -Headers @{ 'User-Agent' = ... }, which throws on older PS 5.1!)
         try {
-            Invoke-WebRequest -Uri $Url -OutFile $OutPath -UseBasicParsing -TimeoutSec 22 -UserAgent $ua
+            Invoke-WebRequest -Uri $Url -OutFile $OutPath -UseBasicParsing -TimeoutSec $iwrSec -UserAgent $ua
             if ((Test-Path -LiteralPath $OutPath) -and ((Get-Item -LiteralPath $OutPath).Length -ge $MinLen)) {
                 return [PSCustomObject]@{ Ok = $true; Method = 'iwr'; Err = '' }
             }
@@ -161,24 +174,35 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
         }
         Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
 
-        # Tier C: System.Net.WebClient (respects Windows IE/WinINet proxy cleanly)
+        if ($FastProbe) {
+            return [PSCustomObject]@{ Ok = $false; Method = ''; Err = ($errs -join '; ') }
+        }
+
+        # Tier C: HttpWebRequest with STRICT timeouts (replaces WebClient which hangs 100s by default!)
         try {
-            $wc = New-Object System.Net.WebClient
-            $wc.Headers.Add('User-Agent', $ua)
-            $wc.DownloadFile($Url, $OutPath)
-            $wc.Dispose()
+            $req = [System.Net.HttpWebRequest]::Create($Url)
+            $req.UserAgent = $ua
+            $req.Timeout = 7000
+            $req.ReadWriteTimeout = 10000
+            $req.AllowAutoRedirect = $true
+            $resp = $req.GetResponse()
+            try {
+                $inStream = $resp.GetResponseStream()
+                $outStream = [IO.File]::Create($OutPath)
+                try { $inStream.CopyTo($outStream) } finally { $outStream.Close(); $inStream.Close() }
+            } finally { $resp.Close() }
             if ((Test-Path -LiteralPath $OutPath) -and ((Get-Item -LiteralPath $OutPath).Length -ge $MinLen)) {
-                return [PSCustomObject]@{ Ok = $true; Method = 'webclient'; Err = '' }
+                return [PSCustomObject]@{ Ok = $true; Method = 'httpweb'; Err = '' }
             }
         } catch {
-            $errs.Add("wc=$($_.Exception.Message)")
+            $errs.Add("http=$($_.Exception.Message)")
         }
         Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
 
         # Tier D: Python urllib fallback (real temp .py script to avoid PS 5.1 native quoting issues)
         if ($PythonExe -and (Test-Path -LiteralPath $PythonExe)) {
             $tmpPy = Join-Path $env:TEMP 'wb-dl-one.py'
-            $pySrc = "import ssl,sys,urllib.request`nreq=urllib.request.Request(sys.argv[1],headers={'User-Agent':sys.argv[3]})`nctx=ssl._create_unverified_context()`nwith urllib.request.urlopen(req,timeout=22,context=ctx) as r, open(sys.argv[2],'wb') as f:`n    f.write(r.read())`n"
+            $pySrc = "import ssl,sys,urllib.request`nreq=urllib.request.Request(sys.argv[1],headers={'User-Agent':sys.argv[3]})`nctx=ssl._create_unverified_context()`nwith urllib.request.urlopen(req,timeout=12,context=ctx) as r, open(sys.argv[2],'wb') as f:`n    f.write(r.read())`n"
             [IO.File]::WriteAllText($tmpPy, $pySrc, (New-Object System.Text.UTF8Encoding($false)))
             $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
             try {
@@ -212,7 +236,7 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
     $probeDest = Join-Path $AppRoot 'server\wb_server.py'
     $probeTmp = $probeDest + '.probe'
     foreach ($base in $bases) {
-        $r = Invoke-SingleDownload -Url ($base + 'server/wb_server.py') -OutPath $probeTmp -MinLen 4096
+        $r = Invoke-SingleDownload -Url ($base + 'server/wb_server.py') -OutPath $probeTmp -MinLen 4096 -FastProbe
         if ($r.Ok) {
             # Reject stale CDN nodes serving an older version than what is already installed!
             if ($curVer) {

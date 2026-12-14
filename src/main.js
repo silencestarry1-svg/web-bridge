@@ -1,5 +1,5 @@
 import { createStore } from "./core/state.js";
-import { parseIgnitionHash, buildMiniIgnitionCommand } from "./core/ignition-profile.js";
+import { parseIgnitionHash, buildMiniIgnitionCommand, buildDetachedTmBootstrapCommand } from "./core/ignition-profile.js";
 import {
   detectDefaultUrls,
   checkAgentHealth,
@@ -272,12 +272,21 @@ async function bootstrapApp() {
         const patch = {};
         for (const k of SYNCABLE_STATE_KEYS) {
           if (res.state[k] !== undefined) {
-            patch[k] =
-              k === "deployProfile"
-                ? { ...s.deployProfile, ...res.state[k] }
-                : k === "ignitionConfig"
-                ? { ...s.ignitionConfig, ...res.state[k] }
-                : res.state[k];
+            if (k === "deployProfile") {
+              const mergedDp = { ...s.deployProfile, ...res.state[k] };
+              // Never let an empty remote secret overwrite a freshly unlocked local tsAuthKey / githubToken!
+              if (!mergedDp.tsAuthKey && s.deployProfile && s.deployProfile.tsAuthKey) {
+                mergedDp.tsAuthKey = s.deployProfile.tsAuthKey;
+              }
+              if (!mergedDp.githubToken && s.deployProfile && s.deployProfile.githubToken) {
+                mergedDp.githubToken = s.deployProfile.githubToken;
+              }
+              patch[k] = mergedDp;
+            } else if (k === "ignitionConfig") {
+              patch[k] = { ...s.ignitionConfig, ...res.state[k] };
+            } else {
+              patch[k] = res.state[k];
+            }
           }
         }
         applyingRemoteState = true;
@@ -662,15 +671,19 @@ async function bootstrapApp() {
     }
   }
 
-  function startAutoWatch({ port = 18999 } = {}) {
+  function startAutoWatch({ port = 18999, autoIgniteOnConnect = false, preferredHost = "", tmLogUrl = "" } = {}) {
     stopAutoWatch();
     autoWatchAttempts = 0;
-    const candidates = [`http://127.0.0.1:${port}`, `http://10.0.2.2:${port}`];
+    const candidates = Array.from(
+      new Set([preferredHost ? `http://${preferredHost}:${port}` : "", `http://127.0.0.1:${port}`, `http://10.0.2.2:${port}`].filter(Boolean))
+    );
+    let logPullBusy = false;
+
     const tick = async () => {
       autoWatchAttempts += 1;
-      if (autoWatchAttempts > 90) {
+      if (autoWatchAttempts > 60) {
         stopAutoWatch();
-        showToast("自动接管等待超时，可手动点击顶部「连接」", 3500);
+        showToast("自动接管等待超时，可查看右侧终端日志或点击顶部「连接」", 4000);
         return;
       }
       if (webosView && store.getState().activeNav === "webos") webosView.render();
@@ -690,14 +703,69 @@ async function bootstrapApp() {
             if (!store.getState().fsPath) patch.fsPath = h.info.downloads;
           }
           store.setState(patch);
-          showToast(`🎉 检测到本地 WebOS 内核上线并自动接管 (${u})！`, 4200);
           await pullOrSeedServerState({ toast: false });
           refreshTailscaleStatus({ silent: true });
+          probeKeeper(u);
           if (webosView) {
             webosView.resetLoaded();
             await webosView.refreshAll({ silent: true });
           }
+          if (autoIgniteOnConnect && webosView) {
+            showToast(`🚀 Stage 1 内核上线 (${u})，正在自动触发 Stage 2/3 全栈点火...`, 4500);
+            await webosView.triggerBackendIgnition({ force: false });
+          } else {
+            showToast(`🎉 检测到本地 WebOS 内核上线并自动接管 (${u})！`, 4200);
+          }
           return;
+        }
+      }
+
+      // While waiting for detached Stage 1 bootstrapper, peek %TEMP%\wb-bootstrap.log every ~4s for live visibility
+      if (tmLogUrl && !logPullBusy && autoWatchAttempts % 2 === 0 && !store.getState().runningTask) {
+        logPullBusy = true;
+        try {
+          const peek = executeTaskManagerSyncStart({
+            baseUrl: tmLogUrl,
+            shell: "ps",
+            command: "$l=Join-Path $env:TEMP 'wb-bootstrap.log';if(Test-Path $l){Get-Content -LiteralPath $l -Tail 30 -EA SilentlyContinue|Out-String}else{'waiting...'}",
+            title: "Stage 1 引导日志",
+            timeoutMs: 4000
+          });
+          const lr = await peek.promise;
+          if (lr && lr.ok && lr.outputText && lr.outputText.trim()) {
+            const logText = lr.outputText.trim();
+            store.setState(
+              {
+                lastResult: {
+                  id: "bootlog_" + Date.now(),
+                  backend: "taskmanager",
+                  ok: !logText.includes("[ERR]"),
+                  httpStatus: 200,
+                  exitCode: 0,
+                  durationMs: lr.durationMs || 0,
+                  timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+                  title: `Stage 1 后台引导实时日志 (第 ${autoWatchAttempts} 次探测 :${port})`,
+                  apiLabel: "59997 · Detached",
+                  baseUrl: tmLogUrl,
+                  cwd: "",
+                  command: "%TEMP%\\wb-bootstrap.log",
+                  outputText: logText,
+                  rawText: logText,
+                  rawJson: null,
+                  isJson: false,
+                  diagnostics: null
+                }
+              },
+              { persist: false, notify: true }
+            );
+            if (logText.includes("[ERR]") || (logText.includes("[done] exit=") && !logText.includes("[done] exit=0"))) {
+              stopAutoWatch();
+              showToast("❌ Stage 1 后台引导失败，请查看右侧终端日志", 5000);
+            }
+          }
+        } catch (_) {
+        } finally {
+          logPullBusy = false;
         }
       }
     };
@@ -706,66 +774,39 @@ async function bootstrapApp() {
   }
 
   function bootstrapViaTm({ tmBaseUrl, port = 18999, token = "", autoIgnite = false }) {
-    const cmd = autoIgnite
-      ? buildMiniIgnitionCommand({
-          baseRoot: runtime.baseRoot,
-          port,
-          token,
-          autoIgnite: false
-        })
-      : buildBootstrapCommand({
-          baseRoot: runtime.baseRoot,
-          port,
-          token
-        });
+    let host = "127.0.0.1";
+    try {
+      host = new URL(tmBaseUrl).hostname || "127.0.0.1";
+    } catch (_) {}
+
+    // Fire-and-return DETACHED Stage 1 launcher via WMI (< 1s!) so 59997 NEVER blocks or hits AbortError!
+    const cmd = buildDetachedTmBootstrapCommand({
+      baseRoot: runtime.baseRoot,
+      port,
+      token
+    });
     const runPromise = runCommand({
-      title: autoIgnite ? `🚀 多级火箭 Stage 1 点火 (:${port})` : `通过 59997 启动自有服务端 (:${port})`,
+      title: autoIgnite ? `🚀 多级火箭 Stage 1 脱离点火 (:${port})` : `通过 59997 后台启动自有服务端 (:${port})`,
       command: cmd,
       shell: "ps",
-      timeoutMs: 120000,
+      timeoutMs: 25000,
       forceBackend: "taskmanager",
       baseUrlOverride: tmBaseUrl
     });
 
     runPromise.then(async (res) => {
-      let host = "127.0.0.1";
-      try {
-        host = new URL(tmBaseUrl).hostname || "127.0.0.1";
-      } catch (_) {}
-      const newAgentUrl = `http://${host}:${port}`;
-
-      // Poll up to 8 times (~12s) in case WMI daemon is still finishing initialization
-      let health = { online: false };
-      for (let i = 0; i < 8; i++) {
-        health = await probeAgent(newAgentUrl, { silent: true });
-        if (health.online) break;
-        await new Promise((r) => setTimeout(r, 1500));
-      }
-
-      if (health.online) {
-        store.setState({
-          agentBaseUrl: newAgentUrl,
-          backendMode: "agent",
-          agentHealth: health,
-          activeNav: autoIgnite ? "webos" : store.getState().activeNav
-        });
-        if (autoIgnite && webosView) {
-          showToast("🚀 Stage 1 内核上线，正在自动触发 Stage 2/3 全栈点火 (Tailscale + SSHD + 装机)...", 4500);
-          webosView.resetLoaded();
-          await webosView.refreshAll({ silent: true });
-          await webosView.triggerBackendIgnition({ force: false });
-        } else {
-          showToast(`🎉 自有服务端已上线并自动接入 (${newAgentUrl})！`, 4000);
-        }
-        return;
-      }
-
-      if (!res || !res.ok) {
-        showToast("59997 部署命令未成功返回，且暂未探测到服务端；请查看右侧终端或改用 Mini 命令", 4800);
+      if (res && res.ok) {
+        showToast(`🚀 Stage 1 引导器已在后台启动，正在实时拉取日志并等待 :${port} 上线接管...`, 4200);
       } else {
-        store.setState({ agentBaseUrl: newAgentUrl, backendMode: "agent" });
-        showToast(`部署脚本已执行，但浏览器暂无法直连 ${newAgentUrl}（若在 iframe 内，请直接打开该地址）`, 5000);
+        showToast("59997 返回异常，仍持续探测 :18999 是否已启动（也可改用极简 Mini 命令）", 4500);
       }
+      // Immediately start live auto-watch + bootstrap.log streaming + automatic Stage 2/3 ignition on connect!
+      startAutoWatch({
+        port,
+        autoIgniteOnConnect: autoIgnite,
+        preferredHost: host,
+        tmLogUrl: res && res.ok ? tmBaseUrl : ""
+      });
     });
   }
 

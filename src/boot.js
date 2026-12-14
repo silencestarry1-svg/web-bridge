@@ -148,6 +148,28 @@
         return sha;
       });
 
+    var ghFastVerTask = fetchWithTimeout(
+      "https://ghfast.top/https://raw.githubusercontent.com/" +
+        encodeURIComponent(coords.owner) +
+        "/" +
+        encodeURIComponent(coords.repo) +
+        "/" +
+        encodeURIComponent(coords.branch || "main") +
+        "/templates/manifest.json?_t=" +
+        Date.now(),
+      { cache: "no-store" },
+      2400
+    )
+      .then(function (r) {
+        if (!r.ok) throw new Error("GHFAST " + r.status);
+        return r.json();
+      })
+      .then(function (mf) {
+        var ver = mf && mf.version ? String(mf.version).trim() : "";
+        if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(ver)) throw new Error("Bad manifest ver");
+        return "v" + ver;
+      });
+
     var jsdTagTask = fetchWithTimeout(
       "https://data.jsdelivr.com/v1/package/gh/" +
         encodeURIComponent(coords.owner) +
@@ -166,12 +188,17 @@
         return ver.indexOf("v") === 0 ? ver : "v" + ver;
       });
 
-    return raceFirst([ghShaTask, jsdTagTask]).then(function (resolved) {
-      try {
-        sessionStorage.setItem(REF_CACHE_KEY, JSON.stringify({ ref: resolved, ts: Date.now() }));
-      } catch (_) {}
-      return resolved;
-    });
+    // Prefer zero-lag GitHub SHA or ghfast live manifest version first; fall back to jsDelivr tag cache only if both fail!
+    return raceFirst([ghShaTask, ghFastVerTask])
+      .catch(function () {
+        return jsdTagTask;
+      })
+      .then(function (resolved) {
+        try {
+          sessionStorage.setItem(REF_CACHE_KEY, JSON.stringify({ ref: resolved, ts: Date.now() }));
+        } catch (_) {}
+        return resolved;
+      });
   }
 
   function pickFastestCdnRoot(coords, ref) {

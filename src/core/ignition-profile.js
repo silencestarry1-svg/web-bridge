@@ -129,9 +129,24 @@ export function parseIgnitionHash(hashStr = "") {
   }
 }
 
+function resolveFastPrimaryRoot(baseRoot) {
+  const fallbackRoot = "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/";
+  const cleanRoot = String(baseRoot || "").replace(/\/+$/, "") + "/";
+  // Only trust baseRoot as primary if it is already a fast China mirror or jsDelivr fast/cf node!
+  // Never try github.io or raw.githubusercontent.com before China mirrors on cloud sandboxes.
+  if (
+    /^https:\/\/(?:ghfast\.top|gh-proxy\.com|ghproxy\.net|fastly\.jsdelivr\.net|testingcf\.jsdelivr\.net|gcore\.jsdelivr\.net)\//i.test(
+      cleanRoot
+    )
+  ) {
+    return cleanRoot.replace(/@latest\//g, "@main/");
+  }
+  return fallbackRoot;
+}
+
 /**
  * Build a pure-ASCII PowerShell Mini Ignition Command that:
- *   1. Downloads server/start-server.ps1 with China mirror failover
+ *   1. Downloads server/start-server.ps1 with China mirror failover (strict short timeouts)
  *   2. Launches local :18999 WebOS kernel detached via WMI
  *   3. Optionally embeds custom Ignition Profile (-IgnitionProfileB64) and triggers -AutoIgnite!
  */
@@ -145,15 +160,16 @@ export function buildMiniIgnitionCommand({
 } = {}) {
   const safePort = Math.max(1024, Math.min(65535, Number(port) || 18999));
   const fallbackRoot = "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/";
-  const cleanRoot = String(baseRoot || fallbackRoot).replace(/\/+$/, "") + "/";
-  const isRemoteHttp = /^https?:\/\/(?!127\.0\.0\.1|localhost|10\.|192\.168\.|100\.)/i.test(cleanRoot);
-  const primaryRoot = (isRemoteHttp ? cleanRoot : fallbackRoot).replace(/@latest\//g, "@main/");
+  const primaryRoot = resolveFastPrimaryRoot(baseRoot);
 
-  const scriptUrls = [
-    primaryRoot + "server/start-server.ps1",
-    fallbackRoot + "server/start-server.ps1",
-    "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1"
-  ];
+  const scriptUrls = Array.from(
+    new Set([
+      primaryRoot + "server/start-server.ps1",
+      fallbackRoot + "server/start-server.ps1",
+      "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
+      "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1"
+    ])
+  );
 
   const tokenArg =
     token && String(token).trim() ? ` -Token '${String(token).trim().replace(/'/g, "''")}'` : "";
@@ -171,12 +187,69 @@ export function buildMiniIgnitionCommand({
     profArg = ` -IgnitionProfileB64 '${b64}'`;
   }
 
+  const urlListLiteral = scriptUrls.map((u) => `'${u}'`).join(",");
   return (
     "[Net.ServicePointManager]::SecurityProtocol=3072;" +
     "$f=Join-Path $env:TEMP 'wb-start-server.ps1';Remove-Item -LiteralPath $f -Force -EA SilentlyContinue;" +
-    `$us=@('${scriptUrls[0]}','${scriptUrls[1]}','${scriptUrls[2]}');` +
-    "foreach($u in $us){try{iwr $u -OutFile $f -UseBasicParsing -TimeoutSec 18;if((Test-Path $f) -and ((gi $f).Length -gt 200)){break}}catch{};try{& curl.exe -fsSL --connect-timeout 6 --max-time 15 $u -o $f 2>$null}catch{};if((Test-Path $f) -and ((gi $f).Length -gt 200)){break}};" +
+    `$us=@(${urlListLiteral});` +
+    "foreach($u in $us){try{& curl.exe -fsSL --connect-timeout 4 --max-time 10 $u -o $f 2>$null}catch{};if((Test-Path $f) -and ((gi $f).Length -gt 200)){break};try{iwr $u -OutFile $f -UseBasicParsing -TimeoutSec 10;if((Test-Path $f) -and ((gi $f).Length -gt 200)){break}}catch{}};" +
     `& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Port ${safePort} -BaseUrl '${primaryRoot}'${tokenArg}${igniteArg}${profArg}`
+  );
+}
+
+/**
+ * Build a DETACHED async Stage 1 bootstrap command specifically for 59997 TaskManager.
+ *
+ * Returns in < 1 second via WMI Win32_Process.Create (zero synchronous download wait,
+ * completely eliminates 59997 AbortError / timeout hangs!) while writing live progress
+ * to `%TEMP%\wb-bootstrap.log` so the browser can stream status and auto-takeover :18999.
+ */
+export function buildDetachedTmBootstrapCommand({ baseRoot, port = 18999, token = "" } = {}) {
+  const safePort = Math.max(1024, Math.min(65535, Number(port) || 18999));
+  const fallbackRoot = "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/";
+  const primaryRoot = resolveFastPrimaryRoot(baseRoot);
+  const scriptUrls = Array.from(
+    new Set([
+      primaryRoot + "server/start-server.ps1",
+      fallbackRoot + "server/start-server.ps1",
+      "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
+      "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
+      "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1"
+    ])
+  );
+  const tokenArg =
+    token && String(token).trim() ? ` -Token '${String(token).trim().replace(/'/g, "''")}'` : "";
+
+  const workerLines = [
+    "$ErrorActionPreference='Continue'",
+    "$ProgressPreference='SilentlyContinue'",
+    "[Net.ServicePointManager]::SecurityProtocol=3072",
+    "$log=Join-Path $env:TEMP 'wb-bootstrap.log'",
+    "$f=Join-Path $env:TEMP 'wb-start-server.ps1'",
+    "'[0/4] Downloading start-server.ps1 ...' | Set-Content -LiteralPath $log -Encoding UTF8",
+    "Remove-Item -LiteralPath $f -Force -EA SilentlyContinue",
+    `$us=@(${scriptUrls.map((u) => `'${u}'`).join(",")})`,
+    "$got=$false",
+    "foreach($u in $us){",
+    "  try{& curl.exe -fsSL --connect-timeout 4 --max-time 10 $u -o $f 2>$null}catch{}",
+    "  if((Test-Path -LiteralPath $f) -and ((Get-Item -LiteralPath $f).Length -gt 200)){$got=$true;('[0/4] Downloaded via curl: '+$u)|Add-Content -LiteralPath $log -Encoding UTF8;break}",
+    "  try{Invoke-WebRequest -Uri $u -OutFile $f -UseBasicParsing -TimeoutSec 10;if((Test-Path -LiteralPath $f) -and ((Get-Item -LiteralPath $f).Length -gt 200)){$got=$true;('[0/4] Downloaded via iwr: '+$u)|Add-Content -LiteralPath $log -Encoding UTF8;break}}catch{}",
+    "}",
+    "if(-not $got){'[ERR] Failed to download start-server.ps1 from all mirrors'|Add-Content -LiteralPath $log -Encoding UTF8;exit 1}",
+    `& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Port ${safePort} -BaseUrl '${primaryRoot}'${tokenArg} *>> $log`,
+    "('[done] exit='+$LASTEXITCODE)|Add-Content -LiteralPath $log -Encoding UTF8"
+  ];
+  const workerB64 = btoa(workerLines.join("\r\n"));
+
+  return (
+    `$w=Join-Path $env:TEMP 'wb-tm-boot.ps1';$l=Join-Path $env:TEMP 'wb-bootstrap.log';` +
+    `[IO.File]::WriteAllBytes($w,[Convert]::FromBase64String('${workerB64}'));` +
+    `'[0/4] Stage 1 detached bootstrapper queued...'|Set-Content -LiteralPath $l -Encoding UTF8;` +
+    `$cl='powershell.exe -NoProfile -ExecutionPolicy Bypass -File "'+$w+'"';` +
+    `$m='';$p=0;` +
+    `try{$sc=[wmiclass]'Win32_ProcessStartup';$st=$sc.CreateInstance();$st.ShowWindow=0;$r=([wmiclass]'Win32_Process').Create($cl,$env:TEMP,$st);if($r.ReturnValue -eq 0 -and $r.ProcessId){$m='WMI';$p=[int]$r.ProcessId}}catch{};` +
+    `if($p -le 0){$pr=Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "'+$w+'"') -WorkingDirectory $env:TEMP -WindowStyle Hidden -PassThru;$m='StartProcess';$p=$pr.Id};` +
+    `Write-Output ('STAGE1_SPAWNED method='+$m+' pid='+$p+' log='+$l)`
   );
 }
 
@@ -196,10 +269,7 @@ export function buildUniversalMiniCommands({
   state = null
 } = {}) {
   const safePort = Math.max(1024, Math.min(65535, Number(port) || 18999));
-  const fallbackRoot = "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/";
-  const cleanRoot = String(baseRoot || fallbackRoot).replace(/\/+$/, "") + "/";
-  const isRemoteHttp = /^https?:\/\/(?!127\.0\.0\.1|localhost|10\.|192\.168\.|100\.)/i.test(cleanRoot);
-  const primaryRoot = (isRemoteHttp ? cleanRoot : fallbackRoot).replace(/@latest\//g, "@main/");
+  const primaryRoot = resolveFastPrimaryRoot(baseRoot);
   const scriptUrl = primaryRoot + "server/start-server.ps1";
 
   const portArg = safePort === 18999 ? "" : ` -Port ${safePort}`;

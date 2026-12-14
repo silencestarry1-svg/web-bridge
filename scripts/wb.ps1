@@ -402,12 +402,38 @@ if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
     }
     if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { throw "sshd 未能注册为系统服务" }
 
-    # 3) 自启 + 启动 + 放行 22 + 默认 shell
+    # 3) 修复 ProgramData\ssh 配置/HostKey/ACL + 自启 + 启动 + 放行 22 + 默认 shell
     Write-Step "配置并启动 OpenSSH (sshd) 系统服务"
     $elevatedCode = @'
 $ErrorActionPreference = 'Continue'
+$sshData = Join-Path $env:ProgramData 'ssh'
+New-Item -ItemType Directory -Force -Path $sshData | Out-Null
+$defCfg = Join-Path $env:SystemRoot 'System32\OpenSSH\sshd_config_default'
+$cfgFile = Join-Path $sshData 'sshd_config'
+if ((-not (Test-Path -LiteralPath $cfgFile)) -and (Test-Path -LiteralPath $defCfg)) {
+    Copy-Item -LiteralPath $defCfg -Destination $cfgFile -Force -ErrorAction SilentlyContinue
+}
+$kg = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keygen.exe'
+if (Test-Path -LiteralPath $kg) {
+    foreach ($kt in @('ed25519', 'rsa')) {
+        $kf = Join-Path $sshData ("ssh_host_${kt}_key")
+        if (-not (Test-Path -LiteralPath $kf)) {
+            Start-Process -FilePath $kg -ArgumentList "-t $kt -N `"`" -f `"$kf`" -q" -NoNewWindow -Wait | Out-Null
+        }
+    }
+    Get-ChildItem -LiteralPath $sshData -Filter 'ssh_host_*_key' -ErrorAction SilentlyContinue | ForEach-Object {
+        & icacls.exe $_.FullName /inheritance:r /grant 'SYSTEM:F' /grant 'Administrators:F' 2>$null | Out-Null
+    }
+}
 try { Set-Service -Name sshd -StartupType Automatic -ErrorAction Stop } catch { Write-Output ('startup type failed: ' + $_.Exception.Message) }
-try { Start-Service sshd -ErrorAction Stop } catch { Write-Output ('start failed: ' + $_.Exception.Message) }
+try { Start-Service sshd -ErrorAction Stop } catch {
+    Write-Output ('start failed: ' + $_.Exception.Message)
+    $sshdExe = Join-Path $env:SystemRoot 'System32\OpenSSH\sshd.exe'
+    if (Test-Path -LiteralPath $sshdExe) {
+        $tOut = (& $sshdExe -t 2>&1 | Out-String).Trim()
+        if ($tOut) { Write-Output ('sshd -t: ' + $tOut) }
+    }
+}
 try {
     if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) {
         New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null

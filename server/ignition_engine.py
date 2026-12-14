@@ -805,23 +805,106 @@ class IgnitionOrchestrator:
             # Final port 22 verify
             chk2 = self._run_ps_prelude(check_ps, "SSHD", timeout_sec=20)
             listening = "PORT22=1" in chk2
+            sshd_mode = "service"
+
+            # Fallback: if Windows Service Control Manager blocked `Start-Service sshd` in the sandbox,
+            # launch `sshd.exe -D` directly as a WebOS Managed Service with user-owned host keys & StrictModes no!
+            if not listening and not self.cancel_ev.is_set():
+                svc_mgr = self.hooks.get("service_manager")
+                home = self.hooks["get_sandbox_user_home"]()
+                sshd_candidates = [
+                    Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "sshd.exe",
+                    home / "scoop" / "apps" / "openssh" / "current" / "sshd.exe",
+                ]
+                sshd_exe = next((p for p in sshd_candidates if p.is_file()), None)
+                if sshd_exe and svc_mgr:
+                    self._log("SSHD", f"⚡ 系统服务启动受限，自动切换为独立守护模式启动 {sshd_exe} -D (:22) ...")
+                    self._update_stage(sid, detail="系统服务受限 · 自动切换为 sshd.exe 独立守护模式...")
+                    ssh_run_dir = home / ".web-bridge" / "ssh"
+                    ssh_run_dir.mkdir(parents=True, exist_ok=True)
+                    host_key = ssh_run_dir / "ssh_host_ed25519_key"
+                    if not host_key.is_file():
+                        kg = sshd_exe.parent / "ssh-keygen.exe"
+                        if kg.is_file():
+                            subprocess.call(
+                                [str(kg), "-t", "ed25519", "-N", "", "-f", str(host_key), "-q"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                creationflags=0x08000000 if os.name == "nt" else 0,
+                            )
+                    user_auth_keys = home / ".ssh" / "authorized_keys"
+                    user_auth_keys.parent.mkdir(parents=True, exist_ok=True)
+                    if pub_keys and not user_auth_keys.is_file():
+                        user_auth_keys.write_text(pub_keys.rstrip() + "\r\n", encoding="utf-8")
+
+                    def _fwd(p: Path) -> str:
+                        return str(p).replace("\\", "/")
+
+                    standalone_cfg = ssh_run_dir / "sshd_config"
+                    standalone_log = ssh_run_dir / "sshd.log"
+                    standalone_pid = ssh_run_dir / "sshd.pid"
+                    cfg_body = (
+                        "Port 22\n"
+                        "ListenAddress 0.0.0.0\n"
+                        f"HostKey {_fwd(host_key)}\n"
+                        f"AuthorizedKeysFile {_fwd(user_auth_keys)}\n"
+                        "PubkeyAuthentication yes\n"
+                        "PasswordAuthentication no\n"
+                        "StrictModes no\n"
+                        f"PidFile {_fwd(standalone_pid)}\n"
+                        "Subsystem sftp internal-sftp\n"
+                    )
+                    standalone_cfg.write_text(cfg_body, encoding="utf-8")
+                    # Pre-check config syntax
+                    test_p = subprocess.run(
+                        [str(sshd_exe), "-t", "-f", str(standalone_cfg)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        creationflags=0x08000000 if os.name == "nt" else 0,
+                    )
+                    if test_p.returncode != 0:
+                        self._log("SSHD", "sshd -t 输出: " + self.hooks["decode_console_line"](test_p.stdout or b""))
+                    else:
+                        run_cmd = (
+                            f"& '{str(sshd_exe).replace(chr(39), chr(39)*2)}' -D "
+                            f"-f '{str(standalone_cfg).replace(chr(39), chr(39)*2)}' "
+                            f"-E '{str(standalone_log).replace(chr(39), chr(39)*2)}'"
+                        )
+                        svc_mgr.start_service(
+                            {"id": "sshd-standalone", "name": "OpenSSH Server (独立守护 :22)", "command": run_cmd, "port": 22},
+                            str(home),
+                        )
+                        for _ in range(10):
+                            time.sleep(0.35)
+                            chk3 = self._run_ps_prelude(check_ps, "SSHD", timeout_sec=15)
+                            if "PORT22=1" in chk3:
+                                listening = True
+                                sshd_mode = "standalone"
+                                self._log("SSHD", "✅ sshd 独立守护模式已在端口 22 启动监听！")
+                                break
+                        if not listening and standalone_log.is_file():
+                            tail = standalone_log.read_text(encoding="utf-8", errors="replace")[-600:].strip()
+                            if tail:
+                                self._log("SSHD", f"sshd.log: {tail}")
+
             username = os.environ.get("USERNAME") or "cloudgame0"
             key_cnt = len([ln for ln in pub_keys.splitlines() if ln.strip() and not ln.strip().startswith("#")])
 
             if listening:
+                mode_lbl = "独立守护模式" if sshd_mode == "standalone" else "系统服务"
                 self._update_stage(
                     sid,
                     status="done",
                     finishedAt=int(time.time() * 1000),
-                    detail=f"端口 22 监听中 · 已同步 {key_cnt} 条公钥",
-                    meta={"port": 22, "username": username, "keysCount": key_cnt, "listening": True},
+                    detail=f"端口 22 监听中 ({mode_lbl}) · 已同步 {key_cnt} 条公钥",
+                    meta={"port": 22, "mode": sshd_mode, "username": username, "keysCount": key_cnt, "listening": True},
                 )
             else:
                 self._update_stage(
                     sid,
                     status="failed",
                     finishedAt=int(time.time() * 1000),
-                    detail="sshd 配置已执行但未检测到端口 22 监听（可能受沙箱权限限制）",
+                    detail="sshd 系统服务与独立守护模式均未能在端口 22 启动（请查看日志）",
                     meta={"port": 22, "username": username, "keysCount": key_cnt, "listening": False},
                 )
         except Exception as exc:

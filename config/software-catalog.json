@@ -52,14 +52,14 @@
       "autoLaunch": true,
       "launchExe": "",
       "launchArgs": "",
-      "configHint": "加入 PATH + 写入 config.py 默认主页",
+      "configHint": "绿色免装解压至 Tools\\qutebrowser + 加入 PATH + 写入 config.py 主页",
       "postScript": "",
       "direct": {
-        "url": "https://github.com/qutebrowser/qutebrowser/releases/download/v3.7.0/qutebrowser-3.7.0-amd64.exe",
-        "type": "EXE",
-        "destFile": "qutebrowser-3.7.0-amd64.exe",
-        "minBytes": 50000000,
-        "silentArgs": "/S"
+        "url": "https://github.com/qutebrowser/qutebrowser/releases/download/v3.7.0/qutebrowser-3.7.0-windows-standalone.zip",
+        "type": "ZIP",
+        "destFile": "qutebrowser-3.7.0-windows-standalone.zip",
+        "extractDir": "Tools\\qutebrowser",
+        "minBytes": 50000000
       },
       "scoop": {
         "bucket": "extras",

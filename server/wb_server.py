@@ -42,7 +42,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "4.2.4"
+SERVER_VERSION = "4.2.5"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -224,8 +224,13 @@ def deploy_software_items(
                 log(name, f"正在解压至 {ex_dir} ...")
                 with zipfile.ZipFile(str(dl_path), "r") as zf:
                     zf.extractall(str(ex_dir))
-                exes = list(ex_dir.rglob("*.exe"))
-                installed_path = str(exes[0]) if exes else str(ex_dir)
+                resolved_zip_exe = resolve_known_app_path(item_id)
+                if resolved_zip_exe:
+                    installed_path = resolved_zip_exe
+                else:
+                    exes = list(ex_dir.rglob("*.exe"))
+                    preferred = next((e for e in exes if item_id and item_id.lower() in e.stem.lower()), exes[0] if exes else None)
+                    installed_path = str(preferred) if preferred else str(ex_dir)
                 log(name, f"✅ 解压完成: {installed_path}")
             elif exp_type == "MSI":
                 s_args = str(dir_spec.get("silentArgs") or "/qn /norestart").split()

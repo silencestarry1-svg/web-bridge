@@ -730,8 +730,9 @@ function Start-WebBridgeServer([int]$ListenPort = 18999, [string]$AuthToken = ''
     $starter = Join-Path $env:TEMP 'wb-start-server.ps1'
     Remove-Item -LiteralPath $starter -Force -ErrorAction SilentlyContinue
     $urls = @(
-        'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1',
-        'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1'
+        'https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1',
+        'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1',
+        'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1'
     ) + (Expand-GitHubMirrorUrls 'https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1' $Mirror)
     Invoke-RobustDownload -Urls $urls -DestPath $starter -ExpectedType 'TEXT' -MinBytes 500 | Out-Null
     $pArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $starter, '-Port', [string]$ListenPort)

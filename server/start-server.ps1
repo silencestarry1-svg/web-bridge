@@ -9,7 +9,7 @@
 param(
     [int]$Port = 18999,
     [int]$KeeperPort = 18998,
-    [string]$BaseUrl = 'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/',
+    [string]$BaseUrl = 'https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
     [string]$Token = '',
     [string]$AppRoot = '',
     [switch]$SkipSync,
@@ -78,19 +78,22 @@ function Find-PythonExe {
 
 function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$PrimaryBase, [string]$PythonExe = '') {
     $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0'
+    # Never trust jsDelivr @latest (testingcf @latest can stay frozen for hours/days!); rewrite to @main or exact ref
     $cleanPrimary = $PrimaryBase.TrimEnd('/') + '/'
+    if ($cleanPrimary -match '@latest/') {
+        $cleanPrimary = $cleanPrimary -replace '@latest/', '@main/'
+    }
 
-    # Extract tag/ref if PrimaryBase points to jsDelivr (@v4.x.y or @latest) so alternate jsDelivr hosts fetch the SAME version
-    $refTag = 'latest'
+    $refTag = 'main'
     if ($cleanPrimary -match 'web-bridge@([^/]+)/') { $refTag = $Matches[1] }
 
     $bases = New-Object System.Collections.Generic.List[string]
     foreach ($b in @(
         $cleanPrimary,
-        ("https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         'https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
-        ("https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
+        ("https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         'https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
+        ("https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         'https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
         ("https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         ("https://cdn.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),

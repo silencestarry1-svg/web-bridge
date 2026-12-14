@@ -18,6 +18,7 @@ import argparse
 import http.server
 import json
 import os
+import re
 import shutil
 import socketserver
 import subprocess
@@ -29,14 +30,14 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-KEEPER_VERSION = "4.2.0"
+KEEPER_VERSION = "4.2.3"
 STARTED_AT = time.time()
 
 AUTH_TOKEN = ""
 WEBOS_PORT = 18999
 KEEPER_PORT = 18998
 APP_ROOT = Path.home() / "Tools" / "web-bridge"
-DEFAULT_BASE_URL = "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/"
+DEFAULT_BASE_URL = "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/"
 PYTHON_EXE = sys.executable
 
 OP_LOCK = threading.Lock()
@@ -185,11 +186,27 @@ def do_rollback_webos() -> dict:
             OP_IN_PROGRESS = False
 
 
+def _resolve_fresh_base(base_url: str = "") -> str:
+    cb = (base_url or "").strip()
+    if cb and not any(h in cb for h in ("127.0.0.1", "localhost", "10.", "192.168.", "100.", "@latest")):
+        return cb.rstrip("/") + "/"
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/silencestarry1-svg/web-bridge/commits/main",
+            headers={"Accept": "application/vnd.github.sha", "User-Agent": "WebBridge-Keeper/4.2"},
+        )
+        with urllib.request.urlopen(req, timeout=3) as r:
+            sha = r.read().decode("ascii", errors="ignore").strip()
+            if re.fullmatch(r"[0-9a-f]{40}", sha, re.IGNORECASE):
+                return f"https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@{sha[:12]}/"
+    except Exception:
+        pass
+    return "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/"
+
+
 def do_upgrade_webos(base_url: str = "") -> dict:
     global OP_IN_PROGRESS, LAST_OP_MSG, LAST_OP_AT
-    clean_base = (base_url or DEFAULT_BASE_URL).rstrip("/") + "/"
-    if any(h in clean_base for h in ("127.0.0.1", "localhost", "10.", "192.168.", "100.")):
-        clean_base = DEFAULT_BASE_URL
+    clean_base = _resolve_fresh_base(base_url)
 
     with OP_LOCK:
         OP_IN_PROGRESS = True
@@ -199,9 +216,10 @@ def do_upgrade_webos(base_url: str = "") -> dict:
             upg_log = tmp_dir / "wb-self-upgrade.log"
             urls = [
                 clean_base + "server/start-server.ps1",
-                "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1",
                 "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
-                "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1",
+                "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
+                "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
+                "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
             ]
             downloaded = False
             curl = shutil.which("curl.exe") or shutil.which("curl")

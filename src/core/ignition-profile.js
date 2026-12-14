@@ -144,17 +144,15 @@ export function buildMiniIgnitionCommand({
   state = null
 } = {}) {
   const safePort = Math.max(1024, Math.min(65535, Number(port) || 18999));
-  const cleanRoot =
-    String(baseRoot || "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/").replace(/\/+$/, "") + "/";
+  const fallbackRoot = "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/";
+  const cleanRoot = String(baseRoot || fallbackRoot).replace(/\/+$/, "") + "/";
   const isRemoteHttp = /^https?:\/\/(?!127\.0\.0\.1|localhost|10\.|192\.168\.|100\.)/i.test(cleanRoot);
-  const primaryRoot = isRemoteHttp
-    ? cleanRoot
-    : "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/";
+  const primaryRoot = (isRemoteHttp ? cleanRoot : fallbackRoot).replace(/@latest\//g, "@main/");
 
   const scriptUrls = [
     primaryRoot + "server/start-server.ps1",
-    "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
-    "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1"
+    fallbackRoot + "server/start-server.ps1",
+    "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1"
   ];
 
   const tokenArg =
@@ -174,18 +172,18 @@ export function buildMiniIgnitionCommand({
   }
 
   return (
-    "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;" +
+    "[Net.ServicePointManager]::SecurityProtocol=3072;" +
     "$f=Join-Path $env:TEMP 'wb-start-server.ps1';Remove-Item -LiteralPath $f -Force -EA SilentlyContinue;" +
     `$us=@('${scriptUrls[0]}','${scriptUrls[1]}','${scriptUrls[2]}');` +
-    "foreach($u in $us){try{& curl.exe -fsSL --ssl-no-revoke --connect-timeout 6 --max-time 12 $u -o $f 2>$null}catch{};if((Test-Path $f) -and ((gi $f).Length -gt 200)){break};try{iwr $u -OutFile $f -UseBasicParsing -TimeoutSec 12;if((Test-Path $f) -and ((gi $f).Length -gt 200)){break}}catch{}};" +
+    "foreach($u in $us){try{iwr $u -OutFile $f -UseBasicParsing -TimeoutSec 18;if((Test-Path $f) -and ((gi $f).Length -gt 200)){break}}catch{};try{& curl.exe -fsSL --connect-timeout 6 --max-time 15 $u -o $f 2>$null}catch{};if((Test-Path $f) -and ((gi $f).Length -gt 200)){break}};" +
     `& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Port ${safePort} -BaseUrl '${primaryRoot}'${tokenArg}${igniteArg}${profArg}`
   );
 }
 
 /**
  * Build universal Stage 1 Mini Commands for ANY Windows/sandbox environment (zero 59997 dependency!):
- *   - psShort  : Ultra-short ~200-char PowerShell command (fastest copy-paste)
- *   - cmdShort : Ultra-short ~210-char CMD / Win+R command
+ *   - psShort  : Ultra-short ~215-char PowerShell command (fastest copy-paste)
+ *   - cmdShort : Ultra-short ~205-char CMD / Win+R command
  *   - pyShort  : Universal Python 3.7+ one-liner (works even without curl or PS prompt)
  *   - psHa     : High-availability 3-mirror failover PowerShell command (supports embedded profile)
  */
@@ -198,12 +196,10 @@ export function buildUniversalMiniCommands({
   state = null
 } = {}) {
   const safePort = Math.max(1024, Math.min(65535, Number(port) || 18999));
-  const cleanRoot =
-    String(baseRoot || "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/").replace(/\/+$/, "") + "/";
+  const fallbackRoot = "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/";
+  const cleanRoot = String(baseRoot || fallbackRoot).replace(/\/+$/, "") + "/";
   const isRemoteHttp = /^https?:\/\/(?!127\.0\.0\.1|localhost|10\.|192\.168\.|100\.)/i.test(cleanRoot);
-  const primaryRoot = isRemoteHttp
-    ? cleanRoot
-    : "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/";
+  const primaryRoot = (isRemoteHttp ? cleanRoot : fallbackRoot).replace(/@latest\//g, "@main/");
   const scriptUrl = primaryRoot + "server/start-server.ps1";
 
   const portArg = safePort === 18999 ? "" : ` -Port ${safePort}`;

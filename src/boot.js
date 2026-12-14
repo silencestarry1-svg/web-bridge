@@ -258,11 +258,12 @@
 
     resolveLatestRef(coords, forceFresh)
       .catch(function () {
-        return "latest";
+        return "main";
       })
       .then(function (ref) {
         return pickFastestCdnRoot(coords, ref).then(function (picked) {
           var shortRef = /^[0-9a-f]{40}$/i.test(ref) ? ref.slice(0, 7) : ref;
+          var cacheQ = ref === "main" ? "_v=" + Date.now() : "";
           window.__WEB_BRIDGE_RUNTIME__ = {
             mode: "cdn-ref",
             isSelfHosted: false,
@@ -295,7 +296,27 @@
               location.replace(u.toString());
             }
           };
-          injectStylesAndEntry(picked.base, "");
+          injectStylesAndEntry(picked.base, cacheQ);
+        });
+      })
+      .catch(function () {
+        return pickFastestChinaRawRoot(coords).then(function (rawPicked) {
+          window.__WEB_BRIDGE_RUNTIME__ = {
+            mode: "raw-mirror",
+            isSelfHosted: false,
+            sha: "main",
+            shortSha: "MAIN",
+            sourceLabel: rawPicked.label + " · 实时镜像",
+            baseRoot: rawPicked.base,
+            coords: coords,
+            forceUpdateApp: function () {
+              var u = new URL(location.href);
+              u.searchParams.set("refresh", "1");
+              u.searchParams.set("_v", String(Date.now()).slice(-6));
+              location.replace(u.toString());
+            }
+          };
+          injectStylesAndEntry(rawPicked.base, "_v=" + Date.now());
         });
       })
       .catch(function (err) {

@@ -42,7 +42,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "4.2.2"
+SERVER_VERSION = "4.2.3"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -1060,18 +1060,40 @@ def resolve_known_app_path(app_id: str) -> str:
     return ""
 
 
+def resolve_latest_remote_base(preferred_base: str = "") -> str:
+    """Resolve a fresh, non-stale remote base URL (never uses frozen testingcf @latest!)."""
+    cb = (preferred_base or "").strip()
+    if cb and not any(h in cb for h in ("127.0.0.1", "localhost", "10.", "192.168.", "100.", "@latest")):
+        return cb.rstrip("/") + "/"
+
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"
+    # 1. Exact latest commit SHA on main -> immutable jsDelivr CDN (0s cache lag + CDN speed)
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/silencestarry1-svg/web-bridge/commits/main",
+            headers={"Accept": "application/vnd.github.sha", "User-Agent": ua},
+        )
+        with urllib.request.urlopen(req, timeout=3) as r:
+            sha = r.read().decode("ascii", errors="ignore").strip()
+            if re.fullmatch(r"[0-9a-f]{40}", sha, re.IGNORECASE):
+                return f"https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@{sha[:12]}/"
+    except Exception:
+        pass
+
+    # 2. Zero-lag China raw mirror (always live main HEAD)
+    return "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/"
+
+
 def trigger_self_upgrade(listen_port: int, base_url: str = "", token: str = "") -> dict:
     """Self-update wb_server.py + static UI directly over :18999 without needing 59997."""
-    clean_base = (base_url or "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/").rstrip("/") + "/"
-    if any(h in clean_base for h in ("127.0.0.1", "localhost", "10.", "192.168.", "100.")):
-        clean_base = "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/"
+    clean_base = resolve_latest_remote_base(base_url)
 
     starter_urls = [
         clean_base + "server/start-server.ps1",
-        "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1",
-        "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1",
         "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
         "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
+        "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
+        "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
     ]
     tmp_dir = Path(tempfile.gettempdir())
     tmp_starter = tmp_dir / "wb-self-upgrade.ps1"

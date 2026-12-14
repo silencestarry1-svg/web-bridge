@@ -5,8 +5,10 @@ import {
   autoProbeAgentUrls,
   fetchTailscaleStatus,
   openAgentFirewall,
+  upgradeAgentServer,
   killAgentTask,
   executeAgentStreamSyncStart,
+  executeAgentDeployStreamSyncStart,
   executeTaskManagerSyncStart
 } from "./core/transport.js";
 import {
@@ -320,6 +322,103 @@ async function bootstrapApp() {
     });
   }
 
+  async function upgradeOwnServer({ port, token } = {}) {
+    const s = store.getState();
+    if (!s.agentHealth || !s.agentHealth.online) {
+      showToast("尚未连接自有服务端，请先通过 59997 或手动启动");
+      return;
+    }
+    const oldPid = s.agentHealth.info && s.agentHealth.info.pid;
+    const targetPort = port || (Number(new URL(s.agentBaseUrl).port) || 18999);
+    const nextToken = token !== undefined ? token : s.agentToken;
+    showToast("⏳ 正在通过 :18999 拉取最新版并重启服务端（约 6~12 秒）...", 12000);
+    try {
+      await upgradeAgentServer(s.agentBaseUrl, s.agentToken, {
+        repoBaseUrl: runtime.baseRoot,
+        port: targetPort,
+        nextToken
+      });
+    } catch (err) {
+      showToast("自更新接口调用失败（若当前为旧版 v3.0.0 服务端，请先用 59997 更新一次，之后即可永久走 :18999 自更新）: " + err.message, 6000);
+      return;
+    }
+
+    // Poll until new PID comes back up, then reload UI seamlessly!
+    const started = Date.now();
+    while (Date.now() - started < 35000) {
+      await new Promise((r) => setTimeout(r, 900));
+      const h = await checkAgentHealth(s.agentBaseUrl, nextToken, 1800);
+      if (h.online && h.info && h.info.pid !== oldPid) {
+        showToast(`🎉 服务端已升级至 v${h.info.version} (PID ${h.info.pid})，正在刷新页面...`, 2500);
+        setTimeout(() => location.reload(), 600);
+        return;
+      }
+    }
+    showToast("服务端正在重启或已完成，请手动刷新页面检查版本", 4000);
+  }
+
+  function runMultiThreadDeploy({ items, selectedIds, mode = "direct", mirror = "https://ghfast.top/", concurrency = 4, autoLaunch = true }) {
+    const state = store.getState();
+    if (state.runningTask) {
+      showToast("当前已有任务在运行，请等待完成或点击中止");
+      return Promise.resolve(null);
+    }
+    let resolvedItems = items;
+    if (!resolvedItems && Array.isArray(selectedIds) && appsView) {
+      const allItems = appsView.getMergedSoftwareItems(state).items;
+      const set = new Set(selectedIds);
+      resolvedItems = allItems.filter((x) => set.has(x.id));
+    }
+    if (!resolvedItems || !resolvedItems.length) {
+      showToast("⚠️ 未找到要安装的软件项");
+      return Promise.resolve(null);
+    }
+
+    const title = `多线程装机 (${resolvedItems.length} 项 · ${mode === "scoop" ? "Scoop" : "直链"} · ${concurrency}线程)`;
+    const headerPrefix = `$ [${new Date().toLocaleTimeString("zh-CN", { hour12: false })}] ${title}\n${"─".repeat(44)}\n`;
+
+    const started = executeAgentDeployStreamSyncStart({
+      baseUrl: state.agentBaseUrl,
+      token: state.agentToken,
+      mode,
+      mirror,
+      concurrency,
+      autoLaunch,
+      items: resolvedItems,
+      profile: state.deployProfile || {},
+      title,
+      onChunk: (_chunk, fullText) => {
+        const cur = store.getState().runningTask;
+        if (cur && cur.taskId === started.taskId) {
+          cur.liveText = headerPrefix + fullText;
+          if (terminalDock) terminalDock.updateLiveOutput(cur.liveText);
+        }
+      }
+    });
+
+    store.setState(
+      {
+        runningTask: {
+          taskId: started.taskId,
+          title,
+          backend: "agent",
+          startedAt: Date.now(),
+          liveText: headerPrefix + "⚡ 正在启动多线程部署引擎...\n"
+        },
+        mobilePane: window.innerWidth <= 960 ? "terminal" : state.mobilePane
+      },
+      { persist: false, notify: true }
+    );
+    if (terminalDock) terminalDock.showOutputTab();
+
+    return started.promise.then((result) => {
+      store.setState({ runningTask: null }, { persist: false, notify: false });
+      store.addHistoryEntry(result);
+      if (appsView) appsView.refreshApps();
+      return result;
+    });
+  }
+
   async function killCurrentTask() {
     const s = store.getState();
     if (!s.runningTask || s.runningTask.backend !== "agent") return;
@@ -433,6 +532,7 @@ async function bootstrapApp() {
     onAutoDetectAgent: () => autoDetectAgent(),
     onHotReloadTemplates: () => hotReloadTemplates(),
     onForceUpdateApp: () => runtime.forceUpdateApp && runtime.forceUpdateApp(),
+    onUpgradeOwnServer: (opts) => upgradeOwnServer(opts),
     onRefreshTailscale: (opts) => refreshTailscaleStatus(opts),
     onConnectTailscalePeer: ({ ip, port = 18999 }) => {
       const nextAgent = `http://${ip}:${port}`;
@@ -478,6 +578,7 @@ async function bootstrapApp() {
     store,
     getCatalog: () => catalog,
     onRunCommand: (opts) => runCommand(opts),
+    onRunMultiThreadDeploy: (opts) => runMultiThreadDeploy(opts),
     onSendToTerminal: ({ command, shell }) => {
       terminalDock.setDraft(command, shell);
       if (window.innerWidth <= 960) {
@@ -505,6 +606,7 @@ async function bootstrapApp() {
     store,
     getSoftwareCatalog: () => softwareCatalog,
     onRunCommand: (opts) => runCommand(opts),
+    onRunMultiThreadDeploy: (opts) => runMultiThreadDeploy(opts),
     onSendToTerminal: ({ command, shell }) => {
       terminalDock.setDraft(command, shell);
       if (window.innerWidth <= 960) {
@@ -518,6 +620,7 @@ async function bootstrapApp() {
     container: paneMap.tm,
     store,
     onBootstrapViaTm: (opts) => bootstrapViaTm(opts),
+    onUpgradeOwnServer: (opts) => upgradeOwnServer(opts),
     onProbeTm: (url) => probeTm(url),
     onProbeAgent: () => probeAgent(),
     onRunTmDirect: ({ baseUrl, shell, command }) =>

@@ -67,7 +67,8 @@ v3.0.0 彻底重构为**前后端分离架构**：不再强绑定机器内置的
 
 | 类别 | 接口 | 说明 |
 | --- | --- | --- |
-| 状态 | `GET /api/health` | 版本、主机名、用户、Python 版本、PID、盘符、书签 |
+| 状态与升级 | `GET /api/health` / `POST /api/server/upgrade` | 状态查询、通过自有服务端 (:18999) 直接拉取最新版并热重启（免 59997） |
+| 多线程装机 | `POST /api/deploy/run` | Python `ThreadPoolExecutor` 多线程并行下载、安装、自动环境配置与启动（SSE 实时日志） |
 | 终端 | `POST /api/exec` / `POST /api/exec/stream` / `POST /api/exec/kill` | 同步执行 / 分块流式执行 / 强杀任务进程树 |
 | 文件 | `GET /api/fs/drives` `/list` `/read` `/download` | 盘符列表、目录遍历、智能编码读取、原始下载 |
 | 文件 | `POST /api/fs/write` `/upload` `/mkdir` `/rename` `/delete` | 原子保存（支持编码与 `.bak` 备份）、上传、增删改 |

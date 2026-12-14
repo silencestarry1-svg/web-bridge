@@ -237,6 +237,14 @@ export async function openAgentFirewall(baseUrl, token = "", port = 18999) {
   return agentPost(baseUrl, token, "/api/tailscale/firewall", { port });
 }
 
+export async function upgradeAgentServer(baseUrl, token = "", { repoBaseUrl = "", port, nextToken } = {}) {
+  return agentPost(baseUrl, token, "/api/server/upgrade", {
+    baseUrl: repoBaseUrl,
+    port,
+    token: nextToken
+  });
+}
+
 export async function killAgentTask(baseUrl, token, taskId) {
   try {
     return await agentPost(baseUrl, token, "/api/exec/kill", { taskId });
@@ -372,6 +380,127 @@ export function executeAgentStreamSyncStart({
           cwd,
           command,
           outputText: `${error.name || "Error"}: ${error.message || "无法连接到自有服务端"}`,
+          rawText: "",
+          rawJson: null,
+          isJson: false,
+          diagnostics: diagnoseNetworkError(error, base, "agent")
+        };
+      }
+    })()
+  };
+}
+
+/**
+ * Multi-threaded software deployment stream via own wb_server.py (POST /api/deploy/run).
+ * Runs Python ThreadPoolExecutor (parallel downloads, installs, post-configs, launches).
+ */
+export function executeAgentDeployStreamSyncStart({
+  baseUrl,
+  token = "",
+  mode = "direct",
+  mirror = "https://ghfast.top/",
+  concurrency = 4,
+  autoLaunch = true,
+  items = [],
+  profile = {},
+  title = "多线程装机部署",
+  onStart,
+  onChunk
+}) {
+  const base = normalizeBaseUrl(baseUrl);
+  const taskId = "dep_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6);
+  const timestamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  const startedAt = performance.now();
+
+  const fetchPromise = fetch(base + "/api/deploy/run", {
+    method: "POST",
+    mode: "cors",
+    headers: buildAgentHeaders(token, { "Content-Type": "application/json" }),
+    body: JSON.stringify({ taskId, mode, mirror, concurrency, autoLaunch, items, profile })
+  });
+
+  return {
+    taskId,
+    promise: (async () => {
+      let fullOutput = "";
+      let exitCode = null;
+      let ok = false;
+      try {
+        const res = await fetchPromise;
+        if (!res.ok) {
+          const errText = await res.text();
+          throw new Error(`HTTP ${res.status}: ${errText}`);
+        }
+        if (res.body && typeof res.body.getReader === "function") {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder("utf-8");
+          let buffer = "";
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let sepIdx;
+            while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
+              const rawEvent = buffer.slice(0, sepIdx);
+              buffer = buffer.slice(sepIdx + 2);
+              let evtName = "message";
+              let dataLine = "";
+              for (const line of rawEvent.split(/\r?\n/)) {
+                if (line.startsWith("event:")) evtName = line.slice(6).trim();
+                else if (line.startsWith("data:")) dataLine += line.slice(5).trim();
+              }
+              if (!dataLine) continue;
+              let payload;
+              try { payload = JSON.parse(dataLine); } catch (_) { continue; }
+              if (evtName === "start" && typeof onStart === "function") onStart(payload);
+              else if (evtName === "chunk" && payload.text) {
+                fullOutput += payload.text;
+                if (typeof onChunk === "function") onChunk(payload.text, fullOutput);
+              } else if (evtName === "done") {
+                exitCode = payload.exitCode;
+                ok = Boolean(payload.ok);
+              }
+            }
+          }
+        } else {
+          fullOutput = await res.text();
+          exitCode = 0;
+          ok = true;
+        }
+        return {
+          id: taskId,
+          backend: "agent",
+          ok: ok || exitCode === 0,
+          httpStatus: 200,
+          exitCode,
+          durationMs: Math.round(performance.now() - startedAt),
+          timestamp,
+          title,
+          apiLabel: `Agent · 多线程(${concurrency})`,
+          baseUrl: base,
+          cwd: "",
+          command: `[deploy ${mode} x${concurrency}] ` + items.map((x) => x.name || x.id).join(", "),
+          outputText: fullOutput,
+          rawText: fullOutput,
+          rawJson: null,
+          isJson: false,
+          diagnostics: null
+        };
+      } catch (error) {
+        return {
+          id: taskId,
+          backend: "agent",
+          ok: false,
+          httpStatus: 0,
+          exitCode: null,
+          durationMs: Math.round(performance.now() - startedAt),
+          timestamp,
+          title,
+          apiLabel: `Agent · 多线程(${concurrency})`,
+          baseUrl: base,
+          cwd: "",
+          command: `[deploy ${mode}] ` + items.map((x) => x.name || x.id).join(", "),
+          outputText: `${error.name || "Error"}: ${error.message || "部署请求失败"}`,
           rawText: "",
           rawJson: null,
           isJson: false,

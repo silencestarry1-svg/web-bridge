@@ -18,6 +18,7 @@ Usage:
 
 import argparse
 import base64
+import concurrent.futures
 import ctypes
 import glob
 import http.server
@@ -35,15 +36,18 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 import uuid
+import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "3.2.0"
+SERVER_VERSION = "3.3.0"
 STARTED_AT = time.time()
 
-# Active running processes keyed by task_id -> {proc, cwd, cmd, started_at}
+# Active running processes/tasks keyed by task_id -> {proc, cancel, procs, cwd, started_at}
 ACTIVE_TASKS = {}
 ACTIVE_TASKS_LOCK = threading.Lock()
+MSI_INSTALL_LOCK = threading.Lock()
 
 # Optional bearer token (disabled by default for local loopback/emulator frictionless use)
 AUTH_TOKEN = ""
@@ -503,6 +507,181 @@ def open_firewall_port(port: int) -> dict:
             pass
 
 
+def expand_github_mirrors(url: str, preferred_mirror: str = "https://ghfast.top/"):
+    url = str(url or "").strip()
+    if not (url.startswith("https://github.com/") or url.startswith("https://raw.githubusercontent.com/")):
+        return [url]
+    mirrors = []
+    if preferred_mirror:
+        mirrors.append(preferred_mirror)
+    for m in ("https://ghfast.top/", "https://gh-proxy.com/", "https://ghproxy.net/"):
+        if m not in mirrors:
+            mirrors.append(m)
+    out = []
+    for m in mirrors:
+        cand = m.rstrip("/") + "/" + url
+        if cand not in out:
+            out.append(cand)
+    if url not in out:
+        out.append(url)
+    return out
+
+
+def validate_downloaded_file(file_path: Path, expected_type: str = "ANY", min_bytes: int = 512) -> bool:
+    if not file_path.is_file():
+        return False
+    if file_path.stat().st_size < min_bytes:
+        return False
+    try:
+        with open(str(file_path), "rb") as fh:
+            head = fh.read(512)
+    except OSError:
+        return False
+    if len(head) < 4:
+        return False
+    et = (expected_type or "ANY").upper()
+    if et == "EXE":
+        return head[:2] == b"MZ"
+    if et == "MSI":
+        return head[:4] == b"\xd0\xcf\x11\xe0"
+    if et == "ZIP":
+        return head[:2] == b"PK"
+    if et == "TEXT":
+        low = head.decode("utf-8", errors="ignore").lower()
+        return ("<html" not in low) and ("<!doctype html" not in low)
+    return True
+
+
+def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_bytes: int = 1024, log_cb=None):
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if validate_downloaded_file(dest_path, expected_type, min_bytes):
+        mb = round(dest_path.stat().st_size / (1024 * 1024), 2)
+        if log_cb:
+            log_cb(f"[reuse] {dest_path.name} ({mb} MB)")
+        return dest_path
+
+    tmp = Path(str(dest_path) + ".part")
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    curl = shutil.which("curl.exe") or shutil.which("curl")
+    errors = []
+
+    for u in urls:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        if log_cb:
+            log_cb(f"downloading: {u}")
+        if curl:
+            try:
+                subprocess.run(
+                    [curl, "-fsSL", "--ssl-no-revoke", "--connect-timeout", "12", "--max-time", "300", "--retry", "1", "-A", ua, u, "-o", str(tmp)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=320,
+                )
+            except Exception as exc:
+                errors.append(f"{u} (curl: {exc})")
+        if not validate_downloaded_file(tmp, expected_type, min_bytes):
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": ua})
+                with urllib.request.urlopen(req, timeout=45) as resp, open(str(tmp), "wb") as out_f:
+                    shutil.copyfileobj(resp, out_f)
+            except Exception as exc:
+                errors.append(f"{u} (urllib: {exc})")
+        if validate_downloaded_file(tmp, expected_type, min_bytes):
+            os.replace(str(tmp), str(dest_path))
+            mb = round(dest_path.stat().st_size / (1024 * 1024), 2)
+            if log_cb:
+                log_cb(f"[ok] {dest_path.name} ({mb} MB)")
+            return dest_path
+
+    try:
+        if tmp.exists():
+            tmp.unlink()
+    except OSError:
+        pass
+    raise RuntimeError("all mirrors failed: " + "; ".join(errors[:3]))
+
+
+def resolve_known_app_path(app_id: str) -> str:
+    aid = str(app_id or "").lower()
+    if aid == "neovim":
+        aid = "nvim"
+    elif aid == "windows-terminal":
+        aid = "wt"
+    data = scan_known_apps()
+    for item in data.get("known") or []:
+        if item.get("id") == aid and item.get("installed") and item.get("path"):
+            return item["path"]
+    return ""
+
+
+def trigger_self_upgrade(listen_port: int, base_url: str = "", token: str = "") -> dict:
+    """Self-update wb_server.py + static UI directly over :18999 without needing 59997."""
+    clean_base = (base_url or "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/").rstrip("/") + "/"
+    if any(h in clean_base for h in ("127.0.0.1", "localhost", "10.", "192.168.", "100.")):
+        clean_base = "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/"
+
+    starter_urls = [
+        clean_base + "server/start-server.ps1",
+        "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1",
+        "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1",
+        "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
+    ]
+    tmp_starter = Path(tempfile.gettempdir()) / "wb-self-upgrade.ps1"
+    try:
+        if tmp_starter.exists():
+            tmp_starter.unlink()
+    except OSError:
+        pass
+    download_file_robust(starter_urls, tmp_starter, expected_type="TEXT", min_bytes=500)
+
+    is_git_repo = (STATIC_ROOT / ".git").exists()
+    app_root = str(STATIC_ROOT)
+    eff_token = token if token != "" else AUTH_TOKEN
+
+    def _ps_quote(v: str) -> str:
+        return "'" + str(v).replace("'", "''") + "'"
+
+    ps_trampoline = (
+        "Start-Sleep -Milliseconds 600; "
+        f"& powershell.exe -NoProfile -ExecutionPolicy Bypass -File {_ps_quote(str(tmp_starter))} "
+        f"-Port {int(listen_port)} -BaseUrl {_ps_quote(clean_base)} -AppRoot {_ps_quote(app_root)}"
+    )
+    if eff_token:
+        ps_trampoline += f" -Token {_ps_quote(eff_token)}"
+    if is_git_repo:
+        ps_trampoline += " -SkipSync"
+
+    flags = 0
+    if os.name == "nt":
+        flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+    subprocess.Popen(
+        ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_trampoline],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+        close_fds=True,
+    )
+    return {
+        "ok": True,
+        "oldPid": os.getpid(),
+        "oldVersion": SERVER_VERSION,
+        "port": int(listen_port),
+        "appRoot": app_root,
+        "isGitRepo": is_git_repo,
+        "message": "Upgrade scheduled; server will sync latest files and restart shortly.",
+    }
+
+
 def read_host_clipboard() -> str:
     args, tmp = build_shell_command("$c = Get-Clipboard -Raw; if ($c) { [Console]::Out.Write($c) }", "ps")
     try:
@@ -959,13 +1138,359 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+    def _handle_deploy_run(self, body: dict):
+        """Multi-threaded software deployment pipeline (download -> install -> auto-config -> launch) with live SSE."""
+        task_id = str(body.get("taskId") or f"dep_{uuid.uuid4().hex[:8]}")
+        mode = str(body.get("mode") or "direct").lower()
+        mirror = str(body.get("mirror") if body.get("mirror") is not None else "https://ghfast.top/")
+        concurrency = max(1, min(8, int(body.get("concurrency") or 4)))
+        global_auto_launch = bool(body.get("autoLaunch", True))
+        items = body.get("items") or []
+        profile = body.get("profile") or {}
+        if not isinstance(items, list) or not items:
+            self._send_json(400, {"ok": False, "error": "items list is required"})
+            return
+
+        self.send_response(200)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        emit_lock = threading.Lock()
+
+        def emit(event_name: str, data_obj: dict):
+            payload_bytes = f"event: {event_name}\ndata: {json.dumps(data_obj, ensure_ascii=False)}\n\n".encode("utf-8")
+            frame = f"{len(payload_bytes):x}\r\n".encode("ascii") + payload_bytes + b"\r\n"
+            with emit_lock:
+                self.wfile.write(frame)
+                self.wfile.flush()
+
+        q = queue.Queue()
+        cancel_ev = threading.Event()
+        child_procs = []
+        child_lock = threading.Lock()
+        t0 = time.monotonic()
+
+        with ACTIVE_TASKS_LOCK:
+            ACTIVE_TASKS[task_id] = {"proc": None, "cancel": cancel_ev, "procs": child_procs, "lock": child_lock, "startedAt": t0}
+
+        def log(tag: str, msg: str):
+            ts = time.strftime("%H:%M:%S")
+            q.put(("chunk", f"[{ts}] [{tag}] {msg}\n"))
+
+        prelude_path = STATIC_ROOT / "templates" / "prelude.ps1"
+        wb_url = f"http://127.0.0.1:{self.server.server_port}/scripts/wb.ps1"
+        profile_with_wb = {**profile, "wbUrl": wb_url}
+
+        def run_ps_with_prelude(ps_body: str, tag: str, timeout_sec: int = 600):
+            if cancel_ev.is_set():
+                raise RuntimeError("cancelled")
+            prelude_load = (
+                f". '{str(prelude_path).replace(chr(39), chr(39)*2)}'\r\n"
+                if prelude_path.is_file()
+                else ""
+            )
+            args, tmp_file = build_shell_command(prelude_load + ps_body, "ps")
+            try:
+                proc = subprocess.Popen(
+                    args,
+                    cwd=str(get_sandbox_user_home()),
+                    env=get_process_env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    bufsize=0,
+                )
+                with child_lock:
+                    child_procs.append(proc)
+                out_lines = []
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    decoded = decode_console_line(line).rstrip("\r\n")
+                    if decoded.strip():
+                        out_lines.append(decoded)
+                        log(tag, decoded)
+                rc = proc.wait(timeout=timeout_sec)
+                if rc != 0:
+                    raise RuntimeError(f"PowerShell exit={rc}")
+                return "\n".join(out_lines)
+            finally:
+                try:
+                    os.remove(tmp_file)
+                except OSError:
+                    pass
+
+        def run_item_post_config(item: dict, installed_path: str, tag: str):
+            item_id = str(item.get("id") or "")
+            custom_script = str(item.get("postScript") or "")
+            prof_b64 = base64.b64encode(json.dumps(profile_with_wb, ensure_ascii=False).encode("utf-8")).decode("ascii")
+            cs_b64 = base64.b64encode(custom_script.encode("utf-8")).decode("ascii")
+            ps_code = (
+                f"$prof = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{prof_b64}')) | ConvertFrom-Json)\n"
+                f"$cs = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cs_b64}'))\n"
+                f"Apply-SoftwarePostConfig -Id '{item_id.replace(chr(39), chr(39)*2)}' -Profile $prof "
+                f"-InstalledPath '{installed_path.replace(chr(39), chr(39)*2)}' -CustomScript $cs -AutoLaunch:$false\n"
+            )
+            run_ps_with_prelude(ps_code, tag, timeout_sec=600)
+
+        def maybe_launch_item(item: dict, installed_path: str, tag: str):
+            should_launch = item.get("autoLaunch")
+            if should_launch is None:
+                should_launch = global_auto_launch
+            if not should_launch:
+                return
+            exe = str(item.get("launchExe") or "").strip() or installed_path or resolve_known_app_path(item.get("id"))
+            if not exe:
+                return
+            try:
+                res = launch_program(exe, args=item.get("launchArgs") or "")
+                log(tag, f"🚀 已启动: {exe}" + (f" (PID {res['pid']})" if res.get("pid") else ""))
+            except Exception as exc:
+                log(tag, f"⚠️ 自动启动跳过: {exc}")
+
+        def worker_direct(item: dict):
+            name = str(item.get("name") or item.get("id") or "app")
+            item_id = str(item.get("id") or "")
+            dir_spec = item.get("direct") or {}
+            dl_dir = get_downloads_dir()
+            home = get_sandbox_user_home()
+
+            if cancel_ev.is_set():
+                return (name, False, "已中止")
+
+            existing = resolve_known_app_path(item_id)
+            installed_path = existing
+            if existing:
+                log(name, f"已检测到安装路径: {existing}，跳过重复下载安装")
+            else:
+                dest_file = str(dir_spec.get("destFile") or f"{item_id}-setup.bin")
+                dl_path = dl_dir / dest_file
+                exp_type = str(dir_spec.get("type") or "ANY").upper()
+                min_bytes = int(dir_spec.get("minBytes") or 102400)
+                urls = expand_github_mirrors(str(dir_spec.get("url") or ""), mirror)
+                download_file_robust(urls, dl_path, expected_type=exp_type, min_bytes=min_bytes, log_cb=lambda m: log(name, m))
+
+                if cancel_ev.is_set():
+                    return (name, False, "已中止")
+
+                if exp_type == "ZIP":
+                    ex_rel = str(dir_spec.get("extractDir") or f"Tools\\{item_id}")
+                    ex_dir = home / ex_rel
+                    ex_dir.mkdir(parents=True, exist_ok=True)
+                    log(name, f"正在解压至 {ex_dir} ...")
+                    with zipfile.ZipFile(str(dl_path), "r") as zf:
+                        zf.extractall(str(ex_dir))
+                    exes = list(ex_dir.rglob("*.exe"))
+                    installed_path = str(exes[0]) if exes else str(ex_dir)
+                    log(name, f"✅ 解压完成: {installed_path}")
+                elif exp_type == "MSI":
+                    s_args = str(dir_spec.get("silentArgs") or "/qn /norestart").split()
+                    log(name, "等待 Windows Installer 锁并静默安装 MSI ...")
+                    with MSI_INSTALL_LOCK:
+                        if cancel_ev.is_set():
+                            return (name, False, "已中止")
+                        rc = subprocess.call(["msiexec.exe", "/i", str(dl_path)] + s_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if rc not in (0, 3010):
+                        raise RuntimeError(f"msiexec exit={rc}")
+                    installed_path = resolve_known_app_path(item_id)
+                    log(name, f"✅ MSI 安装完成 ({installed_path or 'OK'})")
+                else:
+                    s_args_str = str(dir_spec.get("silentArgs") or "").strip()
+                    if s_args_str:
+                        log(name, f"正在静默安装: {dl_path.name} {s_args_str}")
+                        proc = subprocess.Popen([str(dl_path)] + s_args_str.split(), cwd=str(dl_dir))
+                        with child_lock:
+                            child_procs.append(proc)
+                        rc = proc.wait(timeout=420)
+                        if rc != 0:
+                            raise RuntimeError(f"installer exit={rc}")
+                        installed_path = resolve_known_app_path(item_id)
+                        log(name, f"✅ 安装完成 ({installed_path or 'OK'})")
+                    else:
+                        launch_program(str(dl_path))
+                        installed_path = resolve_known_app_path(item_id) or str(dl_path)
+                        log(name, f"✅ 已拉起安装向导: {dl_path.name}")
+
+            # Post-install auto-config & launch
+            run_item_post_config(item, installed_path or "", name)
+            maybe_launch_item(item, installed_path or "", name)
+            return (name, True, "OK")
+
+        def worker_scoop_batch(scoop_items: list):
+            names = [str(it.get("name") or it.get("id")) for it in scoop_items]
+            log("Scoop", f"并行线程启动：准备安装 {len(scoop_items)} 个 Scoop 软件 ({', '.join(names)})")
+            buckets = ["main"]
+            pkgs = ["7zip", "dark"]
+            for it in scoop_items:
+                sc = it.get("scoop") or {}
+                b = str(sc.get("bucket") or "main")
+                p = str(sc.get("pkg") or "")
+                if b not in buckets:
+                    buckets.append(b)
+                full_p = f"{b}/{p}" if b else p
+                if full_p and full_p not in pkgs:
+                    pkgs.append(full_p)
+                if it.get("id") == "ghidra":
+                    if "java" not in buckets:
+                        buckets.append("java")
+                    if "java/temurin25-jdk" not in pkgs:
+                        pkgs.append("java/temurin25-jdk")
+            b_arr = ",".join("'" + b.replace("'", "''") + "'" for b in buckets)
+            p_arr = ",".join("'" + p.replace("'", "''") + "'" for p in pkgs)
+            m_esc = mirror.replace("'", "''")
+            ps_code = (
+                f"$s = Ensure-ScoopBucketsReady -BucketNames @({b_arr}) -PreferredMirror '{m_esc}'\n"
+                f"$ErrorActionPreference = 'Continue'\n"
+                f"& $s install --no-update-scoop @({p_arr}) 2>&1 | Out-String | Write-Output\n"
+            )
+            run_ps_with_prelude(ps_code, "Scoop", timeout_sec=900)
+            results = []
+            for it in scoop_items:
+                n = str(it.get("name") or it.get("id"))
+                try:
+                    ip = resolve_known_app_path(it.get("id"))
+                    run_item_post_config(it, ip, n)
+                    maybe_launch_item(it, ip, n)
+                    results.append((n, True, "OK"))
+                except Exception as exc:
+                    log(n, f"❌ 配置失败: {exc}")
+                    results.append((n, False, str(exc)))
+            return results
+
+        def worker_service(item: dict):
+            name = str(item.get("name") or item.get("id"))
+            log(name, "正在配置系统服务与环境...")
+            run_item_post_config(item, "", name)
+            return (name, True, "OK")
+
+        def orchestrator():
+            outcomes = []
+            try:
+                log("Deploy", f"开始多线程部署：{len(items)} 项 · 模式={mode} · 并发={concurrency} 线程")
+                # 1. Global user envVars
+                env_raw = str(profile.get("envVars") or "").strip()
+                if env_raw:
+                    env_lines = []
+                    for line in env_raw.splitlines():
+                        s = line.strip()
+                        if not s or s.startswith("#") or "=" not in s:
+                            continue
+                        k, v = s.split("=", 1)
+                        k, v = k.strip(), v.strip()
+                        if k:
+                            os.environ[k] = v
+                            env_lines.append(f"[Environment]::SetEnvironmentVariable('{k.replace(chr(39), chr(39)*2)}','{v.replace(chr(39), chr(39)*2)}','User'); Write-Output 'env {k}={v}'")
+                    if env_lines:
+                        run_ps_with_prelude("\n".join(env_lines), "Env", timeout_sec=30)
+
+                # 2. Partition items
+                direct_items, scoop_items, service_items = [], [], []
+                for it in items:
+                    iid = str(it.get("id") or "")
+                    if iid == "openssh":
+                        service_items.append(it)
+                        continue
+                    has_d = bool(it.get("direct") and it["direct"].get("url"))
+                    has_s = bool(it.get("scoop") and it["scoop"].get("pkg"))
+                    if mode == "scoop":
+                        if has_s:
+                            scoop_items.append(it)
+                        elif has_d:
+                            direct_items.append(it)
+                    else:
+                        if has_d:
+                            direct_items.append(it)
+                        elif has_s:
+                            scoop_items.append(it)
+
+                # 3. Execute Direct items, Scoop batch, and Services IN PARALLEL!
+                with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+                    futs = []
+                    for it in direct_items:
+                        futs.append(("single", it.get("name") or it.get("id"), pool.submit(worker_direct, it)))
+                    if scoop_items:
+                        futs.append(("batch", "Scoop", pool.submit(worker_scoop_batch, scoop_items)))
+                    for it in service_items:
+                        futs.append(("single", it.get("name") or it.get("id"), pool.submit(worker_service, it)))
+
+                    for kind, label, fut in futs:
+                        try:
+                            res = fut.result()
+                            if kind == "batch":
+                                outcomes.extend(res)
+                            else:
+                                outcomes.append(res)
+                        except Exception as exc:
+                            log(str(label), f"❌ 失败: {exc}")
+                            outcomes.append((str(label), False, str(exc)))
+
+                # 4. Global post-deploy script
+                post_script = str(profile.get("postScript") or "").strip()
+                if post_script and not cancel_ev.is_set():
+                    log("PostScript", "执行全局收尾脚本...")
+                    run_ps_with_prelude(post_script, "PostScript", timeout_sec=300)
+
+                ok_cnt = sum(1 for _, ok, _ in outcomes if ok)
+                fail_cnt = len(outcomes) - ok_cnt
+                elapsed = round(time.monotonic() - t0, 1)
+                log("Deploy", f"=== 全部任务结束 ({elapsed}s)：成功 {ok_cnt} 项 / 失败 {fail_cnt} 项 ===")
+                q.put(("done", 0 if fail_cnt == 0 else 1))
+            except Exception as exc:
+                log("Deploy", f"❌ 异常中止: {exc}")
+                q.put(("done", 1))
+
+        ot = threading.Thread(target=orchestrator, daemon=True)
+        ot.start()
+
+        try:
+            emit("start", {"taskId": task_id, "mode": mode, "concurrency": concurrency})
+            exit_code = 0
+            while True:
+                kind, payload = q.get()
+                if kind == "chunk":
+                    emit("chunk", {"text": payload})
+                elif kind == "done":
+                    exit_code = int(payload)
+                    break
+            emit("done", {
+                "taskId": task_id,
+                "exitCode": exit_code,
+                "ok": exit_code == 0,
+                "durationMs": int((time.monotonic() - t0) * 1000),
+            })
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            cancel_ev.set()
+        finally:
+            with ACTIVE_TASKS_LOCK:
+                ACTIVE_TASKS.pop(task_id, None)
+
     def _handle_api_post(self, path: str, qs: dict):
         if path == "/api/exec/stream":
             body = self._read_json_body()
             self._handle_exec_stream(body)
             return
 
+        if path == "/api/deploy/run":
+            body = self._read_json_body()
+            self._handle_deploy_run(body)
+            return
+
         body = self._read_json_body()
+
+        if path == "/api/server/upgrade":
+            res = trigger_self_upgrade(
+                listen_port=int(body.get("port") or self.server.server_port),
+                base_url=str(body.get("baseUrl") or ""),
+                token=str(body.get("token") if body.get("token") is not None else AUTH_TOKEN),
+            )
+            self._send_json(200, res)
+            return
 
         if path == "/api/exec":
             cmd = str(body.get("command") or "")
@@ -986,19 +1511,29 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             killed = False
             with ACTIVE_TASKS_LOCK:
                 item = ACTIVE_TASKS.get(task_id)
-                if item and item["proc"].poll() is None:
-                    try:
-                        if os.name == "nt":
-                            subprocess.call(
-                                ["taskkill.exe", "/F", "/T", "/PID", str(item["proc"].pid)],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                            )
-                        else:
-                            item["proc"].kill()
+                if item:
+                    if item.get("cancel"):
+                        item["cancel"].set()
                         killed = True
-                    except OSError:
-                        pass
+                    procs_to_kill = []
+                    if item.get("proc") is not None:
+                        procs_to_kill.append(item["proc"])
+                    if item.get("procs"):
+                        procs_to_kill.extend(item["procs"])
+                    for p in procs_to_kill:
+                        if p and p.poll() is None:
+                            try:
+                                if os.name == "nt":
+                                    subprocess.call(
+                                        ["taskkill.exe", "/F", "/T", "/PID", str(p.pid)],
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                    )
+                                else:
+                                    p.kill()
+                                killed = True
+                            except OSError:
+                                pass
             self._send_json(200, {"ok": True, "killed": killed, "taskId": task_id})
             return
 

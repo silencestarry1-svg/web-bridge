@@ -50,7 +50,7 @@ export function getDefaultParamsForTemplate(template, savedValues = {}) {
       values[param.key] = param.min !== undefined ? param.min : 0;
     } else if (param.type === "switch") {
       values[param.key] = false;
-    } else if (param.type === "checklist") {
+    } else if (param.type === "checklist" || param.type === "multiselect") {
       values[param.key] = Array.isArray(param.default) ? [...param.default] : [];
     } else {
       values[param.key] = "";
@@ -158,7 +158,7 @@ export function compileTemplateCommand(
     if (paramDef && paramDef.type === "switch") {
       return val ? String(paramDef.trueValue ?? "$true") : String(paramDef.falseValue ?? "$false");
     }
-    if (paramDef && paramDef.type === "checklist") {
+    if (paramDef && (paramDef.type === "checklist" || paramDef.type === "multiselect")) {
       const arr = Array.isArray(val) ? val : String(val || "").split(/[,\s]+/).filter(Boolean);
       return escapePowerShellSingleQuoted(arr.join(","));
     }

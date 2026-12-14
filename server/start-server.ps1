@@ -10,6 +10,7 @@ param(
     [int]$Port = 18999,
     [string]$BaseUrl = 'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/',
     [string]$Token = '',
+    [string]$AppRoot = '',
     [switch]$SkipSync
 )
 
@@ -257,7 +258,7 @@ public static class WbWin32Launcher {
 
 $tStart = Get-Date
 $uHome = Get-UserHome
-$appRoot = Join-Path $uHome 'Tools\web-bridge'
+$appRoot = if ($AppRoot -and $AppRoot.Trim()) { $AppRoot.Trim() } else { Join-Path $uHome 'Tools\web-bridge' }
 $serverPy = Join-Path $appRoot 'server\wb_server.py'
 $logFile = Join-Path $appRoot 'server.log'
 

@@ -10,12 +10,15 @@ export function createCommandView({
   store,
   getCatalog,
   onRunCommand,
+  onRunMultiThreadDeploy,
   onSendToTerminal,
   onOpenDeployCenter
 }) {
   let armedId = null;
   let armTimer = null;
   let showPreview = false;
+  let openMsKey = null;
+  let msFilterText = "";
 
   // Render static outer shell once so search input never loses IME focus
   container.innerHTML = `
@@ -99,6 +102,70 @@ export function createCommandView({
         </div>
       `;
     }
+    if (param.type === "multiselect") {
+      const checkedArr = Array.isArray(val) ? val : String(val || "").split(",").filter(Boolean);
+      const checkedSet = new Set(checkedArr);
+      const opts = param.options || [];
+      const optLabelMap = new Map(
+        opts.map((o) => [typeof o === "object" ? String(o.value) : String(o), typeof o === "object" ? String(o.label) : String(o)])
+      );
+      const isOpen = openMsKey === param.key;
+      const q = msFilterText.trim().toLowerCase();
+      const filteredOpts = q
+        ? opts.filter((o) => {
+            const l = (typeof o === "object" ? o.label : o).toLowerCase();
+            const v = (typeof o === "object" ? o.value : o).toLowerCase();
+            return l.includes(q) || v.includes(q);
+          })
+        : opts;
+
+      return `
+        <div class="param-field ms-wrap" data-ms-key="${escapeHtml(param.key)}">
+          <label>${escapeHtml(param.label || param.key)}（已选 ${checkedArr.length}/${opts.length}）</label>
+          <div class="ms-trigger" data-ms-toggle="${escapeHtml(param.key)}">
+            <div class="ms-chips">
+              ${
+                checkedArr.length === 0
+                  ? `<span style="color:var(--text-muted);font-size:12px">点击下拉框勾选一个或多个软件...</span>`
+                  : checkedArr
+                      .map((v) => {
+                        const shortLbl = (optLabelMap.get(v) || v).split(" ")[0];
+                        return `<span class="ms-chip">${escapeHtml(shortLbl)}<button type="button" data-ms-rm="${escapeHtml(param.key)}" data-ms-val="${escapeHtml(v)}" title="移除">×</button></span>`;
+                      })
+                      .join("")
+              }
+            </div>
+            <span style="font-size:11px;color:var(--text-muted);flex-shrink:0">${isOpen ? "▲" : "▼"}</span>
+          </div>
+          ${
+            isOpen
+              ? `<div class="ms-menu">
+                   <div style="display:flex;gap:6px;align-items:center">
+                     <input type="search" class="fs-path-input" style="height:28px;font-size:12px" data-ms-search="${escapeHtml(param.key)}" value="${escapeHtml(msFilterText)}" placeholder="搜索软件名..." />
+                     <button type="button" class="btn btn-ghost btn-xs" data-cl-all="${escapeHtml(param.key)}">全选</button>
+                     <button type="button" class="btn btn-ghost btn-xs" data-cl-none="${escapeHtml(param.key)}">清空</button>
+                     <button type="button" class="btn btn-primary btn-xs" data-ms-done="${escapeHtml(param.key)}">完成</button>
+                   </div>
+                   <div class="ms-menu-list">
+                     ${filteredOpts
+                       .map((o) => {
+                         const v = typeof o === "object" ? o.value : o;
+                         const l = typeof o === "object" ? o.label : o;
+                         return `
+                           <label class="checklist-item">
+                             <input type="checkbox" data-cl-item="${escapeHtml(param.key)}" value="${escapeHtml(v)}" ${checkedSet.has(v) ? "checked" : ""} />
+                             <span>${escapeHtml(l)}</span>
+                           </label>
+                         `;
+                       })
+                       .join("")}
+                   </div>
+                 </div>`
+              : ""
+          }
+        </div>
+      `;
+    }
     if (param.type === "checklist") {
       const checkedSet = new Set(Array.isArray(val) ? val : String(val || "").split(",").filter(Boolean));
       const opts = param.options || [];
@@ -156,6 +223,31 @@ export function createCommandView({
   function executeTemplate(tpl) {
     const state = store.getState();
     const savedVals = state.paramValues[tpl.id] || {};
+    const vals = getDefaultParamsForTemplate(tpl, savedVals);
+
+    // If this is the unified software deploy card and :18999 is online, run true Python ThreadPoolExecutor deploy!
+    if (
+      tpl.useDeployEngine &&
+      state.backendMode === "agent" &&
+      state.agentHealth &&
+      state.agentHealth.online &&
+      typeof onRunMultiThreadDeploy === "function"
+    ) {
+      const selectedIds = Array.isArray(vals.items) ? vals.items : String(vals.items || "").split(",").filter(Boolean);
+      if (!selectedIds.length) {
+        showToast("⚠️ 请至少勾选一个软件");
+        return;
+      }
+      onRunMultiThreadDeploy({
+        selectedIds,
+        mode: vals.installMode || "direct",
+        mirror: vals.mirrorPrefix ?? "https://ghfast.top/",
+        concurrency: Number(vals.concurrency) || 4,
+        autoLaunch: Boolean(vals.autoLaunch)
+      });
+      return;
+    }
+
     const strictTm = state.backendMode === "taskmanager";
     let compiled;
     try {
@@ -287,13 +379,29 @@ export function createCommandView({
       el.addEventListener("change", update);
     });
 
-    // Checklist multi-select bindings
-    const syncChecklist = (key) => {
-      const checked = Array.from(inspectorSlot.querySelectorAll(`[data-cl-item="${key}"]:checked`)).map((c) => c.value);
+    // Multi-select dropdown & checklist bindings
+    const syncChecklist = (key, rerender = false) => {
+      const curState = store.getState();
+      const paramDef = (tpl.params || []).find((p) => p.key === key);
+      const curArr = Array.isArray((curState.paramValues[tpl.id] || {})[key])
+        ? [...curState.paramValues[tpl.id][key]]
+        : Array.isArray(paramDef && paramDef.default)
+        ? [...paramDef.default]
+        : [];
+      const set = new Set(curArr);
+      inspectorSlot.querySelectorAll(`[data-cl-item="${key}"]`).forEach((c) => {
+        if (c.checked) set.add(c.value);
+        else set.delete(c.value);
+      });
+      const checked = Array.from(set);
       store.setTemplateParam(tpl.id, key, checked);
+      disarm();
+      if (rerender) {
+        renderInspector(tpl, store.getState());
+        return;
+      }
       const cntEl = inspectorSlot.querySelector(`[data-cl-count="${key}"]`);
       if (cntEl) cntEl.textContent = String(checked.length);
-      disarm();
       const nextVals = getDefaultParamsForTemplate(tpl, store.getState().paramValues[tpl.id] || {});
       const pre = inspectorSlot.querySelector("#insp-preview");
       if (pre) {
@@ -307,21 +415,66 @@ export function createCommandView({
         }
       }
     };
+
+    inspectorSlot.querySelectorAll("[data-ms-toggle]").forEach((el) => {
+      el.onclick = (e) => {
+        if (e.target.closest("[data-ms-rm]")) return;
+        const key = el.getAttribute("data-ms-toggle");
+        openMsKey = openMsKey === key ? null : key;
+        msFilterText = "";
+        renderInspector(tpl, store.getState());
+      };
+    });
+    inspectorSlot.querySelectorAll("[data-ms-done]").forEach((btn) => {
+      btn.onclick = () => {
+        openMsKey = null;
+        msFilterText = "";
+        renderInspector(tpl, store.getState());
+      };
+    });
+    inspectorSlot.querySelectorAll("[data-ms-rm]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const key = btn.getAttribute("data-ms-rm");
+        const rmVal = btn.getAttribute("data-ms-val");
+        const curVals = getDefaultParamsForTemplate(tpl, store.getState().paramValues[tpl.id] || {});
+        const next = (Array.isArray(curVals[key]) ? curVals[key] : []).filter((v) => v !== rmVal);
+        store.setTemplateParam(tpl.id, key, next);
+        renderInspector(tpl, store.getState());
+      };
+    });
+    inspectorSlot.querySelectorAll("[data-ms-search]").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        msFilterText = inp.value;
+        renderInspector(tpl, store.getState());
+        const nextInp = inspectorSlot.querySelector(`[data-ms-search="${inp.getAttribute("data-ms-search")}"]`);
+        if (nextInp) {
+          nextInp.focus();
+          nextInp.setSelectionRange(nextInp.value.length, nextInp.value.length);
+        }
+      });
+    });
+
     inspectorSlot.querySelectorAll("[data-cl-item]").forEach((cb) => {
-      cb.addEventListener("change", () => syncChecklist(cb.getAttribute("data-cl-item")));
+      cb.addEventListener("change", () => {
+        const key = cb.getAttribute("data-cl-item");
+        syncChecklist(key, Boolean(openMsKey === key));
+      });
     });
     inspectorSlot.querySelectorAll("[data-cl-all]").forEach((btn) => {
       btn.onclick = () => {
         const key = btn.getAttribute("data-cl-all");
-        inspectorSlot.querySelectorAll(`[data-cl-item="${key}"]`).forEach((c) => { c.checked = true; });
-        syncChecklist(key);
+        const pDef = (tpl.params || []).find((p) => p.key === key);
+        const allVals = ((pDef && pDef.options) || []).map((o) => (typeof o === "object" ? o.value : o));
+        store.setTemplateParam(tpl.id, key, allVals);
+        renderInspector(tpl, store.getState());
       };
     });
     inspectorSlot.querySelectorAll("[data-cl-none]").forEach((btn) => {
       btn.onclick = () => {
         const key = btn.getAttribute("data-cl-none");
-        inspectorSlot.querySelectorAll(`[data-cl-item="${key}"]`).forEach((c) => { c.checked = false; });
-        syncChecklist(key);
+        store.setTemplateParam(tpl.id, key, []);
+        renderInspector(tpl, store.getState());
       };
     });
 

@@ -37,6 +37,7 @@ export function createTmBootstrapView({
   container,
   store,
   onBootstrapViaTm,
+  onUpgradeOwnServer,
   onProbeTm,
   onProbeAgent,
   onRunTmDirect
@@ -125,8 +126,15 @@ export function createTmBootstrapView({
           </div>
 
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <button type="button" class="btn btn-primary" id="tm-btn-bootstrap" ${isRunning ? "disabled" : ""}>
-              ${isRunning ? "⏳ 执行中..." : health.online ? "🔄 通过 59997 重启 / 同步最新版服务端" : "🚀 通过 59997 一键部署并启动自有服务端"}
+            ${
+              health.online
+                ? `<button type="button" class="btn btn-success" id="tm-btn-self-upgrade" ${isRunning ? "disabled" : ""}>
+                     🔄 通过自有服务端 (:18999) 自更新并重启（免 59997）
+                   </button>`
+                : ""
+            }
+            <button type="button" class="btn ${health.online ? "btn-secondary" : "btn-primary"}" id="tm-btn-bootstrap" ${isRunning ? "disabled" : ""}>
+              ${isRunning ? "⏳ 执行中..." : health.online ? "🔧 通过 59997 强制重装 / 救援" : "🚀 通过 59997 一键部署并启动自有服务端"}
             </button>
             <button type="button" class="btn btn-secondary btn-sm" id="tm-copy-boot">📋 复制一键部署命令</button>
             <button
@@ -228,6 +236,15 @@ export function createTmBootstrapView({
       copyMumuBtn.onclick = async () => {
         const ok = await copyTextSafe(mumuUrl);
         showToast(ok ? `已复制 ${mumuUrl}` : "复制失败");
+      };
+    }
+
+    const selfUpgBtn = container.querySelector("#tm-btn-self-upgrade");
+    if (selfUpgBtn && typeof onUpgradeOwnServer === "function") {
+      selfUpgBtn.onclick = () => {
+        const tok = tokenInput.value.trim();
+        store.setState({ agentToken: tok });
+        onUpgradeOwnServer({ port: deployPort, token: tok });
       };
     }
 

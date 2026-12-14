@@ -3,18 +3,19 @@
   "templates": [
     {
       "id": "software-batch-deploy",
-      "title": "📥 软件勾选安装与自动配置（直链 / Scoop 切换）",
-      "subtitle": "勾选一个或多个软件，自由切换「直链直装」或「Scoop 安装」，安装后自动完成 PATH / .wezterm.lua / JAVA_HOME / 清华源 / SSH / Tailscale 配置；如需增删自定义软件或配置账户/Key/环境变量，请前往左侧「🚀 应用 → 📥 装机与环境配置」",
+      "title": "📥 统一软件安装、配置与启动（多选下拉 · 多线程）",
+      "subtitle": "从统一维护的软件表中用下拉框勾选 1 个或多个软件，多线程并行下载安装、自动执行环境配置（Shell/账户/Key/PATH）并启动；已装软件启动与状态已统一归口至左侧「🚀 应用」",
       "api": "ps-exec",
       "usePrelude": true,
       "timeoutMs": 900000,
-      "tags": ["核心推荐", "勾选安装", "直链/Scoop"],
+      "tags": ["统一装机", "多选下拉", "多线程"],
       "openDeployCenter": true,
+      "useDeployEngine": true,
       "params": [
         {
           "key": "items",
-          "label": "勾选要安装的软件（支持单选 / 多选）",
-          "type": "checklist",
+          "label": "下拉勾选要安装的软件（支持搜索与多选）",
+          "type": "multiselect",
           "default": ["lightwan", "qutebrowser", "wezterm", "neovim"],
           "options": [
             { "label": "LightWAN (直链)", "value": "lightwan" },
@@ -26,13 +27,13 @@
             { "label": "NeoHtop 监控 (直链/Scoop)", "value": "neohtop" },
             { "label": "Windows Terminal (Scoop)", "value": "windows-terminal" },
             { "label": "Python + 清华源 (Scoop)", "value": "python" },
-            { "label": "Git (Scoop)", "value": "git" },
+            { "label": "Git + 账户配置 (Scoop)", "value": "git" },
             { "label": "Temurin JDK 25 + JAVA_HOME (Scoop)", "value": "temurin25-jdk" },
             { "label": "Ghidra (Scoop)", "value": "ghidra" },
             { "label": "x64dbg (Scoop)", "value": "x64dbg" },
             { "label": "ImHex v1.38 (直链/Scoop)", "value": "imhex" },
             { "label": "Tailscale 组网 (直链/Scoop)", "value": "tailscale" },
-            { "label": "OpenSSH sshd 服务 (内置/Scoop)", "value": "openssh" }
+            { "label": "OpenSSH sshd + 公钥 (内置/Scoop)", "value": "openssh" }
           ]
         },
         {
@@ -46,14 +47,15 @@
           ]
         },
         {
-          "key": "defaultShell",
-          "label": "默认终端 Shell（写入 WezTerm / SSHD 配置）",
+          "key": "concurrency",
+          "label": "多线程并发数",
           "type": "select",
-          "default": "powershell.exe",
+          "default": "4",
           "options": [
-            { "label": "Windows PowerShell (powershell.exe)", "value": "powershell.exe" },
-            { "label": "PowerShell 7 (pwsh.exe)", "value": "pwsh.exe" },
-            { "label": "CMD (cmd.exe)", "value": "cmd.exe" }
+            { "label": "4 线程并行（推荐）", "value": "4" },
+            { "label": "6 线程极速并行", "value": "6" },
+            { "label": "2 线程温和并行", "value": "2" },
+            { "label": "1 线程串行", "value": "1" }
           ]
         },
         {
@@ -70,69 +72,12 @@
         },
         {
           "key": "autoLaunch",
-          "label": "安装完成后自动启动 GUI 工具",
+          "label": "安装配置完毕后自动启动软件",
           "type": "switch",
           "default": true
         }
       ],
-      "command": "$ids=@({{items}} -split ','|Where-Object{$_});if($ids.Count -eq 0){throw 'select at least one app'};$cf=Join-Path $env:TEMP 'wb-sw-catalog.json';Remove-Item -LiteralPath $cf -Force -EA SilentlyContinue;$us=@('{{url:config/software-catalog.json}}','https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/config/software-catalog.json','https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/config/software-catalog.json');Invoke-RobustDownload -Urls $us -DestPath $cf -ExpectedType 'TEXT' -MinBytes 200|Out-Null;$cat=(Get-Content -LiteralPath $cf -Raw -Encoding UTF8)|ConvertFrom-Json;$sel=@($cat.items|Where-Object{$ids -contains $_.id});if($sel.Count -eq 0){throw 'no matching items in catalog'};$spec=@{mode={{ps:installMode}};mirror={{ps:mirrorPrefix}};autoLaunch={{autoLaunch}};items=$sel;profile=@{defaultShell={{ps:defaultShell}};wbUrl='{{url:scripts/wb.ps1}}'}}|ConvertTo-Json -Depth 6 -Compress;Invoke-SoftwareDeploy -SpecJson $spec"
-    },
-    {
-      "id": "app-list",
-      "title": "📋 已装软件列表",
-      "subtitle": "列出全部已知软件的安装状态与真实路径，并附 Scoop 已装包清单",
-      "api": "ps-exec",
-      "usePrelude": true,
-      "tags": ["列表", "已装软件"],
-      "command": "$t=Get-KnownAppTable|ForEach-Object{$x=Resolve-KnownApp $_.Id;[PSCustomObject]@{Id=$_.Id;App=$_.Name;Status=$(if($x){'installed'}else{'-'});Path=$x}};'--- known apps ---';$t|Format-Table -AutoSize|Out-String -Width 200;$s=Join-Path (Get-SandboxUserHome) 'scoop\\apps\\scoop\\current\\bin\\scoop.ps1';'--- scoop packages ---';if(Test-Path -LiteralPath $s){& $s list 2>&1|Out-String -Width 200}else{'scoop not installed'}"
-    },
-    {
-      "id": "app-open",
-      "title": "🚀 选中软件直接打开",
-      "subtitle": "从下拉里选已装软件，自动解析安装路径并启动；没装会明确提示",
-      "api": "ps-exec",
-      "usePrelude": true,
-      "tags": ["启动", "已装软件"],
-      "params": [
-        {
-          "key": "app",
-          "label": "要打开的软件",
-          "type": "select",
-          "default": "wt",
-          "options": [
-            { "label": "Windows Terminal", "value": "wt" },
-            { "label": "qutebrowser", "value": "qutebrowser" },
-            { "label": "WezTerm", "value": "wezterm" },
-            { "label": "Neovim", "value": "nvim" },
-            { "label": "Yazi", "value": "yazi" },
-            { "label": "NeoHtop", "value": "neohtop" },
-            { "label": "7-Zip", "value": "7zip" },
-            { "label": "LightWAN", "value": "lightwan" },
-            { "label": "Ghidra", "value": "ghidra" },
-            { "label": "x64dbg", "value": "x64dbg" },
-            { "label": "ImHex", "value": "imhex" },
-            { "label": "Tailscale", "value": "tailscale" },
-            { "label": "自定义路径…", "value": "custom" }
-          ]
-        },
-        {
-          "key": "path",
-          "label": "自定义路径（仅「自定义路径…」时必填）",
-          "type": "text",
-          "default": "",
-          "placeholder": "C:\\Path\\To\\App.exe"
-        }
-      ],
-      "command": "$id={{ps:app}};$p={{ps:path}}.Trim();if($id -eq 'custom'){if(-not $p){throw 'path is required when app=custom'};if(-not(Test-Path -LiteralPath $p)){throw ('not found: '+$p)};Start-Process -FilePath $p -WorkingDirectory (Split-Path -Parent $p);'launched: '+$p;return};$x=Resolve-KnownApp $id;if(-not $x){throw ($id+' is not installed, run the install template first')};Start-Process -FilePath $x -WorkingDirectory (Split-Path -Parent $x);'launched: '+$x"
-    },
-    {
-      "id": "sandbox-env-overview",
-      "title": "📊 盘点沙箱工具与服务状态",
-      "subtitle": "检查 WebBridge(:18999)、Scoop、Python、qutebrowser、JDK25、Ghidra、x64dbg、ImHex、SSHD、Tailscale",
-      "api": "ps-exec",
-      "usePrelude": true,
-      "tags": ["状态", "盘点"],
-      "command": "$h=Get-SandboxUserHome;$sd=Join-Path $h 'scoop';$ad=Join-Path $sd 'apps';$env:PATH=\"$(Join-Path $sd 'shims');$env:PATH\";$wbUp=$false;try{$wbUp=[bool](Invoke-RestMethod 'http://127.0.0.1:18999/api/health' -TimeoutSec 1).ok}catch{};$c=[ordered]@{'WebBridge_18999'=$(if($wbUp){'Running'}else{'Stopped'});'Downloads'=(Get-SandboxDownloadsDir);'wb_CLI'=(Test-Path (Join-Path (Get-SandboxDownloadsDir) 'wb.ps1'));'Scoop'=(Test-Path (Join-Path $ad 'scoop\\current\\bin\\scoop.ps1'));'ScoopPython'=(Test-Path (Join-Path $ad 'python\\current\\python.exe'));'qutebrowser'=[bool](Resolve-KnownApp 'qutebrowser');'TemurinJDK25'=(Test-Path (Join-Path $ad 'temurin25-jdk\\current\\bin\\java.exe'));'Ghidra'=(Test-Path (Join-Path $ad 'ghidra\\current'));'x64dbg'=(Test-Path (Join-Path $ad 'x64dbg\\current'));'ImHex'=[bool](Resolve-KnownApp 'imhex');'SSHD_Service'=[string]((Get-Service sshd -ErrorAction SilentlyContinue).Status);'Tailscale_Svc'=[string]((Get-Service Tailscale -ErrorAction SilentlyContinue).Status)};$c.GetEnumerator()|ForEach-Object{[PSCustomObject]@{Component=$_.Key;Status=if($_.Value){$_.Value}else{'-'}}}|Format-Table -AutoSize|Out-String"
+      "command": "$ids=@({{items}} -split ','|Where-Object{$_});if($ids.Count -eq 0){throw 'select at least one app'};$cf=Join-Path $env:TEMP 'wb-sw-catalog.json';Remove-Item -LiteralPath $cf -Force -EA SilentlyContinue;$us=@('{{url:config/software-catalog.json}}','https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/config/software-catalog.json','https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/config/software-catalog.json');Invoke-RobustDownload -Urls $us -DestPath $cf -ExpectedType 'TEXT' -MinBytes 200|Out-Null;$cat=(Get-Content -LiteralPath $cf -Raw -Encoding UTF8)|ConvertFrom-Json;$sel=@($cat.items|Where-Object{$ids -contains $_.id});if($sel.Count -eq 0){throw 'no matching items in catalog'};$spec=@{mode={{ps:installMode}};mirror={{ps:mirrorPrefix}};concurrency=[int]({{ps:concurrency}});autoLaunch={{autoLaunch}};items=$sel;profile=@{defaultShell='powershell.exe';wbUrl='{{url:scripts/wb.ps1}}'}}|ConvertTo-Json -Depth 6 -Compress;Invoke-SoftwareDeploy -SpecJson $spec"
     }
   ]
 }

@@ -73,7 +73,7 @@ for (const group of manifest.groups || []) {
     const params = Array.isArray(tpl.params) ? tpl.params : [];
     for (const p of params) {
       const def = Array.isArray(p.default) ? p.default.join(",") : p.default !== undefined ? String(p.default) : "";
-      const rawVal = p.type === "checklist" ? `'${def}'` : def;
+      const rawVal = p.type === "checklist" || p.type === "multiselect" ? `'${def}'` : def;
       compiled = compiled
         .replace(new RegExp(`\\{\\{\\s*ps\\s*:\\s*${p.key}\\s*\\}\\}`, "g"), `'${def}'`)
         .replace(new RegExp(`\\{\\{\\s*num\\s*:\\s*${p.key}\\s*\\}\\}`, "g"), def || "0")

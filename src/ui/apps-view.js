@@ -7,6 +7,7 @@ export function createAppsView({
   store,
   getSoftwareCatalog,
   onRunCommand,
+  onRunMultiThreadDeploy,
   onSendToTerminal
 }) {
   let appsData = null;
@@ -14,8 +15,10 @@ export function createAppsView({
   let procFilter = "";
   let clipboardText = "";
   let loading = false;
-  let profileExpanded = true;
+  let profileExpanded = false;
   let swCategoryFilter = "all";
+  let dropdownOpen = false;
+  let dropdownQuery = "";
 
   async function refreshApps() {
     const s = store.getState();
@@ -74,10 +77,21 @@ export function createAppsView({
   function getMergedSoftwareItems(state) {
     const catalog = (typeof getSoftwareCatalog === "function" && getSoftwareCatalog()) || { items: [], presets: [] };
     const hidden = new Set(state.hiddenSoftwareIds || []);
+    const overrides = state.softwareOverrides || {};
     const builtIns = (catalog.items || [])
       .filter((it) => !hidden.has(it.id))
-      .map((it) => ({ ...it, isCustom: false }));
-    const customs = (state.customSoftware || []).map((it) => ({ ...it, isCustom: true }));
+      .map((it) => {
+        const ov = overrides[it.id] || {};
+        return {
+          ...it,
+          ...ov,
+          direct: ov.direct !== undefined ? ov.direct : it.direct,
+          scoop: ov.scoop !== undefined ? ov.scoop : it.scoop,
+          isCustom: false,
+          hasOverride: Boolean(overrides[it.id])
+        };
+      });
+    const customs = (state.customSoftware || []).map((it) => ({ ...it, isCustom: true, hasOverride: false }));
     return {
       items: [...builtIns, ...customs],
       presets: catalog.presets || []
@@ -100,14 +114,18 @@ export function createAppsView({
     return set;
   }
 
-  function openCustomSoftwareModal(existing = null) {
+  function openSoftwareRowModal(existing = null) {
     const isEdit = Boolean(existing);
+    const isCustom = !existing || Boolean(existing.isCustom);
     const it = existing || {
       id: "sw_" + Date.now().toString(36),
       name: "",
       category: "自定义软件",
       description: "",
       configHint: "",
+      autoLaunch: true,
+      launchExe: "",
+      launchArgs: "",
       direct: null,
       scoop: null,
       postScript: ""
@@ -117,12 +135,12 @@ export function createAppsView({
     const backdrop = document.createElement("div");
     backdrop.className = "wb-modal-backdrop";
     backdrop.innerHTML = `
-      <div class="wb-modal">
-        <h3 style="margin:0 0 10px">${isEdit ? "编辑自定义软件" : "＋ 添加软件到装机清单"}</h3>
+      <div class="wb-modal" style="max-width:650px">
+        <h3 style="margin:0 0 10px">${isEdit ? `✎ 编辑软件行：${escapeHtml(it.name)}` : "＋ 新增软件到装机配置表"}</h3>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
           <div class="wb-form-row">
             <label>软件名称 *</label>
-            <input type="text" id="swm-name" value="${escapeHtml(it.name)}" placeholder="如：VS Code / ripgrep / RustDesk" />
+            <input type="text" id="swm-name" value="${escapeHtml(it.name)}" placeholder="如：qutebrowser / VS Code / RustDesk" />
           </div>
           <div class="wb-form-row">
             <label>分类</label>
@@ -130,42 +148,62 @@ export function createAppsView({
           </div>
         </div>
         <div class="wb-form-row">
-          <label>说明（可选）</label>
-          <input type="text" id="swm-desc" value="${escapeHtml(it.description || "")}" placeholder="一句话说明用途" />
+          <label>用途说明</label>
+          <input type="text" id="swm-desc" value="${escapeHtml(it.description || "")}" />
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <div class="wb-form-row">
+            <label>Scoop 包名（可选，如 <code>extras/qutebrowser</code>）</label>
+            <input type="text" id="swm-scoop" value="${escapeHtml(scoopStr)}" spellcheck="false" placeholder="bucket/pkg" />
+          </div>
+          <div class="wb-form-row">
+            <label>环境配置摘要说明（显示在表格中）</label>
+            <input type="text" id="swm-hint" value="${escapeHtml(it.configHint || "")}" placeholder="如：加入 PATH + 写 config.py" />
+          </div>
         </div>
         <div class="wb-form-row">
-          <label>Scoop 包名（可选，格式如 <code>extras/vscode</code> 或 <code>main/ripgrep</code>）</label>
-          <input type="text" id="swm-scoop" value="${escapeHtml(scoopStr)}" spellcheck="false" placeholder="bucket/pkg" />
-        </div>
-        <div class="wb-form-row">
-          <label>直链下载地址（可选，GitHub 链接会自动走国内镜像加速）</label>
+          <label>直链下载地址（GitHub 链接会自动走国内镜像加速）</label>
           <input type="text" id="swm-url" value="${escapeHtml((it.direct && it.direct.url) || "")}" spellcheck="false" placeholder="https://github.com/.../setup.exe" />
         </div>
         <div style="display:grid;grid-template-columns:100px 1fr 1fr;gap:8px">
           <div class="wb-form-row">
-            <label>直链类型</label>
+            <label>安装包类型</label>
             <select id="swm-type">
-              <option value="EXE" ${!it.direct || it.direct.type === "EXE" ? "selected" : ""}>EXE</option>
-              <option value="MSI" ${it.direct && it.direct.type === "MSI" ? "selected" : ""}>MSI</option>
-              <option value="ZIP" ${it.direct && it.direct.type === "ZIP" ? "selected" : ""}>ZIP 解压</option>
+              <option value="EXE" ${!it.direct || it.direct.type === "EXE" ? "selected" : ""}>EXE 安装器</option>
+              <option value="MSI" ${it.direct && it.direct.type === "MSI" ? "selected" : ""}>MSI 安装包</option>
+              <option value="ZIP" ${it.direct && it.direct.type === "ZIP" ? "selected" : ""}>ZIP 绿色解压</option>
             </select>
           </div>
           <div class="wb-form-row">
-            <label>保存文件名 / 解压目录</label>
+            <label>保存文件名</label>
             <input type="text" id="swm-file" value="${escapeHtml((it.direct && it.direct.destFile) || "")}" spellcheck="false" placeholder="app-setup.exe" />
           </div>
           <div class="wb-form-row">
-            <label>静默参数（如 /S 或 /VERYSILENT）</label>
-            <input type="text" id="swm-sargs" value="${escapeHtml((it.direct && it.direct.silentArgs) || "")}" spellcheck="false" placeholder="/S" />
+            <label>静默安装参数（留空=弹向导）</label>
+            <input type="text" id="swm-sargs" value="${escapeHtml((it.direct && it.direct.silentArgs) || "")}" spellcheck="false" placeholder="/S 或 /VERYSILENT 或 /qn" />
+          </div>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 140px auto;gap:8px;align-items:end">
+          <div class="wb-form-row">
+            <label>安装后启动路径（留空则自动探测已知路径）</label>
+            <input type="text" id="swm-launch" value="${escapeHtml(it.launchExe || "")}" spellcheck="false" placeholder="C:\\Path\\To\\App.exe（可选）" />
+          </div>
+          <div class="wb-form-row">
+            <label>启动参数（可选）</label>
+            <input type="text" id="swm-largs" value="${escapeHtml(it.launchArgs || "")}" spellcheck="false" />
+          </div>
+          <div class="wb-form-row" style="display:flex;align-items:center;gap:5px;padding-bottom:6px">
+            <input type="checkbox" id="swm-autolaunch" style="width:16px;height:16px" ${it.autoLaunch ? "checked" : ""} />
+            <label for="swm-autolaunch" style="margin:0;cursor:pointer">装完启动</label>
           </div>
         </div>
         <div class="wb-form-row">
-          <label>安装后自动配置 PowerShell 脚本（可选，如写配置、加环境变量、登录命令）</label>
-          <textarea id="swm-post" rows="3" spellcheck="false" style="font-family:var(--font-mono);font-size:12px" placeholder="例如：Set-Content ... 或 [Environment]::SetEnvironmentVariable(...)">${escapeHtml(it.postScript || "")}</textarea>
+          <label>该软件专属「安装后自动环境配置」PowerShell 脚本（可选，在内置配置后追加执行）</label>
+          <textarea id="swm-post" rows="3" spellcheck="false" style="font-family:var(--font-mono);font-size:12px" placeholder="例如：写配置文件、设置环境变量、登录/初始化命令...">${escapeHtml(it.postScript || "")}</textarea>
         </div>
         <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px">
           <button type="button" class="btn btn-ghost" id="swm-cancel">取消</button>
-          <button type="button" class="btn btn-primary" id="swm-save">保存到装机清单</button>
+          <button type="button" class="btn btn-primary" id="swm-save">保存行配置</button>
         </div>
       </div>
     `;
@@ -180,8 +218,8 @@ export function createAppsView({
       const urlRaw = backdrop.querySelector("#swm-url").value.trim();
       const postScript = backdrop.querySelector("#swm-post").value.trim();
       if (!name) return showToast("请填写软件名称");
-      if (!scoopRaw && !urlRaw && !postScript) {
-        return showToast("请至少填写 Scoop 包名、直链地址或安装后配置脚本之一");
+      if (!scoopRaw && !urlRaw && !postScript && it.id !== "openssh") {
+        return showToast("请至少填写 Scoop 包名、直链地址或配置脚本之一");
       }
 
       let scoopObj = null;
@@ -202,22 +240,31 @@ export function createAppsView({
           type,
           destFile,
           silentArgs: backdrop.querySelector("#swm-sargs").value.trim(),
-          extractDir: type === "ZIP" ? `Tools\\${it.id}` : undefined,
-          minBytes: 50000
+          extractDir: (it.direct && it.direct.extractDir) || (type === "ZIP" ? `Tools\\${it.id}` : undefined),
+          minBytes: (it.direct && it.direct.minBytes) || 50000
         };
       }
 
-      store.upsertCustomSoftware({
+      const payload = {
         id: it.id,
         name,
         category: backdrop.querySelector("#swm-cat").value.trim() || "自定义软件",
         description: backdrop.querySelector("#swm-desc").value.trim(),
-        configHint: postScript ? "含自定义自动配置脚本" : "",
+        configHint: backdrop.querySelector("#swm-hint").value.trim() || (postScript ? "含自定义配置脚本" : ""),
+        autoLaunch: backdrop.querySelector("#swm-autolaunch").checked,
+        launchExe: backdrop.querySelector("#swm-launch").value.trim(),
+        launchArgs: backdrop.querySelector("#swm-largs").value.trim(),
         direct: directObj,
         scoop: scoopObj,
         postScript
-      });
-      showToast(`✅ 已添加「${name}」到装机清单并勾选`);
+      };
+
+      if (isCustom) {
+        store.upsertCustomSoftware(payload);
+      } else {
+        store.saveSoftwareOverride(it.id, payload);
+      }
+      showToast(`✅ 已保存「${name}」`);
       close();
     };
   }
@@ -225,12 +272,14 @@ export function createAppsView({
   function openDeployIoModal() {
     const s = store.getState();
     const bundle = {
-      version: "3.2.0",
+      version: "3.3.0",
       selectedSoftwareIds: s.selectedSoftwareIds,
       softwareInstallMode: s.softwareInstallMode,
+      softwareConcurrency: s.softwareConcurrency,
       softwareMirror: s.softwareMirror,
       softwareAutoLaunch: s.softwareAutoLaunch,
       customSoftware: s.customSoftware,
+      softwareOverrides: s.softwareOverrides,
       hiddenSoftwareIds: s.hiddenSoftwareIds,
       deployProfile: s.deployProfile
     };
@@ -238,9 +287,9 @@ export function createAppsView({
     backdrop.className = "wb-modal-backdrop";
     backdrop.innerHTML = `
       <div class="wb-modal">
-        <h3 style="margin:0 0 6px">⇄ 导入 / 导出完整装机与环境配置方案</h3>
+        <h3 style="margin:0 0 6px">⇄ 导入 / 导出统一装机表与环境配置方案</h3>
         <p style="margin:0 0 8px;font-size:12px;color:var(--text-secondary)">
-          包含勾选软件清单、直链/Scoop 模式、自定义软件、以及 Git 账户 / SSH 公钥 / ~/.ssh/config / Tailscale Key / 环境变量（注意妥善保管含 Key 的 JSON）。
+          包含整张软件配置表（含自定义行与修改覆盖）、勾选状态、线程数、直链/Scoop 模式及 Git/SSH/Tailscale/Shell/环境变量配置。
         </p>
         <textarea id="dp-io" rows="12" style="width:100%;font-family:var(--font-mono);font-size:11.5px" spellcheck="false">${escapeHtml(
           JSON.stringify(bundle, null, 2)
@@ -260,7 +309,7 @@ export function createAppsView({
     backdrop.onclick = (e) => { if (e.target === backdrop) close(); };
     backdrop.querySelector("#dp-copy").onclick = async () => {
       const ok = await copyTextSafe(backdrop.querySelector("#dp-io").value);
-      showToast(ok ? "已复制装机方案 JSON" : "复制失败");
+      showToast(ok ? "已复制装机表 JSON" : "复制失败");
     };
     backdrop.querySelector("#dp-import").onclick = () => {
       try {
@@ -269,15 +318,17 @@ export function createAppsView({
         const patch = {};
         if (Array.isArray(parsed.selectedSoftwareIds)) patch.selectedSoftwareIds = parsed.selectedSoftwareIds;
         if (parsed.softwareInstallMode) patch.softwareInstallMode = parsed.softwareInstallMode;
+        if (parsed.softwareConcurrency) patch.softwareConcurrency = Number(parsed.softwareConcurrency) || 4;
         if (parsed.softwareMirror !== undefined) patch.softwareMirror = parsed.softwareMirror;
         if (parsed.softwareAutoLaunch !== undefined) patch.softwareAutoLaunch = Boolean(parsed.softwareAutoLaunch);
         if (Array.isArray(parsed.customSoftware)) patch.customSoftware = parsed.customSoftware;
+        if (parsed.softwareOverrides && typeof parsed.softwareOverrides === "object") patch.softwareOverrides = parsed.softwareOverrides;
         if (Array.isArray(parsed.hiddenSoftwareIds)) patch.hiddenSoftwareIds = parsed.hiddenSoftwareIds;
         if (parsed.deployProfile && typeof parsed.deployProfile === "object") {
           patch.deployProfile = { ...store.getState().deployProfile, ...parsed.deployProfile };
         }
         store.setState(patch);
-        showToast("✅ 已导入完整装机与环境配置方案");
+        showToast("✅ 已导入完整装机表与环境配置");
         close();
       } catch (err) {
         showToast("导入失败: " + err.message, 3200);
@@ -285,21 +336,55 @@ export function createAppsView({
     };
   }
 
-  function compileSelectedDeploy(s, { includePrelude = true } = {}) {
-    const { items } = getMergedSoftwareItems(s);
-    const selSet = new Set(s.selectedSoftwareIds || []);
-    const chosen = items.filter((it) => selSet.has(it.id));
-    return {
-      chosen,
-      cmd: buildSoftwareDeployCommand({
-        items: chosen,
-        mode: s.softwareInstallMode || "direct",
-        mirror: s.softwareMirror ?? "https://ghfast.top/",
-        autoLaunch: s.softwareAutoLaunch !== false,
-        profile: s.deployProfile || {},
-        includePrelude
-      })
-    };
+  function runSelectedItems(chosenItems, state) {
+    if (!chosenItems.length) {
+      showToast("⚠️ 请至少勾选一个软件");
+      return;
+    }
+    const mode = state.softwareInstallMode || "direct";
+    const mirror = state.softwareMirror ?? "https://ghfast.top/";
+    const concurrency = Number(state.softwareConcurrency) || 4;
+    const autoLaunch = state.softwareAutoLaunch !== false;
+
+    // Prefer true Python ThreadPoolExecutor live streaming when connected to :18999!
+    if (
+      state.backendMode === "agent" &&
+      state.agentHealth &&
+      state.agentHealth.online &&
+      typeof onRunMultiThreadDeploy === "function"
+    ) {
+      onRunMultiThreadDeploy({
+        items: chosenItems,
+        mode,
+        mirror,
+        concurrency,
+        autoLaunch
+      });
+      return;
+    }
+
+    // Fallback to PowerShell RunspacePool parallel deploy (for 59997 mode)
+    try {
+      const cmd = buildSoftwareDeployCommand({
+        items: chosenItems,
+        mode,
+        mirror,
+        autoLaunch,
+        profile: state.deployProfile || {},
+        includePrelude: true
+      });
+      if (state.backendMode === "taskmanager") {
+        assertCommandExecutable({ title: "多线程装机" }, cmd);
+      }
+      onRunCommand({
+        title: `多线程装机 (${chosenItems.length} 项 · ${mode === "scoop" ? "Scoop" : "直链"})`,
+        command: cmd,
+        shell: "ps",
+        timeoutMs: 900000
+      });
+    } catch (err) {
+      showToast("⚠️ " + err.message, 4200);
+    }
   }
 
   function renderDeployTab(s) {
@@ -307,26 +392,20 @@ export function createAppsView({
     const selSet = new Set(s.selectedSoftwareIds || []);
     const installedSet = getInstalledIdSet();
     const mode = s.softwareInstallMode || "direct";
+    const concurrency = Number(s.softwareConcurrency) || 4;
     const mirror = s.softwareMirror ?? "https://ghfast.top/";
     const profile = s.deployProfile || {};
-    const hiddenCount = (s.hiddenSoftwareIds || []).length;
+    const hiddenOrEdited =
+      (s.hiddenSoftwareIds || []).length + Object.keys(s.softwareOverrides || {}).length;
 
     const categories = Array.from(new Set(items.map((x) => x.category || "其他")));
     const visibleItems = swCategoryFilter === "all" ? items : items.filter((x) => (x.category || "其他") === swCategoryFilter);
-
     const chosenItems = items.filter((x) => selSet.has(x.id));
-    let directCount = 0;
-    let scoopCount = 0;
-    for (const it of chosenItems) {
-      if (it.id === "openssh") continue;
-      if (mode === "direct") {
-        if (it.direct && it.direct.url) directCount++;
-        else if (it.scoop && it.scoop.pkg) scoopCount++;
-      } else {
-        if (it.scoop && it.scoop.pkg) scoopCount++;
-        else if (it.direct && it.direct.url) directCount++;
-      }
-    }
+
+    const dq = dropdownQuery.trim().toLowerCase();
+    const ddItems = dq
+      ? items.filter((x) => (x.name + " " + x.id + " " + (x.category || "")).toLowerCase().includes(dq))
+      : items;
 
     const configuredBadges = [
       profile.defaultShell ? `Shell:${profile.defaultShell.replace(".exe", "")}` : "",
@@ -341,108 +420,181 @@ export function createAppsView({
 
     return {
       contentHtml: `
-        <!-- Top Strategy Bar -->
-        <div class="surface-card" style="margin-bottom:12px;padding:12px 14px">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+        <!-- Top Unified Controls: Multi-Select Dropdown + Mode + Concurrency + Mirror -->
+        <div class="surface-card" style="margin-bottom:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <strong style="font-size:13px">安装方式：</strong>
-              <button type="button" class="btn ${mode === "direct" ? "btn-primary" : "btn-secondary"} btn-xs" id="dp-mode-direct">
-                🌐 直链直装优先
-              </button>
-              <button type="button" class="btn ${mode === "scoop" ? "btn-primary" : "btn-secondary"} btn-xs" id="dp-mode-scoop">
-                🪣 Scoop 安装优先
-              </button>
-              <select id="dp-mirror" style="height:26px;padding:0 7px;border:1px solid var(--border-strong);border-radius:6px;font-size:12px">
+              <strong style="font-size:12.5px">方式：</strong>
+              <button type="button" class="btn ${mode === "direct" ? "btn-primary" : "btn-secondary"} btn-xs" id="dp-mode-direct">🌐 直链优先</button>
+              <button type="button" class="btn ${mode === "scoop" ? "btn-primary" : "btn-secondary"} btn-xs" id="dp-mode-scoop">🪣 Scoop 优先</button>
+              <select id="dp-threads" style="height:26px;padding:0 6px;border:1px solid var(--border-strong);border-radius:6px;font-size:12px" title="多线程并发数">
+                <option value="1" ${concurrency === 1 ? "selected" : ""}>1 线程串行</option>
+                <option value="2" ${concurrency === 2 ? "selected" : ""}>2 线程并行</option>
+                <option value="4" ${concurrency === 4 ? "selected" : ""}>⚡ 4 线程并行</option>
+                <option value="6" ${concurrency === 6 ? "selected" : ""}>🚀 6 线程极速</option>
+              </select>
+              <select id="dp-mirror" style="height:26px;padding:0 6px;border:1px solid var(--border-strong);border-radius:6px;font-size:12px">
                 <option value="https://ghfast.top/" ${mirror === "https://ghfast.top/" ? "selected" : ""}>镜像: ghfast.top</option>
                 <option value="https://gh-proxy.com/" ${mirror === "https://gh-proxy.com/" ? "selected" : ""}>镜像: gh-proxy.com</option>
                 <option value="https://ghproxy.net/" ${mirror === "https://ghproxy.net/" ? "selected" : ""}>镜像: ghproxy.net</option>
                 <option value="" ${mirror === "" ? "selected" : ""}>直连 GitHub</option>
               </select>
             </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
-              <button type="button" class="btn btn-primary btn-xs" id="dp-add-sw">＋ 添加自定义软件</button>
-              <button type="button" class="btn btn-secondary btn-xs" id="dp-io-btn">⇄ 导入/导出方案</button>
-              ${hiddenCount > 0 ? `<button type="button" class="btn btn-ghost btn-xs" id="dp-restore-hidden">↺ 恢复隐藏项 (${hiddenCount})</button>` : ""}
+            <div style="display:flex;gap:5px;flex-wrap:wrap">
+              <button type="button" class="btn btn-primary btn-xs" id="dp-add-sw">＋ 新增软件行</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="dp-io-btn">⇄ 导入/导出表</button>
+              ${hiddenOrEdited > 0 ? `<button type="button" class="btn btn-ghost btn-xs" id="dp-restore-hidden">↺ 重置默认表</button>` : ""}
             </div>
           </div>
 
+          <!-- Multi-Select Dropdown Picker -->
+          <div class="ms-wrap">
+            <div class="ms-trigger" id="dp-ms-trigger">
+              <div class="ms-chips">
+                ${
+                  chosenItems.length === 0
+                    ? `<span style="color:var(--text-muted);font-size:12px">点击下拉框勾选一个或多个软件，或直接勾选下方软件表...</span>`
+                    : chosenItems
+                        .map(
+                          (it) =>
+                            `<span class="ms-chip">${escapeHtml(it.name)}<button type="button" data-dp-chip-rm="${escapeHtml(it.id)}" title="取消勾选">×</button></span>`
+                        )
+                        .join("")
+                }
+              </div>
+              <span style="font-size:11.5px;color:var(--text-muted);flex-shrink:0">下拉多选 (${chosenItems.length}/${items.length}) ${dropdownOpen ? "▲" : "▼"}</span>
+            </div>
+            ${
+              dropdownOpen
+                ? `<div class="ms-menu">
+                     <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">
+                       <input type="search" id="dp-ms-search" class="fs-path-input" style="height:28px;font-size:12px" value="${escapeHtml(dropdownQuery)}" placeholder="搜索软件名称..." />
+                       ${presets.map((p) => `<button type="button" class="btn btn-ghost btn-xs" data-dp-preset="${escapeHtml(p.id)}">${escapeHtml(p.name)}</button>`).join("")}
+                       <button type="button" class="btn btn-ghost btn-xs" id="dp-sel-all">全选</button>
+                       <button type="button" class="btn btn-ghost btn-xs" id="dp-sel-none">清空</button>
+                       <button type="button" class="btn btn-primary btn-xs" id="dp-ms-close">完成</button>
+                     </div>
+                     <div class="ms-menu-list">
+                       ${ddItems
+                         .map(
+                           (it) => `
+                           <label class="checklist-item">
+                             <input type="checkbox" data-sw-cb="${escapeHtml(it.id)}" ${selSet.has(it.id) ? "checked" : ""} />
+                             <span>${escapeHtml(it.name)} ${installedSet.has(it.id) ? "✅" : ""}</span>
+                           </label>
+                         `
+                         )
+                         .join("")}
+                     </div>
+                   </div>`
+                : ""
+            }
+          </div>
+
           <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
-            <span style="font-size:12px;color:var(--text-muted)">快速预设：</span>
-            ${presets
-              .map(
-                (p) =>
-                  `<button type="button" class="btn btn-ghost btn-xs" data-dp-preset="${escapeHtml(p.id)}">${escapeHtml(p.name)}</button>`
-              )
-              .join("")}
-            <button type="button" class="btn btn-ghost btn-xs" id="dp-sel-all">全选</button>
-            <button type="button" class="btn btn-ghost btn-xs" id="dp-sel-none">清空</button>
+            <span style="font-size:11.5px;color:var(--text-muted)">预设：</span>
+            ${presets.map((p) => `<button type="button" class="btn btn-ghost btn-xs" data-dp-preset="${escapeHtml(p.id)}">${escapeHtml(p.name)}</button>`).join("")}
             <span style="margin-left:auto;display:flex;gap:4px;flex-wrap:wrap">
-              <button type="button" class="cmd-pill ${swCategoryFilter === "all" ? "active" : ""}" style="height:24px;font-size:11px" data-sw-cat="all">全部 (${items.length})</button>
+              <button type="button" class="cmd-pill ${swCategoryFilter === "all" ? "active" : ""}" style="height:23px;font-size:11px" data-sw-cat="all">全部 (${items.length})</button>
               ${categories
                 .map(
                   (c) =>
-                    `<button type="button" class="cmd-pill ${swCategoryFilter === c ? "active" : ""}" style="height:24px;font-size:11px" data-sw-cat="${escapeHtml(c)}">${escapeHtml(c)}</button>`
+                    `<button type="button" class="cmd-pill ${swCategoryFilter === c ? "active" : ""}" style="height:23px;font-size:11px" data-sw-cat="${escapeHtml(c)}">${escapeHtml(c)}</button>`
                 )
                 .join("")}
             </span>
           </div>
         </div>
 
-        <!-- Software Checklist Grid -->
-        <div class="sw-grid" style="margin-bottom:14px">
-          ${visibleItems
-            .map((it) => {
-              const checked = selSet.has(it.id);
-              const isInstalled = installedSet.has(it.id);
-              const hasDirect = Boolean(it.direct && it.direct.url);
-              const hasScoop = Boolean(it.scoop && it.scoop.pkg);
-              const activeMethod =
-                it.id === "openssh"
-                  ? "系统内置/Scoop"
-                  : mode === "direct"
-                  ? hasDirect
-                    ? "将走直链"
-                    : "回退Scoop"
-                  : hasScoop
-                  ? "将走Scoop"
-                  : "回退直链";
-              return `
-                <div class="sw-card ${checked ? "checked" : ""}" data-sw-toggle="${escapeHtml(it.id)}">
-                  <div class="sw-card-head">
-                    <label style="display:flex;align-items:center;gap:6px;cursor:pointer;min-width:0;flex:1" onclick="event.stopPropagation()">
-                      <input type="checkbox" data-sw-cb="${escapeHtml(it.id)}" ${checked ? "checked" : ""} style="width:15px;height:15px;margin:0;flex-shrink:0" />
-                      <strong style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(it.name)}</strong>
-                    </label>
-                    <div style="display:flex;align-items:center;gap:3px;flex-shrink:0">
-                      ${isInstalled ? `<span class="badge badge-green">已装</span>` : ""}
-                      ${it.isCustom ? `<button type="button" class="btn btn-ghost btn-xs" style="min-height:20px;padding:0 5px" data-sw-edit="${escapeHtml(it.id)}" title="编辑">✎</button>` : ""}
-                      <button type="button" class="btn btn-ghost btn-xs" style="min-height:20px;padding:0 5px;color:#94a3b8" data-sw-del="${escapeHtml(it.id)}" data-sw-custom="${it.isCustom ? "1" : "0"}" title="${it.isCustom ? "删除自定义软件" : "从清单移除（可恢复）"}">✕</button>
-                    </div>
-                  </div>
-                  <div class="sw-card-desc">${escapeHtml(it.description || "")}</div>
-                  <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
-                    <span class="badge badge-blue">${escapeHtml(activeMethod)}</span>
-                    ${hasDirect ? `<span class="badge">直链</span>` : ""}
-                    ${hasScoop ? `<span class="badge">Scoop</span>` : ""}
-                  </div>
-                  ${it.configHint ? `<div class="sw-card-hint">⚙️ ${escapeHtml(it.configHint)}</div>` : ""}
-                </div>
-              `;
-            })
-            .join("")}
+        <!-- Unified Editable Software Table -->
+        <div class="surface-card" style="padding:0;overflow:hidden;margin-bottom:10px">
+          <div style="overflow-x:auto">
+            <table class="sw-table">
+              <thead>
+                <tr>
+                  <th style="width:28px;text-align:center"><input type="checkbox" id="dp-table-checkall" ${visibleItems.length > 0 && visibleItems.every((x) => selSet.has(x.id)) ? "checked" : ""} /></th>
+                  <th style="width:128px">软件名称</th>
+                  <th style="width:155px">下载地址 / Scoop</th>
+                  <th style="width:76px">安装参数</th>
+                  <th>安装后环境配置</th>
+                  <th style="width:44px;text-align:center">启动</th>
+                  <th style="width:94px;text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${visibleItems
+                  .map((it) => {
+                    const checked = selSet.has(it.id);
+                    const isInstalled = installedSet.has(it.id);
+                    const hasD = Boolean(it.direct && it.direct.url);
+                    const hasS = Boolean(it.scoop && it.scoop.pkg);
+                    const useDirect = it.id !== "openssh" && (mode === "direct" ? hasD : !hasS && hasD);
+                    const sourceText =
+                      it.id === "openssh"
+                        ? "Windows 内置 OpenSSH / Scoop"
+                        : useDirect
+                        ? it.direct.url
+                        : hasS
+                        ? `scoop: ${it.scoop.bucket ? it.scoop.bucket + "/" : ""}${it.scoop.pkg}`
+                        : "-";
+                    const installArgText =
+                      it.id === "openssh"
+                        ? "系统服务"
+                        : useDirect
+                        ? `${it.direct.type || "EXE"} ${it.direct.silentArgs || (it.direct.type === "ZIP" ? "解压" : "向导")}`
+                        : "Scoop 静默";
+                    return `
+                      <tr class="${checked ? "checked" : ""}">
+                        <td style="text-align:center">
+                          <input type="checkbox" data-sw-cb="${escapeHtml(it.id)}" ${checked ? "checked" : ""} style="width:15px;height:15px" />
+                        </td>
+                        <td>
+                          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                            <strong>${escapeHtml(it.name)}</strong>
+                            ${isInstalled ? `<span class="badge badge-green">已装</span>` : ""}
+                            ${it.hasOverride || it.isCustom ? `<span class="badge badge-blue">自定义</span>` : ""}
+                          </div>
+                          <div style="font-size:11px;color:var(--text-muted)">${escapeHtml(it.description || it.category || "")}</div>
+                        </td>
+                        <td>
+                          <div class="sw-url-cell" title="${escapeHtml(sourceText)}">
+                            <span class="badge ${useDirect ? "badge-blue" : ""}" style="margin-right:4px">${it.id === "openssh" ? "服务" : useDirect ? "直链" : "Scoop"}</span>${escapeHtml(
+                              sourceText.replace(/^https:\/\/github\.com\//, "gh:/")
+                            )}
+                          </div>
+                        </td>
+                        <td style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">${escapeHtml(installArgText)}</td>
+                        <td>
+                          <div style="font-size:11.5px;color:#1e40af">${escapeHtml(it.configHint || (it.postScript ? "自定义脚本" : "-"))}</div>
+                        </td>
+                        <td style="text-align:center">
+                          <input type="checkbox" data-sw-launch-cb="${escapeHtml(it.id)}" ${it.autoLaunch ? "checked" : ""} title="此软件装完后自动启动" style="width:15px;height:15px" />
+                        </td>
+                        <td style="text-align:right;white-space:nowrap">
+                          <button type="button" class="btn btn-primary btn-xs" data-sw-run-one="${escapeHtml(it.id)}" title="单独安装、配置并启动这一项" ${s.runningTask ? "disabled" : ""}>▶</button>
+                          <button type="button" class="btn btn-ghost btn-xs" data-sw-edit="${escapeHtml(it.id)}" title="编辑此行下载地址、安装参数、环境配置与启动设置">✎</button>
+                          <button type="button" class="btn btn-ghost btn-xs" style="color:#dc2626" data-sw-del="${escapeHtml(it.id)}" data-sw-custom="${it.isCustom ? "1" : "0"}" title="删除/移除此行">✕</button>
+                        </td>
+                      </tr>
+                    `;
+                  })
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
         </div>
 
-        <!-- Auto-Configuration Profile (Env / Account / Shell / Keys) -->
-        <div class="surface-card" style="padding:12px 14px">
+        <!-- Collapsible Global Environment / Account / Shell / Key Profile -->
+        <div class="surface-card" style="padding:10px 14px">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;cursor:pointer" id="dp-prof-toggle">
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <strong>⚙️ 安装后自动环境配置（账户 / Shell / Key / 环境变量）</strong>
-              ${configuredBadges.map((b) => `<span class="badge badge-green">${escapeHtml(b)}</span>`).join("")}
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <strong>⚙️ 全局环境配置（账户 / Shell / Key / 环境变量，装完自动注入）</strong>
+              ${configuredBadges.slice(0, 5).map((b) => `<span class="badge badge-green">${escapeHtml(b)}</span>`).join("")}
             </div>
             <button type="button" class="btn btn-ghost btn-xs">${profileExpanded ? "收起 ▲" : "展开配置 ▼"}</button>
           </div>
 
-          <div id="dp-prof-body" style="margin-top:12px;display:${profileExpanded ? "flex" : "none"};flex-direction:column;gap:10px">
+          <div id="dp-prof-body" style="margin-top:10px;display:${profileExpanded ? "flex" : "none"};flex-direction:column;gap:10px">
             <div class="profile-grid">
               <div class="param-field">
                 <label>默认终端 Shell（WezTerm & SSHD）</label>
@@ -454,7 +606,7 @@ export function createAppsView({
               </div>
               <div class="param-field">
                 <label>qutebrowser 默认启动页</label>
-                <input type="text" data-prof-key="quteStartUrl" value="${escapeHtml(profile.quteStartUrl || "")}" spellcheck="false" placeholder="http://127.0.0.1:18999/" />
+                <input type="text" data-prof-key="quteStartUrl" value="${escapeHtml(profile.quteStartUrl || "")}" spellcheck="false" />
               </div>
               <div class="param-field">
                 <label>Git 用户名 (user.name)</label>
@@ -465,26 +617,25 @@ export function createAppsView({
                 <input type="text" data-prof-key="gitEmail" value="${escapeHtml(profile.gitEmail || "")}" spellcheck="false" placeholder="you@example.com" />
               </div>
               <div class="param-field">
-                <label>Tailscale AuthKey（勾选 Tailscale 时自动登录）</label>
-                <input type="text" data-prof-key="tsAuthKey" value="${escapeHtml(profile.tsAuthKey || "")}" spellcheck="false" placeholder="tskey-auth-...（留空走网页登录）" />
+                <label>Tailscale AuthKey</label>
+                <input type="text" data-prof-key="tsAuthKey" value="${escapeHtml(profile.tsAuthKey || "")}" spellcheck="false" placeholder="tskey-auth-..." />
               </div>
               <div class="param-field">
                 <label>Tailscale 节点主机名</label>
-                <input type="text" data-prof-key="tsHostname" value="${escapeHtml(profile.tsHostname || "")}" spellcheck="false" placeholder="如：sandbox-01" />
+                <input type="text" data-prof-key="tsHostname" value="${escapeHtml(profile.tsHostname || "")}" spellcheck="false" placeholder="sandbox-01" />
               </div>
               <div class="param-field">
-                <label>Python Pip 预装库（空格分隔，自动清华源）</label>
-                <input type="text" data-prof-key="pipPackages" value="${escapeHtml(profile.pipPackages || "")}" spellcheck="false" placeholder="requests httpx rich" />
+                <label>Python Pip 预装库（清华源）</label>
+                <input type="text" data-prof-key="pipPackages" value="${escapeHtml(profile.pipPackages || "")}" spellcheck="false" />
               </div>
               <div class="param-field" style="display:flex;align-items:center;gap:6px;padding-top:20px">
                 <input type="checkbox" id="prof-ts-routes" data-prof-key="tsAcceptRoutes" style="width:16px;height:16px" ${profile.tsAcceptRoutes ? "checked" : ""} />
                 <label for="prof-ts-routes" style="margin:0;cursor:pointer">Tailscale 开启 --accept-routes</label>
               </div>
             </div>
-
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
               <div class="param-field">
-                <label>SSH 授权公钥（勾选 OpenSSH 时管理员+当前用户双写）</label>
+                <label>SSH 授权公钥（管理员+当前用户双写）</label>
                 <textarea rows="3" spellcheck="false" data-prof-key="sshPubKeys">${escapeHtml(profile.sshPubKeys || "")}</textarea>
               </div>
               <div class="param-field">
@@ -492,15 +643,14 @@ export function createAppsView({
                 <textarea rows="3" spellcheck="false" data-prof-key="sshConfig">${escapeHtml(profile.sshConfig || "")}</textarea>
               </div>
             </div>
-
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
               <div class="param-field">
                 <label>全局用户环境变量（每行一条 KEY=VALUE）</label>
                 <textarea rows="2" spellcheck="false" data-prof-key="envVars" placeholder="EDITOR=nvim&#10;HTTP_PROXY=http://127.0.0.1:7890">${escapeHtml(profile.envVars || "")}</textarea>
               </div>
               <div class="param-field">
-                <label>自定义收尾 PowerShell 脚本（全部装完后执行）</label>
-                <textarea rows="2" spellcheck="false" data-prof-key="postScript" placeholder="任意初始化 PowerShell 命令...">${escapeHtml(profile.postScript || "")}</textarea>
+                <label>全局收尾 PowerShell 脚本</label>
+                <textarea rows="2" spellcheck="false" data-prof-key="postScript">${escapeHtml(profile.postScript || "")}</textarea>
               </div>
             </div>
           </div>
@@ -509,16 +659,13 @@ export function createAppsView({
       footerHtml: `
         <div class="deploy-footer">
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:12.5px">
-            <strong>已选 ${chosenItems.length} 项</strong>
-            <span style="color:var(--text-muted)">(${mode === "direct" ? "直链优先" : "Scoop 优先"}：直链 ${directCount} · Scoop ${scoopCount})</span>
-            <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-size:12px">
-              <input type="checkbox" id="dp-auto-launch" ${s.softwareAutoLaunch !== false ? "checked" : ""} /> 装完自动启动 GUI
-            </label>
+            <strong>已勾选 ${chosenItems.length} 项</strong>
+            <span style="color:var(--text-muted)">(${mode === "direct" ? "直链优先" : "Scoop 优先"} · ⚡ ${concurrency} 线程并行${s.agentHealth && s.agentHealth.online ? " · 服务端多线程流式" : " · RunspacePool 并行"})</span>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button type="button" class="btn btn-secondary btn-sm" id="dp-to-term" ${chosenItems.length === 0 ? "disabled" : ""}>↗ 填入终端</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="dp-to-term" ${chosenItems.length === 0 ? "disabled" : ""}>↗ 导出命令到终端</button>
             <button type="button" class="btn btn-primary" id="dp-run-now" ${chosenItems.length === 0 || s.runningTask ? "disabled" : ""}>
-              ${s.runningTask ? "⏳ 终端执行中..." : `▶ 一键安装并自动配置 (${chosenItems.length} 项)`}
+              ${s.runningTask ? "⏳ 部署运行中..." : `▶ 多线程安装、配置并启动 (${chosenItems.length} 项)`}
             </button>
           </div>
         </div>
@@ -547,7 +694,7 @@ export function createAppsView({
       bodyHtml = `
         <div class="surface-card">
           <h3>🚀 应用启动器、进程管理与剪贴板（免系统 Explorer）</h3>
-          <p style="color:var(--text-secondary)">此面板需要连接自有服务端 (<code>${escapeHtml(s.agentBaseUrl)}</code>)；「📥 装机与环境配置」面板则同时兼容自有服务端与 59997 通道。</p>
+          <p style="color:var(--text-secondary)">此面板需要连接自有服务端 (<code>${escapeHtml(s.agentBaseUrl)}</code>)；「📥 装机配置表」则同时支持自有服务端多线程与 59997 通道。</p>
           <button type="button" class="btn btn-primary" id="apps-goto-tm">🚀 前往 59997 面板一键启动自有服务端</button>
         </div>
       `;
@@ -661,7 +808,7 @@ export function createAppsView({
       <div class="apps-layout">
         <div class="apps-subbar">
           <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button type="button" class="cmd-pill ${subTab === "deploy" ? "active" : ""}" data-sub="deploy">📥 装机与环境配置</button>
+            <button type="button" class="cmd-pill ${subTab === "deploy" ? "active" : ""}" data-sub="deploy">📥 装机配置表</button>
             <button type="button" class="cmd-pill ${subTab === "apps" ? "active" : ""}" data-sub="apps">📦 应用启动器</button>
             <button type="button" class="cmd-pill ${subTab === "procs" ? "active" : ""}" data-sub="procs">📊 进程管理</button>
             <button type="button" class="cmd-pill ${subTab === "clipboard" ? "active" : ""}" data-sub="clipboard">📋 剪贴板同步</button>
@@ -673,7 +820,6 @@ export function createAppsView({
       </div>
     `;
 
-    // Sub-tab navigation
     container.querySelectorAll("[data-sub]").forEach((btn) => {
       btn.onclick = () => {
         const next = btn.getAttribute("data-sub");
@@ -685,20 +831,46 @@ export function createAppsView({
 
     const rescan = container.querySelector("#apps-rescan");
     if (rescan) rescan.onclick = () => refreshApps();
-
     const gotoTm = container.querySelector("#apps-goto-tm");
     if (gotoTm) gotoTm.onclick = () => store.setState({ activeNav: "tm" });
 
-    // Deploy tab bindings
     if (subTab === "deploy") {
       const { items, presets } = getMergedSoftwareItems(s);
+      const itemMap = new Map(items.map((x) => [x.id, x]));
+      const visibleItems = swCategoryFilter === "all" ? items : items.filter((x) => (x.category || "其他") === swCategoryFilter);
+
       container.querySelector("#dp-mode-direct").onclick = () => store.setState({ softwareInstallMode: "direct" });
       container.querySelector("#dp-mode-scoop").onclick = () => store.setState({ softwareInstallMode: "scoop" });
+      container.querySelector("#dp-threads").onchange = (e) => store.setState({ softwareConcurrency: Number(e.target.value) || 4 });
       container.querySelector("#dp-mirror").onchange = (e) => store.setState({ softwareMirror: e.target.value });
-      container.querySelector("#dp-add-sw").onclick = () => openCustomSoftwareModal(null);
+      container.querySelector("#dp-add-sw").onclick = () => openSoftwareRowModal(null);
       container.querySelector("#dp-io-btn").onclick = () => openDeployIoModal();
       const restoreBtn = container.querySelector("#dp-restore-hidden");
       if (restoreBtn) restoreBtn.onclick = () => store.restoreHiddenSoftware();
+
+      // Multi-select dropdown trigger & chip remove
+      container.querySelector("#dp-ms-trigger").onclick = (e) => {
+        if (e.target.closest("[data-dp-chip-rm]")) return;
+        dropdownOpen = !dropdownOpen;
+        render();
+      };
+      container.querySelectorAll("[data-dp-chip-rm]").forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          store.toggleSoftwareSelected(btn.getAttribute("data-dp-chip-rm"));
+        };
+      });
+      const ddClose = container.querySelector("#dp-ms-close");
+      if (ddClose) ddClose.onclick = () => { dropdownOpen = false; render(); };
+      const ddSearch = container.querySelector("#dp-ms-search");
+      if (ddSearch) {
+        ddSearch.addEventListener("input", () => {
+          dropdownQuery = ddSearch.value;
+          render();
+          const ni = container.querySelector("#dp-ms-search");
+          if (ni) { ni.focus(); ni.setSelectionRange(ni.value.length, ni.value.length); }
+        });
+      }
 
       container.querySelectorAll("[data-dp-preset]").forEach((btn) => {
         btn.onclick = () => {
@@ -706,40 +878,62 @@ export function createAppsView({
           if (p) store.setState({ selectedSoftwareIds: [...p.items] });
         };
       });
-      container.querySelector("#dp-sel-all").onclick = () => {
-        store.setState({ selectedSoftwareIds: items.map((x) => x.id) });
-      };
-      container.querySelector("#dp-sel-none").onclick = () => {
-        store.setState({ selectedSoftwareIds: [] });
-      };
+      const selAll = container.querySelector("#dp-sel-all");
+      if (selAll) selAll.onclick = () => store.setState({ selectedSoftwareIds: items.map((x) => x.id) });
+      const selNone = container.querySelector("#dp-sel-none");
+      if (selNone) selNone.onclick = () => store.setState({ selectedSoftwareIds: [] });
+
       container.querySelectorAll("[data-sw-cat]").forEach((btn) => {
-        btn.onclick = () => {
-          swCategoryFilter = btn.getAttribute("data-sw-cat");
-          render();
-        };
+        btn.onclick = () => { swCategoryFilter = btn.getAttribute("data-sw-cat"); render(); };
       });
 
-      container.querySelectorAll("[data-sw-toggle]").forEach((card) => {
-        card.onclick = (e) => {
-          if (e.target.closest("button") || e.target.tagName === "INPUT") return;
-          store.toggleSoftwareSelected(card.getAttribute("data-sw-toggle"));
+      const checkAll = container.querySelector("#dp-table-checkall");
+      if (checkAll) {
+        checkAll.onchange = () => {
+          const set = new Set(store.getState().selectedSoftwareIds || []);
+          for (const it of visibleItems) {
+            if (checkAll.checked) set.add(it.id);
+            else set.delete(it.id);
+          }
+          store.setState({ selectedSoftwareIds: Array.from(set) });
         };
-      });
+      }
+
       container.querySelectorAll("[data-sw-cb]").forEach((cb) => {
         cb.onchange = () => store.toggleSoftwareSelected(cb.getAttribute("data-sw-cb"));
       });
-      container.querySelectorAll("[data-sw-edit]").forEach((btn) => {
-        btn.onclick = (e) => {
-          e.stopPropagation();
-          const it = (store.getState().customSoftware || []).find((x) => x.id === btn.getAttribute("data-sw-edit"));
-          if (it) openCustomSoftwareModal(it);
+
+      container.querySelectorAll("[data-sw-launch-cb]").forEach((cb) => {
+        cb.onchange = () => {
+          const id = cb.getAttribute("data-sw-launch-cb");
+          const it = itemMap.get(id);
+          if (!it) return;
+          if (it.isCustom) {
+            store.upsertCustomSoftware({ ...it, autoLaunch: cb.checked });
+          } else {
+            store.saveSoftwareOverride(id, { autoLaunch: cb.checked });
+          }
         };
       });
+
+      container.querySelectorAll("[data-sw-edit]").forEach((btn) => {
+        btn.onclick = () => {
+          const it = itemMap.get(btn.getAttribute("data-sw-edit"));
+          if (it) openSoftwareRowModal(it);
+        };
+      });
+
+      container.querySelectorAll("[data-sw-run-one]").forEach((btn) => {
+        btn.onclick = () => {
+          const it = itemMap.get(btn.getAttribute("data-sw-run-one"));
+          if (it) runSelectedItems([it], store.getState());
+        };
+      });
+
       container.querySelectorAll("[data-sw-del]").forEach((btn) => {
-        btn.onclick = (e) => {
-          e.stopPropagation();
+        btn.onclick = () => {
           store.deleteSoftwareItem(btn.getAttribute("data-sw-del"), btn.getAttribute("data-sw-custom") === "1");
-          showToast("已从装机清单移除");
+          showToast("已移除该软件行");
         };
       });
 
@@ -747,8 +941,6 @@ export function createAppsView({
         profileExpanded = !profileExpanded;
         render();
       };
-
-      // In-place profile inputs (preserves IME focus!)
       container.querySelectorAll("[data-prof-key]").forEach((el) => {
         const sync = () => {
           const k = el.getAttribute("data-prof-key");
@@ -759,13 +951,19 @@ export function createAppsView({
         el.addEventListener("change", sync);
       });
 
-      container.querySelector("#dp-auto-launch").onchange = (e) => {
-        store.setState({ softwareAutoLaunch: e.target.checked });
-      };
-
       container.querySelector("#dp-to-term").onclick = () => {
+        const cur = store.getState();
+        const selSet = new Set(cur.selectedSoftwareIds || []);
+        const chosen = getMergedSoftwareItems(cur).items.filter((x) => selSet.has(x.id));
         try {
-          const { cmd } = compileSelectedDeploy(store.getState(), { includePrelude: true });
+          const cmd = buildSoftwareDeployCommand({
+            items: chosen,
+            mode: cur.softwareInstallMode || "direct",
+            mirror: cur.softwareMirror ?? "https://ghfast.top/",
+            autoLaunch: cur.softwareAutoLaunch !== false,
+            profile: cur.deployProfile || {},
+            includePrelude: true
+          });
           onSendToTerminal({ command: cmd, shell: "ps" });
         } catch (err) {
           showToast(err.message);
@@ -774,20 +972,9 @@ export function createAppsView({
 
       container.querySelector("#dp-run-now").onclick = () => {
         const cur = store.getState();
-        try {
-          const { chosen, cmd } = compileSelectedDeploy(cur, { includePrelude: true });
-          if (cur.backendMode === "taskmanager") {
-            assertCommandExecutable({ title: "批量装机" }, cmd);
-          }
-          onRunCommand({
-            title: `装机与环境配置 (${chosen.length} 项 · ${cur.softwareInstallMode === "scoop" ? "Scoop" : "直链"})`,
-            command: cmd,
-            shell: "ps",
-            timeoutMs: 900000
-          });
-        } catch (err) {
-          showToast("⚠️ " + err.message, 4200);
-        }
+        const selSet = new Set(cur.selectedSoftwareIds || []);
+        const chosen = getMergedSoftwareItems(cur).items.filter((x) => selSet.has(x.id));
+        runSelectedItems(chosen, cur);
       };
     }
 
@@ -814,10 +1001,7 @@ export function createAppsView({
     const pSearch = container.querySelector("#proc-search");
     if (pSearch) {
       pSearch.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") {
-          procFilter = pSearch.value;
-          refreshProcs();
-        }
+        if (e.key === "Enter") { procFilter = pSearch.value; refreshProcs(); }
       });
     }
     container.querySelectorAll("[data-kill-pid]").forEach((btn) => {
@@ -826,10 +1010,7 @@ export function createAppsView({
         if (btn.getAttribute("data-armed") !== "1") {
           btn.setAttribute("data-armed", "1");
           btn.textContent = "确认?";
-          setTimeout(() => {
-            btn.removeAttribute("data-armed");
-            btn.textContent = "⏹ 结束";
-          }, 3000);
+          setTimeout(() => { btn.removeAttribute("data-armed"); btn.textContent = "⏹ 结束"; }, 3000);
           return;
         }
         try {
@@ -860,12 +1041,11 @@ export function createAppsView({
     const cCopy = container.querySelector("#clip-copy-local");
     if (cCopy) {
       cCopy.onclick = async () => {
-        const val = container.querySelector("#clip-area").value;
-        const ok = await copyTextSafe(val);
+        const ok = await copyTextSafe(container.querySelector("#clip-area").value);
         showToast(ok ? "已复制到本机浏览器剪贴板" : "复制失败");
       };
     }
   }
 
-  return { render, refreshApps };
+  return { render, refreshApps, getMergedSoftwareItems };
 }

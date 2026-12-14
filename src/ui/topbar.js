@@ -9,6 +9,7 @@ export function createTopbar({
   onAutoDetectAgent,
   onHotReloadTemplates,
   onForceUpdateApp,
+  onUpgradeOwnServer,
   onRefreshTailscale,
   onConnectTailscalePeer,
   onOpenFirewall,
@@ -352,7 +353,9 @@ export function createTopbar({
             : ""
         }
         <button type="button" class="wbd-top-btn" id="top-btn-hot" title="热更新命令模板 JSON">🔄 模板</button>
-        <button type="button" class="wbd-top-btn" id="top-btn-pull" title="拉取仓库最新版本">⚡ 更新</button>
+        <button type="button" class="wbd-top-btn ${health.online ? "accent" : ""}" id="top-btn-pull" title="${
+          health.online ? "直接通过自有服务端 (:18999) 拉取最新版并自动重启刷新（无需 59997）" : "拉取仓库最新版本"
+        }">${health.online ? "⚡ 更新服务端" : "⚡ 更新"}</button>
       </div>
     `;
 
@@ -417,7 +420,13 @@ export function createTopbar({
 
     container.querySelector("#top-btn-autoprobe").onclick = () => onAutoDetectAgent();
     container.querySelector("#top-btn-hot").onclick = () => onHotReloadTemplates();
-    container.querySelector("#top-btn-pull").onclick = () => onForceUpdateApp();
+    container.querySelector("#top-btn-pull").onclick = () => {
+      if (health.online && typeof onUpgradeOwnServer === "function") {
+        onUpgradeOwnServer();
+      } else {
+        onForceUpdateApp();
+      }
+    };
 
     const gotoTm = alertContainer.querySelector("#strip-goto-tm");
     if (gotoTm) gotoTm.onclick = () => store.setState({ activeNav: "tm" });

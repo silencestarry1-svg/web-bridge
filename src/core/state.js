@@ -61,18 +61,19 @@ const DEFAULT_PERSISTED = {
     "software-batch-deploy",
     "ts-install",
     "sshd-standalone",
-    "app-list",
     "env-reproduce-snapshot"
   ],
   customTemplates: [],
   history: [],
   timeoutMs: 180000,
-  // Unified Software & Auto-Config Deployment state
+  // Unified Software Table & Auto-Config Deployment state
   selectedSoftwareIds: ["lightwan", "qutebrowser", "wezterm", "neovim"],
   softwareInstallMode: "direct", // "direct" | "scoop"
+  softwareConcurrency: 4,
   softwareMirror: "https://ghfast.top/",
   softwareAutoLaunch: true,
   customSoftware: [],
+  softwareOverrides: {}, // per-id overrides for built-in rows (url, silentArgs, scoop, postScript, autoLaunch, launchExe)
   hiddenSoftwareIds: [],
   deployProfile: { ...DEFAULT_DEPLOY_PROFILE },
   // Tailscale linkage saved remote nodes
@@ -97,6 +98,8 @@ export function createStore(initialRuntime = {}) {
             ? parsed.selectedSoftwareIds
             : DEFAULT_PERSISTED.selectedSoftwareIds,
           customSoftware: Array.isArray(parsed.customSoftware) ? parsed.customSoftware : [],
+          softwareOverrides:
+            parsed.softwareOverrides && typeof parsed.softwareOverrides === "object" ? parsed.softwareOverrides : {},
           hiddenSoftwareIds: Array.isArray(parsed.hiddenSoftwareIds) ? parsed.hiddenSoftwareIds : [],
           deployProfile: {
             ...DEFAULT_DEPLOY_PROFILE,
@@ -151,9 +154,11 @@ export function createStore(initialRuntime = {}) {
       timeoutMs: state.timeoutMs,
       selectedSoftwareIds: state.selectedSoftwareIds,
       softwareInstallMode: state.softwareInstallMode,
+      softwareConcurrency: state.softwareConcurrency,
       softwareMirror: state.softwareMirror,
       softwareAutoLaunch: state.softwareAutoLaunch,
       customSoftware: state.customSoftware,
+      softwareOverrides: state.softwareOverrides,
       hiddenSoftwareIds: state.hiddenSoftwareIds,
       deployProfile: state.deployProfile,
       tailscaleNodes: state.tailscaleNodes
@@ -269,8 +274,17 @@ export function createStore(initialRuntime = {}) {
     }
   }
 
+  function saveSoftwareOverride(id, patch) {
+    setState({
+      softwareOverrides: {
+        ...(state.softwareOverrides || {}),
+        [id]: { ...(state.softwareOverrides && state.softwareOverrides[id] ? state.softwareOverrides[id] : {}), ...patch }
+      }
+    });
+  }
+
   function restoreHiddenSoftware() {
-    setState({ hiddenSoftwareIds: [] });
+    setState({ hiddenSoftwareIds: [], softwareOverrides: {} });
   }
 
   function upsertTailscaleNode(node) {
@@ -300,6 +314,7 @@ export function createStore(initialRuntime = {}) {
     updateDeployProfile,
     toggleSoftwareSelected,
     upsertCustomSoftware,
+    saveSoftwareOverride,
     deleteSoftwareItem,
     restoreHiddenSoftware,
     upsertTailscaleNode,

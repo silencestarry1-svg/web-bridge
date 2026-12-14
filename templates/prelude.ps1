@@ -498,10 +498,58 @@ function Apply-SoftwarePostConfig([string]$Id, [object]$Profile, [string]$Instal
     }
 }
 
+function Invoke-ParallelDownloadBatch([object[]]$Tasks, [int]$MaxThreads = 4) {
+    if (-not $Tasks -or $Tasks.Count -le 1) { return }
+    $threads = [math]::Max(1, [math]::Min(6, $MaxThreads))
+    $pool = [RunspaceFactory]::CreateRunspacePool(1, $threads)
+    $pool.Open()
+    $handles = @()
+    $workerCode = {
+        param($Urls, $DestPath, $ExpectedType, $MinBytes)
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $parent = Split-Path -Parent $DestPath
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+        if ((Test-Path -LiteralPath $DestPath -PathType Leaf) -and ((Get-Item -LiteralPath $DestPath).Length -ge $MinBytes)) {
+            return "[reuse] $(Split-Path -Leaf $DestPath)"
+        }
+        $tmp = "$DestPath.part"
+        $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0'
+        foreach ($u in $Urls) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            try { & curl.exe -fsSL --ssl-no-revoke --connect-timeout 12 --max-time 300 --retry 1 -A $ua $u -o $tmp 2>$null } catch {}
+            if ((Test-Path -LiteralPath $tmp -PathType Leaf) -and ((Get-Item -LiteralPath $tmp).Length -ge $MinBytes)) {
+                Move-Item -LiteralPath $tmp -Destination $DestPath -Force
+                $mb = [math]::Round((Get-Item -LiteralPath $DestPath).Length / 1MB, 2)
+                return "[parallel-ok] $(Split-Path -Leaf $DestPath) ($mb MB)"
+            }
+        }
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        return "[parallel-fallback] $(Split-Path -Leaf $DestPath)"
+    }
+    try {
+        foreach ($t in $Tasks) {
+            $ps = [PowerShell]::Create()
+            $ps.RunspacePool = $pool
+            [void]$ps.AddScript($workerCode).AddArgument($t.Urls).AddArgument($t.DestPath).AddArgument($t.ExpectedType).AddArgument($t.MinBytes)
+            $handles += [PSCustomObject]@{ Ps = $ps; Async = $ps.BeginInvoke() }
+        }
+        foreach ($hnd in $handles) {
+            try {
+                $res = $hnd.Ps.EndInvoke($hnd.Async)
+                if ($res) { Write-Output ($res -join "`n") }
+            } catch {} finally { $hnd.Ps.Dispose() }
+        }
+    } finally {
+        $pool.Close()
+        $pool.Dispose()
+    }
+}
+
 function Invoke-SoftwareDeploy([string]$SpecJson) {
     $spec = $SpecJson | ConvertFrom-Json
     $mode = if ($spec.mode) { ([string]$spec.mode).ToLowerInvariant() } else { 'direct' }
     $mirror = if ($null -ne $spec.mirror) { [string]$spec.mirror } else { 'https://ghfast.top/' }
+    $concurrency = if ($spec.concurrency) { [int]$spec.concurrency } else { 4 }
     $autoLaunch = [bool]$spec.autoLaunch
     $profile = $spec.profile
     $items = @($spec.items)
@@ -528,7 +576,7 @@ function Invoke-SoftwareDeploy([string]$SpecJson) {
         }
     }
 
-    # 2. Partition selected items into Scoop vs Direct (openssh/tailscale handled specially when needed)
+    # 2. Partition selected items into Scoop vs Direct (openssh handled via service)
     $scoopItems = @()
     $directItems = @()
     $specialItems = @()
@@ -565,12 +613,31 @@ function Invoke-SoftwareDeploy([string]$SpecJson) {
         }
     }
 
-    # Auto-add temurin25-jdk if ghidra is selected via Scoop and jdk wasn't checked
     if (($scoopItems | Where-Object { $_.id -eq 'ghidra' }) -and -not ($scoopItems | Where-Object { $_.id -eq 'temurin25-jdk' })) {
         if (-not $neededBuckets.Contains('java')) { $neededBuckets.Add('java') }
     }
 
-    # 3. Batch Scoop installation (one fast pass!)
+    # 3. Parallel prefetch ALL Direct installers simultaneously via RunspacePool!
+    if ($directItems.Count -gt 1 -and $concurrency -gt 1) {
+        $dlTasks = @()
+        foreach ($it in $directItems) {
+            if (Resolve-KnownApp ([string]$it.id)) { continue }
+            $dirSpec = $it.direct
+            $destFile = if ($dirSpec.destFile) { [string]$dirSpec.destFile } else { "$($it.id)-setup.bin" }
+            $dlTasks += [PSCustomObject]@{
+                Urls         = (Expand-GitHubMirrorUrls ([string]$dirSpec.url) $mirror)
+                DestPath     = (Join-Path $d $destFile)
+                ExpectedType = if ($dirSpec.type) { ([string]$dirSpec.type).ToUpperInvariant() } else { 'ANY' }
+                MinBytes     = if ($dirSpec.minBytes) { [long]$dirSpec.minBytes } else { 102400 }
+            }
+        }
+        if ($dlTasks.Count -gt 1) {
+            Write-Output ("=== [Parallel Download] prefetching " + $dlTasks.Count + " package(s) with " + $concurrency + " threads ===")
+            Invoke-ParallelDownloadBatch -Tasks $dlTasks -MaxThreads $concurrency
+        }
+    }
+
+    # 4. Batch Scoop installation
     if ($scoopItems.Count -gt 0) {
         Write-Output ("=== [Scoop] installing " + $scoopItems.Count + " package(s) ===")
         $scoopPs1 = Ensure-ScoopBucketsReady -BucketNames $neededBuckets.ToArray() -PreferredMirror $mirror
@@ -586,18 +653,23 @@ function Invoke-SoftwareDeploy([string]$SpecJson) {
         & $scoopPs1 install --no-update-scoop @($pkgs.ToArray()) 2>&1 | Out-String | Write-Output
         $ErrorActionPreference = $prevEap
         foreach ($it in $scoopItems) {
-            Apply-SoftwarePostConfig -Id ([string]$it.id) -Profile $profile -CustomScript ([string]$it.postScript) -AutoLaunch $autoLaunch
+            $wantLaunch = if ($null -ne $it.autoLaunch) { [bool]$it.autoLaunch } else { $autoLaunch }
+            Apply-SoftwarePostConfig -Id ([string]$it.id) -Profile $profile -CustomScript ([string]$it.postScript) -AutoLaunch $wantLaunch
+            if ($wantLaunch -and $it.launchExe -and (Test-Path -LiteralPath ([string]$it.launchExe))) {
+                Start-GuiOrLauncher -FilePath ([string]$it.launchExe) | Out-Null
+            }
         }
     }
 
-    # 4. Direct downloads & installations
+    # 5. Direct install, configure & launch
     foreach ($it in $directItems) {
         $id = [string]$it.id
         $dirSpec = $it.direct
+        $wantLaunch = if ($null -ne $it.autoLaunch) { [bool]$it.autoLaunch } else { $autoLaunch }
         $existing = Resolve-KnownApp $id
         if ($existing) {
             Write-Output "[skip-install] $id already present: $existing"
-            Apply-SoftwarePostConfig -Id $id -Profile $profile -InstalledPath $existing -CustomScript ([string]$it.postScript) -AutoLaunch $autoLaunch
+            Apply-SoftwarePostConfig -Id $id -Profile $profile -InstalledPath $existing -CustomScript ([string]$it.postScript) -AutoLaunch $wantLaunch
             continue
         }
         Write-Output "=== [Direct] installing $id ==="
@@ -616,7 +688,7 @@ function Invoke-SoftwareDeploy([string]$SpecJson) {
             $instPath = if ($foundExe) { $foundExe.FullName } else { $exDir }
             if ($foundExe) { Add-SandboxUserPath @($foundExe.DirectoryName) }
             Write-Output "[ok] extracted $id -> $exDir"
-            Apply-SoftwarePostConfig -Id $id -Profile $profile -InstalledPath $instPath -CustomScript ([string]$it.postScript) -AutoLaunch $autoLaunch
+            Apply-SoftwarePostConfig -Id $id -Profile $profile -InstalledPath $instPath -CustomScript ([string]$it.postScript) -AutoLaunch $wantLaunch
         } elseif ($expType -eq 'MSI') {
             $sArgs = if ($dirSpec.silentArgs) { ([string]$dirSpec.silentArgs -split '\s+') } else { @('/qn', '/norestart') }
             $msiArgs = @('/i', $dlPath) + $sArgs
@@ -629,7 +701,7 @@ function Invoke-SoftwareDeploy([string]$SpecJson) {
             }
             $instPath = Resolve-KnownApp $id
             Write-Output "[ok] msi installed $id ($instPath)"
-            Apply-SoftwarePostConfig -Id $id -Profile $profile -InstalledPath ([string]$instPath) -CustomScript ([string]$it.postScript) -AutoLaunch $autoLaunch
+            Apply-SoftwarePostConfig -Id $id -Profile $profile -InstalledPath ([string]$instPath) -CustomScript ([string]$it.postScript) -AutoLaunch $wantLaunch
         } else {
             $sArgsStr = if ($dirSpec.silentArgs) { ([string]$dirSpec.silentArgs).Trim() } else { '' }
             if ($sArgsStr) {
@@ -639,21 +711,24 @@ function Invoke-SoftwareDeploy([string]$SpecJson) {
             }
             $instPath = Resolve-KnownApp $id
             Write-Output "[ok] exe installed $id ($instPath)"
-            Apply-SoftwarePostConfig -Id $id -Profile $profile -InstalledPath ([string]$instPath) -CustomScript ([string]$it.postScript) -AutoLaunch $autoLaunch
+            Apply-SoftwarePostConfig -Id $id -Profile $profile -InstalledPath ([string]$instPath) -CustomScript ([string]$it.postScript) -AutoLaunch $wantLaunch
+        }
+        if ($wantLaunch -and $it.launchExe -and (Test-Path -LiteralPath ([string]$it.launchExe))) {
+            Start-GuiOrLauncher -FilePath ([string]$it.launchExe) | Out-Null
         }
     }
 
-    # 5. System service items (e.g., OpenSSH)
+    # 6. System service items (OpenSSH)
     foreach ($it in $specialItems) {
         Write-Output ("=== [Service] configuring " + $it.id + " ===")
-        Apply-SoftwarePostConfig -Id ([string]$it.id) -Profile $profile -CustomScript ([string]$it.postScript) -AutoLaunch $autoLaunch
+        Apply-SoftwarePostConfig -Id ([string]$it.id) -Profile $profile -CustomScript ([string]$it.postScript) -AutoLaunch $false
     }
 
-    # 6. Global custom post-deploy script
+    # 7. Global custom post-deploy script
     if ($profile -and $profile.postScript -and ([string]$profile.postScript).Trim()) {
         Write-Output '=== [Post-Deploy] running custom script ==='
         Invoke-Expression ([string]$profile.postScript)
     }
 
-    Write-Output ('=== Deploy complete (' + $items.Count + ' item(s), mode=' + $mode + ') ===')
+    Write-Output ('=== Deploy complete (' + $items.Count + ' item(s), mode=' + $mode + ', threads=' + $concurrency + ') ===')
 }

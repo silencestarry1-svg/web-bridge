@@ -1,12 +1,21 @@
-# Web Bridge v3 · 前后端分离的 Web 桌面与常驻终端
+# Web Bridge v4 · 多级火箭架构的轻量本地 WebOS 与常驻终端
 
-专为**云机沙箱、MuMu 模拟器及任意 Windows 主机**设计的轻量级 **Web 桌面 + 常驻流式终端**。
-
-v3.0.0 彻底重构为**前后端分离架构**：不再强绑定机器内置的 `59997` TaskManager 接口，而是提供零依赖的**自有服务端 (`server/wb_server.py`, 默认 `:18999`)**——可通过 `59997` **一键部署启动**，也可在任意机器**手动运行后接入**；同时保留独立的 `59997` 交互与救援窗口。
+专为**云机沙箱、MuMu 模拟器、Tailscale 多机及任意 Windows 主机**设计的**多级火箭渐进式 WebOS**：只需一个浏览器访问在线前端，即可逐级点火部署本地内核、托管常驻服务与热插拔后端插件，最终完全切换为离线可用的本地 Web 操作系统。
 
 ---
 
-## 一、v3.0.0 核心升级
+## 一、v4.0.0 多级火箭架构 (Stage 0 → Stage 3)
+
+| 阶段 | 定位 | 职责与能力 |
+| --- | --- | --- |
+| **Stage 0 · 浏览器助推壳** | 单浏览器零安装入口 | 保留完整前端 UI、命令模板与 `59997` 救援通道；无需本地部署即可点火启动 Stage 1 |
+| **Stage 1 · 迷你引导器** | `server/start-server.ps1` | 纯 ASCII、零依赖；发现 Python 3、并行拉取内核文件、通过 WMI 彻底脱离 59997 进程树启动并放行防火墙 |
+| **Stage 2 · 本地 WebOS 内核** | `server/wb_server.py` + `server/webos_runtime.py` | 后端接管核心职责：同源静态托管、**三端配置自动同步** (`~/.web-bridge/workspace-state.json`)、**关网页不中断的后台任务引擎** (`/api/jobs`)、**多线程装机引擎** (`/api/deploy/run`)、实时系统监控、免 Explorer 文件管理/代码编辑器、`:18999` 自更新 (`/api/server/upgrade`) |
+| **Stage 3 · 可扩展本地运行时** | `server/plugins/*.py` + `/api/services` | 托管任意本地常驻服务（Python/Node/静态文件服）与**热插拔 Python 后端插件**（浏览器内置编辑器写插件、点热重载即生效，内置 `/api/ext/ports` 端口巡检） |
+
+---
+
+## 二、核心能力一览
 
 1. **前后端分离 · 通用自有服务端 (`server/wb_server.py`, 零第三方依赖, Python 3.7+)**
    - **同源托管前端 + 完整桌面 API**：启动后直接作为 Web 服务器对外提供前端页面与全套 REST / SSE 接口，支持可选 `X-WB-Token` 认证（适合 Tailscale 远程接入）。
@@ -76,6 +85,10 @@ v3.0.0 彻底重构为**前后端分离架构**：不再强绑定机器内置的
 | 进程 | `GET /api/processes` / `POST /api/processes/kill` | 实时进程过滤列表与结束进程 |
 | 剪贴板 | `GET /api/clipboard` / `POST /api/clipboard` | 主机系统剪贴板读写 |
 | Tailscale | `GET /api/tailscale/status` / `POST /api/tailscale/firewall` | 读取本机 Tailscale IP 与对端节点、一键放行 Web Bridge 端口防火墙 |
+| 状态同步 | `GET /api/state` / `POST /api/state` | 服务端持久化 `~/.web-bridge/workspace-state.json`（PC / MuMu / Tailscale 三端共享配置） |
+| 后台任务 | `GET /api/jobs` `/stream` / `POST /api/jobs/run` `/kill` `/clear` | 关网页不中断的持久化后台任务与 SSE 日志随时重连 |
+| 系统监控 | `GET /api/system/metrics` | 实时内存、磁盘、CPU 核数、运行时长与多级火箭阶段状态 |
+| Stage 3 | `GET/POST /api/services/*` & `/api/plugins/*` & `/api/ext/*` | 本地常驻服务托管与热插拔 Python 插件动态路由 |
 | 兼容 | `POST /v1/taskmanager/exec` | 向下兼容原 59997 JSON 响应格式 |
 
 ---

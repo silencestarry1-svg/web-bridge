@@ -3,10 +3,10 @@
   "templates": [
     {
       "id": "run-check-health",
-      "title": "Check · 运行组件脚本",
-      "subtitle": "切入组件目录执行 checkHealth.ps1 / install.ps1 / uninstall.ps1，唯一需要填路径的命令",
+      "title": "Check · 组件脚本 (uninstall → install → check)",
+      "subtitle": "切入组件目录按默认顺序执行 uninstall → install → checkHealth，也可单选其中任意一步",
       "api": "ps-exec",
-      "tags": ["Check", "切目录"],
+      "tags": ["Check", "切目录", "一键全序"],
       "params": [
         {
           "key": "bundleDir",
@@ -17,17 +17,18 @@
         },
         {
           "key": "scriptAction",
-          "label": "脚本",
+          "label": "执行顺序 / 脚本",
           "type": "select",
-          "default": "checkHealth.ps1",
+          "default": "uninstall-install-check",
           "options": [
-            { "label": "checkHealth.ps1", "value": "checkHealth.ps1" },
-            { "label": "install.ps1", "value": "install.ps1" },
-            { "label": "uninstall.ps1", "value": "uninstall.ps1" }
+            { "label": "🚀 默认顺序全跑：uninstall → install → checkHealth", "value": "uninstall-install-check" },
+            { "label": "1. uninstall.ps1（卸载）", "value": "uninstall.ps1" },
+            { "label": "2. install.ps1（安装）", "value": "install.ps1" },
+            { "label": "3. checkHealth.ps1（健康检查）", "value": "checkHealth.ps1" }
           ]
         }
       ],
-      "command": "$d={{ps:bundleDir}};$s={{ps:scriptAction}};if(!(Test-Path -LiteralPath $d)){throw ('dir not found: '+$d)};Push-Location -LiteralPath $d;try{& powershell -NoProfile -ExecutionPolicy Bypass -File $s 2>&1|Out-String}finally{Pop-Location}"
+      "command": "$d={{ps:bundleDir}};$s={{ps:scriptAction}};if(!(Test-Path -LiteralPath $d)){throw ('dir not found: '+$d)};Push-Location -LiteralPath $d;try{$steps=if($s -eq 'uninstall-install-check'){@('uninstall.ps1','install.ps1','checkHealth.ps1')}else{@($s)};foreach($f in $steps){Write-Output ('=== ['+$f+'] ===');if(Test-Path -LiteralPath $f){& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f 2>&1|Out-String|Write-Output}else{Write-Output ('[skip] missing: '+$f)}}}finally{Pop-Location}"
     },
     {
       "id": "wb-install",

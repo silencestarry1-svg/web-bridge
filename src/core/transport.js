@@ -245,6 +245,111 @@ export async function upgradeAgentServer(baseUrl, token = "", { repoBaseUrl = ""
   });
 }
 
+export async function fetchServerState(baseUrl, token = "") {
+  return agentGet(baseUrl, token, "/api/state");
+}
+
+export async function saveServerState(baseUrl, token = "", statePatch = {}, replace = false) {
+  return agentPost(baseUrl, token, "/api/state", { state: statePatch, replace });
+}
+
+export function attachAgentJobStream({ baseUrl, token = "", jobId, title = "后台任务", onChunk }) {
+  const base = normalizeBaseUrl(baseUrl);
+  const url = `${base}/api/jobs/stream?id=${encodeURIComponent(jobId)}`;
+  const startedAt = performance.now();
+  const timestamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+
+  const fetchPromise = fetch(url, {
+    method: "GET",
+    mode: "cors",
+    cache: "no-store",
+    headers: buildAgentHeaders(token)
+  });
+
+  return {
+    taskId: jobId,
+    promise: (async () => {
+      let fullOutput = "";
+      let exitCode = null;
+      let ok = false;
+      try {
+        const res = await fetchPromise;
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (res.body && typeof res.body.getReader === "function") {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder("utf-8");
+          let buffer = "";
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let idx;
+            while ((idx = buffer.indexOf("\n\n")) !== -1) {
+              const raw = buffer.slice(0, idx);
+              buffer = buffer.slice(idx + 2);
+              let evt = "message";
+              let dataStr = "";
+              for (const line of raw.split(/\r?\n/)) {
+                if (line.startsWith("event:")) evt = line.slice(6).trim();
+                else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+              }
+              if (!dataStr) continue;
+              let payload;
+              try { payload = JSON.parse(dataStr); } catch (_) { continue; }
+              if (evt === "chunk" && payload.text) {
+                fullOutput += payload.text;
+                if (typeof onChunk === "function") onChunk(payload.text, fullOutput);
+              } else if (evt === "done") {
+                exitCode = payload.exitCode;
+                ok = Boolean(payload.ok);
+              }
+            }
+          }
+        }
+        return {
+          id: jobId,
+          backend: "agent",
+          ok: ok || exitCode === 0,
+          httpStatus: 200,
+          exitCode,
+          durationMs: Math.round(performance.now() - startedAt),
+          timestamp,
+          title: `后台任务 · ${title}`,
+          apiLabel: "WebOS · Job",
+          baseUrl: base,
+          cwd: "",
+          command: `[attach job ${jobId}]`,
+          outputText: fullOutput,
+          rawText: fullOutput,
+          rawJson: null,
+          isJson: false,
+          diagnostics: null
+        };
+      } catch (err) {
+        return {
+          id: jobId,
+          backend: "agent",
+          ok: false,
+          httpStatus: 0,
+          exitCode: null,
+          durationMs: Math.round(performance.now() - startedAt),
+          timestamp,
+          title: `后台任务 · ${title}`,
+          apiLabel: "WebOS · Job",
+          baseUrl: base,
+          cwd: "",
+          command: `[attach job ${jobId}]`,
+          outputText: `${err.name || "Error"}: ${err.message}`,
+          rawText: "",
+          rawJson: null,
+          isJson: false,
+          diagnostics: null
+        };
+      }
+    })()
+  };
+}
+
 export async function killAgentTask(baseUrl, token, taskId) {
   try {
     return await agentPost(baseUrl, token, "/api/exec/kill", { taskId });

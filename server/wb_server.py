@@ -41,7 +41,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "3.3.0"
+SERVER_VERSION = "4.0.0"
 STARTED_AT = time.time()
 
 # Active running processes/tasks keyed by task_id -> {proc, cancel, procs, cwd, started_at}
@@ -52,6 +52,33 @@ MSI_INSTALL_LOCK = threading.Lock()
 # Optional bearer token (disabled by default for local loopback/emulator frictionless use)
 AUTH_TOKEN = ""
 STATIC_ROOT = Path(__file__).resolve().parent.parent
+
+# Stage 2/3 WebOS Runtime managers (initialized in init_webos_runtime)
+STATE_STORE = None
+JOB_MANAGER = None
+SERVICE_MANAGER = None
+PLUGIN_MANAGER = None
+WEBOS_RUNTIME_MOD = None
+
+
+def init_webos_runtime():
+    global STATE_STORE, JOB_MANAGER, SERVICE_MANAGER, PLUGIN_MANAGER, WEBOS_RUNTIME_MOD
+    srv_dir = str(Path(__file__).resolve().parent)
+    if srv_dir not in sys.path:
+        sys.path.insert(0, srv_dir)
+    try:
+        import webos_runtime as wr
+        WEBOS_RUNTIME_MOD = wr
+        data_dir = wr.get_data_dir(get_sandbox_user_home())
+        STATE_STORE = wr.WorkspaceStateStore(data_dir)
+        JOB_MANAGER = wr.PersistentJobManager(data_dir)
+        SERVICE_MANAGER = wr.ManagedServiceManager(data_dir, get_process_env)
+        PLUGIN_MANAGER = wr.PluginManager(STATIC_ROOT / "server" / "plugins", data_dir / "plugins")
+    except Exception as exc:
+        try:
+            sys.stderr.write(f"[wb-server] webos_runtime unavailable: {exc}\n")
+        except Exception:
+            pass
 
 
 def get_sandbox_user_home() -> Path:
@@ -852,6 +879,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {
                 "ok": True,
                 "version": SERVER_VERSION,
+                "webos": bool(WEBOS_RUNTIME_MOD),
                 "hostname": platform.node(),
                 "username": os.environ.get("USERNAME") or os.environ.get("USER") or "",
                 "home": str(home),
@@ -993,6 +1021,98 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/clipboard":
             self._send_json(200, {"ok": True, "text": read_host_clipboard()})
             return
+
+        # ── Stage 2/3 WebOS Runtime GET Endpoints ──
+        if path == "/api/state" and STATE_STORE:
+            self._send_json(200, STATE_STORE.get())
+            return
+
+        if path == "/api/system/metrics" and WEBOS_RUNTIME_MOD:
+            self._send_json(
+                200,
+                WEBOS_RUNTIME_MOD.get_system_metrics(
+                    list_windows_drives,
+                    JOB_MANAGER,
+                    SERVICE_MANAGER,
+                    PLUGIN_MANAGER,
+                    self.server.server_port,
+                    SERVER_VERSION,
+                ),
+            )
+            return
+
+        if path == "/api/jobs" and JOB_MANAGER:
+            self._send_json(200, {"ok": True, "jobs": JOB_MANAGER.list_jobs()})
+            return
+
+        if path == "/api/jobs/stream" and JOB_MANAGER:
+            job_id = (qs.get("id") or [""])[0]
+            job = JOB_MANAGER.get_job(job_id)
+            if not job:
+                self._send_json(404, {"ok": False, "error": f"Job not found: {job_id}"})
+                return
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            def emit_job(evt: str, obj: dict):
+                raw = f"event: {evt}\ndata: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
+                self.wfile.write(f"{len(raw):x}\r\n".encode("ascii") + raw + b"\r\n")
+                self.wfile.flush()
+
+            sub_q = queue.Queue()
+            with job.lock:
+                snapshot = "".join(job.chunks)
+                already_done = job.status != "running"
+                done_code = job.exit_code
+                if not already_done:
+                    job.subscribers.add(sub_q)
+            try:
+                emit_job("start", {"jobId": job.id, "title": job.title, "status": job.status})
+                if snapshot:
+                    emit_job("chunk", {"text": snapshot})
+                if already_done:
+                    emit_job("done", {"jobId": job.id, "exitCode": done_code, "ok": done_code == 0})
+                else:
+                    while True:
+                        try:
+                            kind, payload = sub_q.get(timeout=15)
+                        except queue.Empty:
+                            if job.status != "running":
+                                emit_job("done", {"jobId": job.id, "exitCode": job.exit_code, "ok": job.exit_code == 0})
+                                break
+                            continue
+                        if kind == "chunk":
+                            emit_job("chunk", {"text": payload})
+                        elif kind == "done":
+                            emit_job("done", {"jobId": job.id, "exitCode": payload, "ok": payload == 0})
+                            break
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                with job.lock:
+                    job.subscribers.discard(sub_q)
+            return
+
+        if path == "/api/services" and SERVICE_MANAGER:
+            self._send_json(200, {"ok": True, "services": SERVICE_MANAGER.list_services()})
+            return
+
+        if path == "/api/plugins" and PLUGIN_MANAGER:
+            self._send_json(200, {"ok": True, "plugins": PLUGIN_MANAGER.list_plugins(), "userPluginsDir": str(PLUGIN_MANAGER.user_dir)})
+            return
+
+        if path.startswith("/api/ext/") and PLUGIN_MANAGER:
+            ctx = {"home": str(get_sandbox_user_home()), "staticRoot": str(STATIC_ROOT), "port": self.server.server_port}
+            res = PLUGIN_MANAGER.dispatch_get(path, qs, ctx)
+            if res is not None:
+                self._send_json(200 if res.get("ok", True) else 500, res)
+                return
 
         self._send_json(404, {"ok": False, "error": f"Unknown GET endpoint: {path}"})
 
@@ -1661,6 +1781,74 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True})
             return
 
+        # ── Stage 2/3 WebOS Runtime POST Endpoints ──
+        if path == "/api/state" and STATE_STORE:
+            patch = body.get("state") if isinstance(body.get("state"), dict) else body
+            res = STATE_STORE.save(patch, replace=bool(body.get("replace", False)))
+            self._send_json(200, res)
+            return
+
+        if path == "/api/jobs/run" and JOB_MANAGER:
+            cmd = str(body.get("command") or "")
+            if not cmd.strip():
+                self._send_json(400, {"ok": False, "error": "Empty command"})
+                return
+            cwd = str(body.get("cwd") or "")
+            work_dir = cwd if (cwd and os.path.isdir(cwd)) else str(get_sandbox_user_home())
+            job = JOB_MANAGER.start_job(
+                title=str(body.get("title") or "后台持久化任务"),
+                command=cmd,
+                shell=str(body.get("shell") or "ps"),
+                cwd=work_dir,
+                env=get_process_env(),
+                build_cmd_fn=build_shell_command,
+                decode_fn=decode_console_line,
+            )
+            self._send_json(200, {"ok": True, "job": job.summary()})
+            return
+
+        if path == "/api/jobs/kill" and JOB_MANAGER:
+            killed = JOB_MANAGER.kill_job(str(body.get("id") or body.get("jobId") or ""))
+            self._send_json(200, {"ok": True, "killed": killed})
+            return
+
+        if path == "/api/jobs/clear" and JOB_MANAGER:
+            removed = JOB_MANAGER.clear_finished()
+            self._send_json(200, {"ok": True, "removed": removed})
+            return
+
+        if path == "/api/services/start" and SERVICE_MANAGER:
+            svc = SERVICE_MANAGER.start_service(body, str(get_sandbox_user_home()))
+            self._send_json(200, {"ok": True, "service": svc})
+            return
+
+        if path == "/api/services/stop" and SERVICE_MANAGER:
+            stopped = SERVICE_MANAGER.stop_service(str(body.get("id") or ""))
+            self._send_json(200, {"ok": True, "stopped": stopped})
+            return
+
+        if path == "/api/services/delete" and SERVICE_MANAGER:
+            deleted = SERVICE_MANAGER.delete_service(str(body.get("id") or ""))
+            self._send_json(200, {"ok": True, "deleted": deleted})
+            return
+
+        if path == "/api/plugins/reload" and PLUGIN_MANAGER:
+            plugins = PLUGIN_MANAGER.reload()
+            self._send_json(200, {"ok": True, "plugins": plugins})
+            return
+
+        if path == "/api/plugins/create" and PLUGIN_MANAGER:
+            res = PLUGIN_MANAGER.create_scaffold(str(body.get("name") or "custom_ext"))
+            self._send_json(200, res)
+            return
+
+        if path.startswith("/api/ext/") and PLUGIN_MANAGER:
+            ctx = {"home": str(get_sandbox_user_home()), "staticRoot": str(STATIC_ROOT), "port": self.server.server_port}
+            res = PLUGIN_MANAGER.dispatch_post(path, body, ctx)
+            if res is not None:
+                self._send_json(200 if res.get("ok", True) else 500, res)
+                return
+
         self._send_json(404, {"ok": False, "error": f"Unknown POST endpoint: {path}"})
 
 
@@ -1712,6 +1900,7 @@ def main():
     if args.root:
         STATIC_ROOT = Path(args.root).resolve()
 
+    init_webos_runtime()
     server = ThreadingHTTPServer((args.host, args.port), BridgeHandler)
     try:
         print(

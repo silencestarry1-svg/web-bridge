@@ -1,5 +1,5 @@
 {
-  "version": "3.3.0",
+  "version": "4.0.0",
   "updatedAt": "2026-12-14",
   "prelude": "./prelude.ps1",
   "groups": [
@@ -7,21 +7,21 @@
       "id": "sandbox-quick",
       "name": "沙箱高频速启",
       "icon": "🚀",
-      "description": "Check 组件脚本（带 path）、写入 wb 命令、装终端、开 Outlook、剪贴板互通",
+      "description": "Check 组件全序脚本 (uninstall→install→check)、一键写入 wb、装终端、开 Outlook、剪贴板",
       "file": "./sandbox-quick.json"
     },
     {
       "id": "tailscale",
       "name": "Tailscale 组网",
       "icon": "🌐",
-      "description": "安装启动、入网、状态/节点/IP、ping 排障、serve 反代、出口节点、断开与卸载",
+      "description": "一键装服入网、状态/IP/节点/远程入口一览、Serve 端口反代管理、网络排障与卸载",
       "file": "./tailscale.json"
     },
     {
       "id": "ssh-setup",
       "name": "SSHD 远程登录",
       "icon": "🔐",
-      "description": "OpenSSH (sshd) 服务注册与公钥授权、~/.ssh/config 写入与查看、状态检查、密钥生成",
+      "description": "一键部署 sshd + 自动双写授权公钥、独立公钥更新、~/.ssh/config 管理、状态巡检与密钥生成",
       "file": "./ssh-setup.json"
     },
     {

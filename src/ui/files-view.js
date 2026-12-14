@@ -481,5 +481,5 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
     });
   }
 
-  return { render, loadDir, resetLoaded: () => { loadedOnce = false; } };
+  return { render, loadDir, openFileForEdit, resetLoaded: () => { loadedOnce = false; } };
 }

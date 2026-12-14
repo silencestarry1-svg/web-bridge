@@ -6,6 +6,9 @@ import {
   fetchTailscaleStatus,
   openAgentFirewall,
   upgradeAgentServer,
+  fetchServerState,
+  saveServerState,
+  attachAgentJobStream,
   killAgentTask,
   executeAgentStreamSyncStart,
   executeAgentDeployStreamSyncStart,
@@ -19,6 +22,7 @@ import {
 } from "./core/template-engine.js";
 import { showToast } from "./ui/dom.js";
 import { createTopbar } from "./ui/topbar.js";
+import { createWebOsView } from "./ui/webos-view.js";
 import { createCommandView } from "./ui/command-view.js";
 import { createFilesView } from "./ui/files-view.js";
 import { createAppsView } from "./ui/apps-view.js";
@@ -26,10 +30,26 @@ import { createTmBootstrapView, buildBootstrapCommand } from "./ui/tm-bootstrap-
 import { createTerminalDock } from "./ui/terminal-dock.js";
 
 const NAV_ITEMS = [
+  { id: "webos", icon: "🖥️", label: "系统" },
   { id: "commands", icon: "⚡", label: "命令" },
   { id: "files", icon: "📁", label: "文件" },
   { id: "apps", icon: "🚀", label: "应用" },
   { id: "tm", icon: "🔧", label: "59997" }
+];
+
+const SYNCABLE_STATE_KEYS = [
+  "favorites",
+  "customTemplates",
+  "selectedSoftwareIds",
+  "softwareInstallMode",
+  "softwareConcurrency",
+  "softwareMirror",
+  "softwareAutoLaunch",
+  "customSoftware",
+  "softwareOverrides",
+  "hiddenSoftwareIds",
+  "deployProfile",
+  "tailscaleNodes"
 ];
 
 async function bootstrapApp() {
@@ -101,6 +121,7 @@ async function bootstrapApp() {
       <div class="wbd-body">
         <nav class="wbd-rail" id="wbd-rail"></nav>
         <main class="wbd-workspace" id="wbd-workspace">
+          <div id="pane-webos" style="height:100%;display:none"></div>
           <div id="pane-commands" style="height:100%"></div>
           <div id="pane-files" style="height:100%;display:none"></div>
           <div id="pane-apps" style="height:100%;display:none"></div>
@@ -122,6 +143,7 @@ async function bootstrapApp() {
   const mobTermBtn = appEl.querySelector("#mob-btn-term");
 
   const paneMap = {
+    webos: appEl.querySelector("#pane-webos"),
     commands: appEl.querySelector("#pane-commands"),
     files: appEl.querySelector("#pane-files"),
     apps: appEl.querySelector("#pane-apps"),
@@ -162,9 +184,110 @@ async function bootstrapApp() {
   // ── Core Actions ────────────────────────────────────────────────────────
 
   let terminalDock;
+  let webosView;
   let filesView;
   let appsView;
   let commandView;
+  let stateSyncTimer = null;
+  let lastSyncedJson = "";
+  let applyingRemoteState = false;
+
+  function extractSyncableState(s) {
+    const out = {};
+    for (const k of SYNCABLE_STATE_KEYS) {
+      if (s[k] !== undefined) out[k] = s[k];
+    }
+    return out;
+  }
+
+  async function pullOrSeedServerState({ toast = false } = {}) {
+    const s = store.getState();
+    if (!s.agentHealth || !s.agentHealth.online) return;
+    try {
+      const res = await fetchServerState(s.agentBaseUrl, s.agentToken);
+      if (res && res.ok && res.state && Object.keys(res.state).length > 0) {
+        const patch = {};
+        for (const k of SYNCABLE_STATE_KEYS) {
+          if (res.state[k] !== undefined) {
+            patch[k] =
+              k === "deployProfile"
+                ? { ...s.deployProfile, ...res.state[k] }
+                : res.state[k];
+          }
+        }
+        applyingRemoteState = true;
+        store.setState(patch);
+        lastSyncedJson = JSON.stringify(extractSyncableState(store.getState()));
+        applyingRemoteState = false;
+        if (toast) showToast("☁️ 已从本地 WebOS 内核拉取三端同步配置");
+      } else {
+        const snap = extractSyncableState(s);
+        await saveServerState(s.agentBaseUrl, s.agentToken, snap, false);
+        lastSyncedJson = JSON.stringify(snap);
+        if (toast) showToast("☁️ 已将当前配置保存至服务端三端共享库");
+      }
+    } catch (_) {}
+  }
+
+  function schedulePushServerState() {
+    if (applyingRemoteState) return;
+    const s = store.getState();
+    if (!s.agentHealth || !s.agentHealth.online) return;
+    const snap = extractSyncableState(s);
+    const json = JSON.stringify(snap);
+    if (json === lastSyncedJson) return;
+    clearTimeout(stateSyncTimer);
+    stateSyncTimer = setTimeout(async () => {
+      try {
+        const cur = store.getState();
+        if (!cur.agentHealth || !cur.agentHealth.online) return;
+        const latestSnap = extractSyncableState(cur);
+        await saveServerState(cur.agentBaseUrl, cur.agentToken, latestSnap, false);
+        lastSyncedJson = JSON.stringify(latestSnap);
+      } catch (_) {}
+    }, 900);
+  }
+
+  function attachJobToTerminal(jobId, title) {
+    const state = store.getState();
+    if (state.runningTask) {
+      showToast("当前终端正在流式输出另一任务，请先等待或中止");
+      return;
+    }
+    const headerPrefix = `$ [WebOS 后台任务] ${title} (${jobId})\n${"─".repeat(44)}\n`;
+    const started = attachAgentJobStream({
+      baseUrl: state.agentBaseUrl,
+      token: state.agentToken,
+      jobId,
+      title,
+      onChunk: (_c, fullText) => {
+        const cur = store.getState().runningTask;
+        if (cur && cur.taskId === jobId) {
+          cur.liveText = headerPrefix + fullText;
+          if (terminalDock) terminalDock.updateLiveOutput(cur.liveText);
+        }
+      }
+    });
+    store.setState(
+      {
+        runningTask: {
+          taskId: jobId,
+          title: `后台任务 · ${title}`,
+          backend: "agent",
+          startedAt: Date.now(),
+          liveText: headerPrefix + "⏳ 正在接入实时日志流...\n"
+        },
+        mobilePane: window.innerWidth <= 960 ? "terminal" : state.mobilePane
+      },
+      { persist: false, notify: true }
+    );
+    if (terminalDock) terminalDock.showOutputTab();
+    started.promise.then((res) => {
+      store.setState({ runningTask: null }, { persist: false, notify: false });
+      store.addHistoryEntry(res);
+      if (webosView) webosView.refreshAll({ silent: true });
+    });
+  }
 
   async function refreshTailscaleStatus({ notify = true } = {}) {
     const s = store.getState();
@@ -193,7 +316,9 @@ async function bootstrapApp() {
     }
     if (health.online) {
       if (filesView) filesView.resetLoaded();
+      if (webosView) webosView.resetLoaded();
       refreshTailscaleStatus({ notify: true });
+      pullOrSeedServerState({ toast: false });
     }
     return health;
   }
@@ -573,6 +698,57 @@ async function bootstrapApp() {
     }
   });
 
+  webosView = createWebOsView({
+    container: paneMap.webos,
+    store,
+    onAttachJob: (jobId, title) => attachJobToTerminal(jobId, title),
+    onShowOutputInTerminal: (title, text) => {
+      store.setState(
+        {
+          lastResult: {
+            id: "ext_" + Date.now(),
+            backend: "agent",
+            ok: true,
+            httpStatus: 200,
+            exitCode: 0,
+            durationMs: 0,
+            timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+            title,
+            apiLabel: "WebOS · Stage3",
+            baseUrl: store.getState().agentBaseUrl,
+            cwd: "",
+            command: title,
+            outputText: text,
+            rawText: text,
+            rawJson: null,
+            isJson: false,
+            diagnostics: null
+          },
+          mobilePane: window.innerWidth <= 960 ? "terminal" : store.getState().mobilePane
+        },
+        { persist: false, notify: true }
+      );
+      if (terminalDock) terminalDock.showOutputTab();
+    },
+    onOpenFileInEditor: async (filePath) => {
+      store.setState({ activeNav: "files", mobilePane: "workspace" });
+      if (filesView) await filesView.openFileForEdit(filePath);
+    },
+    onSyncStateNow: async () => {
+      const cur = store.getState();
+      if (!cur.agentHealth || !cur.agentHealth.online) return;
+      try {
+        const snap = extractSyncableState(cur);
+        await saveServerState(cur.agentBaseUrl, cur.agentToken, snap, false);
+        lastSyncedJson = JSON.stringify(snap);
+        showToast("☁️ 已同步配置至服务端 ~/.web-bridge/workspace-state.json（三端共享）");
+      } catch (err) {
+        showToast("同步失败: " + err.message);
+      }
+    },
+    onUpgradeOwnServer: () => upgradeOwnServer()
+  });
+
   commandView = createCommandView({
     container: paneMap.commands,
     store,
@@ -720,12 +896,14 @@ async function bootstrapApp() {
       el.style.display = state.activeNav === id ? "block" : "none";
     }
 
-    if (state.activeNav === "commands") commandView.render();
+    if (state.activeNav === "webos") webosView.render();
+    else if (state.activeNav === "commands") commandView.render();
     else if (state.activeNav === "files") filesView.render();
     else if (state.activeNav === "apps") appsView.render();
     else if (state.activeNav === "tm") tmView.render();
 
     terminalDock.render();
+    schedulePushServerState();
     lastRenderedNav = state.activeNav;
   }
 

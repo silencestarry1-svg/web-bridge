@@ -264,6 +264,8 @@ $logFile = Join-Path $appRoot 'server.log'
 
 $filesToSync = @(
     'server/wb_server.py',
+    'server/webos_runtime.py',
+    'server/plugins/sys_tools.py',
     'index.html',
     'styles/workbench.css',
     'config/endpoints.json',
@@ -276,6 +278,7 @@ $filesToSync = @(
     'src/core/template-engine.js',
     'src/ui/dom.js',
     'src/ui/topbar.js',
+    'src/ui/webos-view.js',
     'src/ui/command-view.js',
     'src/ui/files-view.js',
     'src/ui/apps-view.js',

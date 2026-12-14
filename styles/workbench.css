@@ -381,6 +381,55 @@ button, input, select, textarea {
   text-overflow: ellipsis;
 }
 
+/* WebOS Rocket Stages & Telemetry */
+.rocket-stages {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+.rocket-stage .badge { white-space: nowrap; flex-shrink: 0; }
+@media (max-width: 1180px) {
+  .rocket-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.rocket-stage {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--bg-subtle);
+  font-size: 12px;
+}
+.rocket-stage.active {
+  background: #ecfdf5;
+  border-color: #6ee7b7;
+}
+.rocket-stage.ready {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+}
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+}
+.metric-box {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 7px 10px;
+}
+.metric-bar {
+  height: 6px;
+  background: #e2e8f0;
+  border-radius: 999px;
+  overflow: hidden;
+  margin-top: 5px;
+}
+.metric-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
 /* Alert strip under topbar (iframe warning or offline guide) */
 .wbd-alert-strip {
   flex-shrink: 0;

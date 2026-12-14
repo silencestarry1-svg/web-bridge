@@ -3,19 +3,39 @@
   "templates": [
     {
       "id": "sshd-standalone",
-      "title": "🖥️ 只装 sshd（Windows 内置 OpenSSH）",
-      "subtitle": "不装 Scoop、不装别的：启用系统 OpenSSH.Server 能力、设自启、开服务、放行 22、默认 shell 设为 PowerShell",
+      "title": "🔐 一键部署 SSHD 并授权公钥（推荐）",
+      "subtitle": "一步到位：启用 sshd（内置优先，可选 Scoop 兜底）、设自启、放行 22 端口、默认 Shell 设为 PowerShell、并双写授权公钥（管理员+当前用户）",
       "api": "ps-exec",
       "usePrelude": true,
       "timeoutMs": 900000,
       "confirm": true,
-      "tags": ["SSHD", "只装服务"],
-      "command": "$s=@('$ErrorActionPreference=''Stop''','if(-not(Get-Service sshd -ErrorAction SilentlyContinue)){','try{Add-WindowsCapability -Online -Name ''OpenSSH.Server~~~~0.0.1.0'' -ErrorAction Stop|Out-Null}catch{Write-Output (''capability failed: ''+$_.Exception.Message)}','if(-not(Get-Service sshd -ErrorAction SilentlyContinue)){& dism.exe /Online /Add-Capability /CapabilityName:OpenSSH.Server~~~~0.0.1.0 /NoRestart|Out-String|Write-Output}','if(-not(Get-Service sshd -ErrorAction SilentlyContinue)){throw ''OpenSSH.Server is not available on this image''}','}','try{Set-Service -Name sshd -StartupType Automatic -ErrorAction Stop}catch{Write-Output (''startup type failed: ''+$_.Exception.Message)}','try{Start-Service sshd -ErrorAction Stop}catch{Write-Output (''start failed: ''+$_.Exception.Message)}','try{if(-not(Get-NetFirewallRule -Name ''OpenSSH-Server-In-TCP'' -ErrorAction SilentlyContinue)){New-NetFirewallRule -Name ''OpenSSH-Server-In-TCP'' -DisplayName ''OpenSSH Server (sshd)'' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22|Out-Null;Write-Output ''firewall rule added''}}catch{Write-Output (''firewall step skipped: ''+$_.Exception.Message)}','try{New-Item -Path ''HKLM:\\SOFTWARE\\OpenSSH'' -Force|Out-Null;Set-ItemProperty -Path ''HKLM:\\SOFTWARE\\OpenSSH'' -Name DefaultShell -Value (Join-Path $env:SystemRoot ''System32\\WindowsPowerShell\\v1.0\\powershell.exe'');Write-Output ''DefaultShell -> powershell''}catch{Write-Output (''default shell step skipped: ''+$_.Exception.Message)}','Get-Service sshd|Select-Object Name,Status,StartType|Format-Table -AutoSize','try{Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue|Select-Object LocalAddress,LocalPort|Format-Table -AutoSize}catch{}');Invoke-ElevatedBlock ($s -join \"`n\")"
+      "tags": ["SSHD", "一键部署"],
+      "params": [
+        {
+          "key": "strategy",
+          "label": "安装策略",
+          "type": "select",
+          "default": "auto",
+          "options": [
+            { "label": "🚀 智能兜底：系统内置 OpenSSH 优先，失败自动退回 Scoop", "value": "auto" },
+            { "label": "🖥️ 仅启用系统内置 OpenSSH（不装 Scoop）", "value": "builtin-only" }
+          ]
+        },
+        {
+          "key": "pubKeys",
+          "label": "顺带写入的授权公钥（每行一条，留空则不改公钥）",
+          "type": "textarea",
+          "rows": 3,
+          "default": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFdxBu5vEIuiuMXD4f7IbFbT2ADGfayvqOc+K1iVDzfv win11-yx4cvs9he\\administrator@TOC-2022-TEST1\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKd370g2q1qL9XIw7UWrNcpiqlloi1zlw5H1y5Yfsbyt sky@DESKTOP-0A0V7FI",
+          "placeholder": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
+        }
+      ],
+      "command": "$st={{ps:strategy}};$k={{b64:pubKeys}};if($st -eq 'auto'){$f=Install-WbScript '{{url:scripts/wb.ps1}}';$a=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$f,'-Action','sshd');if($k.Trim()){$a+=@('-PubKeyB64',[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($k)))};& powershell.exe @a 2>&1|Out-String}else{$s=@('$ErrorActionPreference=''Continue''','if(-not(Get-Service sshd -EA SilentlyContinue)){try{Add-WindowsCapability -Online -Name ''OpenSSH.Server~~~~0.0.1.0'' -EA Stop|Out-Null}catch{Write-Output $_.Exception.Message};if(-not(Get-Service sshd -EA SilentlyContinue)){& dism.exe /Online /Add-Capability /CapabilityName:OpenSSH.Server~~~~0.0.1.0 /NoRestart|Out-String|Write-Output};if(-not(Get-Service sshd -EA SilentlyContinue)){throw ''OpenSSH.Server unavailable''}}','Set-Service -Name sshd -StartupType Automatic -EA SilentlyContinue;Start-Service sshd -EA SilentlyContinue','if(-not(Get-NetFirewallRule -Name ''OpenSSH-Server-In-TCP'' -EA SilentlyContinue)){New-NetFirewallRule -Name ''OpenSSH-Server-In-TCP'' -DisplayName ''OpenSSH Server (sshd)'' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22|Out-Null}','New-Item -Path ''HKLM:\\SOFTWARE\\OpenSSH'' -Force|Out-Null;Set-ItemProperty -Path ''HKLM:\\SOFTWARE\\OpenSSH'' -Name DefaultShell -Value (Join-Path $env:SystemRoot ''System32\\WindowsPowerShell\\v1.0\\powershell.exe'')');Invoke-ElevatedBlock ($s -join \"`n\");if($k.Trim()){$f=Install-WbScript '{{url:scripts/wb.ps1}}';& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Action ssh-keys -PubKeyB64 ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($k))) 2>&1|Out-String};Get-Service sshd -EA SilentlyContinue|Select-Object Name,Status,StartType|Format-Table -AutoSize|Out-String}"
     },
     {
       "id": "ssh-authorized-keys",
-      "title": "🔑 写入 SSH 授权公钥（管理员 + 当前用户双写）",
-      "subtitle": "同时写入 administrators_authorized_keys 与 ~/.ssh/authorized_keys 并修正 ACL，无论是否管理员账号都能免密登录",
+      "title": "🔑 单独更新 SSH 授权公钥（双写 + 修 ACL）",
+      "subtitle": "不动 sshd 服务，同时写入 administrators_authorized_keys 与 ~/.ssh/authorized_keys 并自动修正权限",
       "api": "ps-exec",
       "usePrelude": true,
       "timeoutMs": 300000,
@@ -30,74 +50,57 @@
           "placeholder": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
         }
       ],
-      "command": "$k={{b64:pubKeys}};$uHome=Get-SandboxUserHome;$t=Join-Path $env:TEMP 'wb_keys.txt';[IO.File]::WriteAllText($t,$k,(New-Object Text.UTF8Encoding($false)));$lines=@(Get-Content -LiteralPath $t|ForEach-Object{$_.Trim()}|Where-Object{$_});if($lines.Count -eq 0){throw 'no keys in payload'};$uDir=Join-Path $uHome '.ssh';New-Item -ItemType Directory -Force -Path $uDir|Out-Null;$uf=Join-Path $uDir 'authorized_keys';[IO.File]::WriteAllLines($uf,$lines,(New-Object Text.UTF8Encoding($false)));& icacls.exe $uf /inheritance:r /grant \"$($env:USERNAME):F\" /grant 'Administrators:F' /grant 'SYSTEM:F'|Out-Null;Write-Output ('wrote '+$lines.Count+' key(s) -> '+$uf);$s=@('$ErrorActionPreference=''Continue''',('$src='''+$t+''''),'$lines=@(Get-Content -LiteralPath $src|ForEach-Object{$_.Trim()}|Where-Object{$_})','$dir=Join-Path $env:ProgramData ''ssh''','if(-not(Test-Path -LiteralPath $dir)){New-Item -ItemType Directory -Force -Path $dir|Out-Null}','$f=Join-Path $dir ''administrators_authorized_keys''','[IO.File]::WriteAllLines($f,$lines,(New-Object Text.UTF8Encoding($false)))','& icacls.exe $f /inheritance:r /grant ''Administrators:F'' /grant ''SYSTEM:F''|Out-Null','Write-Output (''wrote ''+$lines.Count+'' key(s) -> ''+$f)');Invoke-ElevatedBlock ($s -join \"`n\")"
+      "command": "$f=Install-WbScript '{{url:scripts/wb.ps1}}';$k={{b64:pubKeys}};$b64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($k));& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Action ssh-keys -PubKeyB64 $b64 2>&1|Out-String"
     },
     {
       "id": "ssh-config-write",
-      "title": "📝 写入 ~/.ssh/config",
-      "subtitle": "覆盖写入客户端 config（自动备份旧文件、UTF-8 无 BOM），默认已含 flyjp",
+      "title": "📝 管理 ~/.ssh/config（写入 / 查看）",
+      "subtitle": "覆盖写入客户端 ~/.ssh/config（自动备份旧版、UTF-8 无 BOM，默认含 flyjp），或查看当前配置与公钥统计",
       "api": "ps-exec",
       "usePrelude": true,
       "tags": ["SSH", "config"],
       "params": [
         {
+          "key": "op",
+          "label": "操作",
+          "type": "select",
+          "default": "write",
+          "options": [
+            { "label": "✍️ 覆盖写入下方配置（自动备份旧文件）", "value": "write" },
+            { "label": "🔎 查看当前 ~/.ssh/config 与已授权公钥数", "value": "view" }
+          ]
+        },
+        {
           "key": "config",
-          "label": ".ssh/config 内容",
+          "label": ".ssh/config 内容（仅写入时生效）",
           "type": "textarea",
-          "rows": 8,
+          "rows": 7,
           "default": "Host flyjp\n    HostName 20.89.120.152\n    Port 22\n    User azureuser\n    IdentityFile ~/.ssh/id_ed25519\n    IdentitiesOnly yes\n",
           "placeholder": "Host name\n    HostName 1.2.3.4\n    User user\n    IdentityFile ~/.ssh/id_ed25519"
         }
       ],
-      "command": "$c={{b64:config}};$d=Join-Path (Get-SandboxUserHome) '.ssh';New-Item -ItemType Directory -Force -Path $d|Out-Null;$f=Join-Path $d 'config';if(Test-Path -LiteralPath $f){$b=$f+'.bak-'+(Get-Date -Format 'yyyyMMdd-HHmmss');Copy-Item -LiteralPath $f -Destination $b -Force;'backup: '+$b};[IO.File]::WriteAllText($f,$c.TrimEnd()+\"`r`n\",(New-Object Text.UTF8Encoding($false)));'written: '+$f;'--- hosts ---';(Select-String -LiteralPath $f -Pattern '^\\s*Host\\s+'|ForEach-Object{$_.Line.Trim()}) -join \"`n\""
-    },
-    {
-      "id": "ssh-config-view",
-      "title": "🔎 查看 .ssh 配置与已授权公钥",
-      "subtitle": "输出 ~/.ssh/config 全文，并统计两处 authorized_keys 里的公钥条数",
-      "api": "ps-exec",
-      "usePrelude": true,
-      "tags": ["SSH", "config"],
-      "command": "$h=Get-SandboxUserHome;$f=Join-Path $h '.ssh\\config';'--- ~/.ssh/config ---';if(Test-Path -LiteralPath $f){Get-Content -LiteralPath $f -Raw}else{'(not found)'};'--- authorized keys ---';foreach($p in @((Join-Path $h '.ssh\\authorized_keys'),(Join-Path $env:ProgramData 'ssh\\administrators_authorized_keys'))){if(Test-Path -LiteralPath $p){$n=@(Get-Content -LiteralPath $p|Where-Object{$_.Trim() -and -not $_.TrimStart().StartsWith('#')}).Count;('{0} : {1} key(s)' -f $p,$n)}else{('{0} : missing' -f $p)}}"
+      "command": "$op={{ps:op}};$h=Get-SandboxUserHome;$d=Join-Path $h '.ssh';$f=Join-Path $d 'config';if($op -eq 'write'){$c={{b64:config}};New-Item -ItemType Directory -Force -Path $d|Out-Null;if(Test-Path -LiteralPath $f){$b=$f+'.bak-'+(Get-Date -Format 'yyyyMMdd-HHmmss');Copy-Item -LiteralPath $f -Destination $b -Force;'backup: '+$b};[IO.File]::WriteAllText($f,$c.TrimEnd()+\"`r`n\",(New-Object Text.UTF8Encoding($false)));'written: '+$f;'--- hosts ---';(Select-String -LiteralPath $f -Pattern '^\\s*Host\\s+'|ForEach-Object{$_.Line.Trim()}) -join \"`n\"}else{'--- ~/.ssh/config ---';if(Test-Path -LiteralPath $f){Get-Content -LiteralPath $f -Raw}else{'(not found)'};'--- authorized keys ---';foreach($p in @((Join-Path $h '.ssh\\authorized_keys'),(Join-Path $env:ProgramData 'ssh\\administrators_authorized_keys'))){if(Test-Path -LiteralPath $p){$n=@(Get-Content -LiteralPath $p|Where-Object{$_.Trim() -and -not $_.TrimStart().StartsWith('#')}).Count;('{0} : {1} key(s)' -f $p,$n)}else{('{0} : missing' -f $p)}}}"
     },
     {
       "id": "ssh-service-status",
-      "title": "查看 OpenSSH 服务与命令",
-      "subtitle": "sshd 服务状态、22 端口监听与已安装组件路径",
+      "title": "🔎 SSH 状态巡检 & 生成本机密钥",
+      "subtitle": "查看 sshd 服务、22 端口监听与 Tailscale SSH 直连命令，或一键生成本机 ~/.ssh/id_ed25519 公钥",
       "api": "ps-exec",
       "usePrelude": true,
-      "tags": ["SSH", "状态"],
-      "command": "$h=Get-SandboxUserHome;$env:PATH=\"$(Join-Path $h 'scoop\\shims');$env:SystemRoot\\System32\\OpenSSH;$env:PATH\";'User: '+(& whoami);try{$ts=Get-TailscaleExe;$tip=(& $ts ip -4 2>$null|Out-String).Trim();if($tip -match '^100\\.'){'SSH via Tailscale: ssh '+$env:USERNAME+'@'+$tip}}catch{};$s=Get-Service sshd -ErrorAction SilentlyContinue;if($s){$s|Select-Object Name,Status,StartType|Format-Table -AutoSize|Out-String}else{'sshd not registered'};Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue|Select-Object LocalAddress,LocalPort,OwningProcess|Format-Table -AutoSize|Out-String;Get-Command ssh,ssh-keygen,sshd -ErrorAction SilentlyContinue|Select-Object Name,Source|Format-Table -AutoSize|Out-String"
-    },
-    {
-      "id": "ssh-client-keygen",
-      "title": "生成本机 Ed25519 密钥",
-      "subtitle": "生成 ~/.ssh/id_ed25519 并输出公钥，方便复制授权",
-      "api": "ps-exec",
-      "usePrelude": true,
-      "tags": ["SSH", "密钥"],
-      "command": "$h=Get-SandboxUserHome;$env:PATH=\"$(Join-Path $h 'scoop\\shims');$env:SystemRoot\\System32\\OpenSSH;$env:PATH\";$d=Join-Path $h '.ssh';New-Item -ItemType Directory -Force -Path $d|Out-Null;$k=Join-Path $d 'id_ed25519';if(-not(Test-Path -LiteralPath $k)){$kg=(Get-Command ssh-keygen.exe -ErrorAction Stop).Source;$p=Start-Process -FilePath $kg -ArgumentList \"-t ed25519 -N `\"`\" -f `\"$k`\" -q\" -NoNewWindow -Wait -PassThru;if($p.ExitCode -ne 0){throw ('ssh-keygen failed exit='+$p.ExitCode)}};Get-Content -LiteralPath \"$k.pub\" -Raw"
-    },
-    {
-      "id": "sshd-enable-service",
-      "title": "🧰 一条龙配 sshd（内置优先 + Scoop 兜底）",
-      "subtitle": "跑 wb.ps1 -Action sshd：先试系统内置能力，装不上才退回 Scoop 版；再设自启/放行 22/可选写公钥",
-      "api": "ps-exec",
-      "usePrelude": true,
-      "timeoutMs": 900000,
-      "confirm": true,
-      "tags": ["SSHD", "Scoop"],
+      "tags": ["SSH", "状态", "密钥"],
       "params": [
         {
-          "key": "pubKeys",
-          "label": "顺带授权的公钥（可留空）",
-          "type": "textarea",
-          "rows": 3,
-          "default": "",
-          "placeholder": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
+          "key": "op",
+          "label": "动作",
+          "type": "select",
+          "default": "status",
+          "options": [
+            { "label": "🔎 检查 sshd 服务 / 22 端口 / Tailscale 直连命令", "value": "status" },
+            { "label": "🗝️ 生成本机 Ed25519 密钥并输出公钥", "value": "keygen" }
+          ]
         }
       ],
-      "command": "$f=Install-WbScript '{{url:scripts/wb.ps1}}';$k={{b64:pubKeys}};$b64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($k));$a=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$f,'-Action','sshd');if($k.Trim()){$a+=@('-PubKeyB64',$b64)};& powershell.exe @a 2>&1|Out-String"
+      "command": "$op={{ps:op}};$h=Get-SandboxUserHome;$env:PATH=\"$(Join-Path $h 'scoop\\shims');$env:SystemRoot\\System32\\OpenSSH;$env:PATH\";if($op -eq 'keygen'){$d=Join-Path $h '.ssh';New-Item -ItemType Directory -Force -Path $d|Out-Null;$k=Join-Path $d 'id_ed25519';if(-not(Test-Path -LiteralPath $k)){$kg=(Get-Command ssh-keygen.exe -EA Stop).Source;$p=Start-Process -FilePath $kg -ArgumentList \"-t ed25519 -N `\"`\" -f `\"$k`\" -q\" -NoNewWindow -Wait -PassThru;if($p.ExitCode -ne 0){throw ('ssh-keygen failed exit='+$p.ExitCode)}};Get-Content -LiteralPath \"$k.pub\" -Raw}else{'User: '+(& whoami);try{$ts=Get-TailscaleExe;$tip=(& $ts ip -4 2>$null|Out-String).Trim();if($tip -match '^100\\.'){'SSH via Tailscale: ssh '+$env:USERNAME+'@'+$tip}}catch{};$s=Get-Service sshd -EA SilentlyContinue;if($s){$s|Select-Object Name,Status,StartType|Format-Table -AutoSize|Out-String}else{'sshd not registered'};Get-NetTCPConnection -LocalPort 22 -State Listen -EA SilentlyContinue|Select-Object LocalAddress,LocalPort,OwningProcess|Format-Table -AutoSize|Out-String;Get-Command ssh,ssh-keygen,sshd -EA SilentlyContinue|Select-Object Name,Source|Format-Table -AutoSize|Out-String}"
     }
   ]
 }

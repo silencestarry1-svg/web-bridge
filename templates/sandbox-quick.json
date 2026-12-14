@@ -31,12 +31,12 @@
     },
     {
       "id": "wb-install",
-      "title": "🛠️ 一键写入 wb 命令",
-      "subtitle": "下载 wb.ps1 到 Downloads 并注册全局 wb 命令，之后终端直接输入 wb 进菜单",
+      "title": "🛠️ 一键写入 wb 命令（与 v3 同步）",
+      "subtitle": "多镜像下载最新版 wb.ps1 到 Downloads 并注册全局 wb 命令（含 server / tailscale / sshd / qutebrowser / 逆向套件）",
       "api": "ps-exec",
       "usePrelude": true,
       "tags": ["强烈推荐", "本地脚本"],
-      "command": "$f=Join-Path (Get-SandboxDownloadsDir) 'wb.ps1';iwr '{{url:scripts/wb.ps1}}' -OutFile $f -UseBasicParsing;$t=Get-Content -LiteralPath $f -Raw -Encoding UTF8;[IO.File]::WriteAllText($f,$t,(New-Object Text.UTF8Encoding($true)));$b=Join-Path (Get-SandboxUserHome) 'Tools\\bin';New-Item -ItemType Directory -Force -Path $b|Out-Null;Set-Content -LiteralPath (Join-Path $b 'wb.cmd') -Value \"@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `\"$f`\" %*`r`n\" -Encoding ASCII;Add-SandboxUserPath @($b);'wb ready: '+$f"
+      "command": "$f=Install-WbScript '{{url:scripts/wb.ps1}}';'wb ready: '+$f;'try: wb status | wb server | wb qutebrowser | wb sshd | wb tailscale'"
     },
     {
       "id": "store-windows-terminal",

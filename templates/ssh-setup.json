@@ -14,8 +14,8 @@
     },
     {
       "id": "ssh-authorized-keys",
-      "title": "🔑 只写 authorized_keys（不动服务）",
-      "subtitle": "把下面两把公钥写进 administrators_authorized_keys 并修正 ACL，不装 sshd、不重启服务",
+      "title": "🔑 写入 SSH 授权公钥（管理员 + 当前用户双写）",
+      "subtitle": "同时写入 administrators_authorized_keys 与 ~/.ssh/authorized_keys 并修正 ACL，无论是否管理员账号都能免密登录",
       "api": "ps-exec",
       "usePrelude": true,
       "timeoutMs": 300000,
@@ -30,7 +30,7 @@
           "placeholder": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
         }
       ],
-      "command": "$k={{b64:pubKeys}};$t=Join-Path $env:TEMP 'wb_keys.txt';[IO.File]::WriteAllText($t,$k,(New-Object Text.UTF8Encoding($false)));$s=@('$ErrorActionPreference=''Stop''',('$src='''+$t+''''),'if(-not(Test-Path -LiteralPath $src)){throw ''key payload missing''}','$lines=@(Get-Content -LiteralPath $src|ForEach-Object{$_.Trim()}|Where-Object{$_})','if($lines.Count -eq 0){throw ''no keys in payload''}','$dir=Join-Path $env:ProgramData ''ssh''','if(-not(Test-Path -LiteralPath $dir)){New-Item -ItemType Directory -Force -Path $dir|Out-Null}','$f=Join-Path $dir ''administrators_authorized_keys''','[IO.File]::WriteAllLines($f,$lines,(New-Object Text.UTF8Encoding($false)))','& icacls.exe $f /inheritance:r /grant ''Administrators:F'' /grant ''SYSTEM:F''|Out-Null','if($LASTEXITCODE -ne 0){Write-Output (''WARNING: icacls exit ''+$LASTEXITCODE+'', sshd will reject keys with loose ACLs'')}','Write-Output (''wrote ''+$lines.Count+'' key(s) -> ''+$f)');Invoke-ElevatedBlock ($s -join \"`n\")"
+      "command": "$k={{b64:pubKeys}};$uHome=Get-SandboxUserHome;$t=Join-Path $env:TEMP 'wb_keys.txt';[IO.File]::WriteAllText($t,$k,(New-Object Text.UTF8Encoding($false)));$lines=@(Get-Content -LiteralPath $t|ForEach-Object{$_.Trim()}|Where-Object{$_});if($lines.Count -eq 0){throw 'no keys in payload'};$uDir=Join-Path $uHome '.ssh';New-Item -ItemType Directory -Force -Path $uDir|Out-Null;$uf=Join-Path $uDir 'authorized_keys';[IO.File]::WriteAllLines($uf,$lines,(New-Object Text.UTF8Encoding($false)));& icacls.exe $uf /inheritance:r /grant \"$($env:USERNAME):F\" /grant 'Administrators:F' /grant 'SYSTEM:F'|Out-Null;Write-Output ('wrote '+$lines.Count+' key(s) -> '+$uf);$s=@('$ErrorActionPreference=''Continue''',('$src='''+$t+''''),'$lines=@(Get-Content -LiteralPath $src|ForEach-Object{$_.Trim()}|Where-Object{$_})','$dir=Join-Path $env:ProgramData ''ssh''','if(-not(Test-Path -LiteralPath $dir)){New-Item -ItemType Directory -Force -Path $dir|Out-Null}','$f=Join-Path $dir ''administrators_authorized_keys''','[IO.File]::WriteAllLines($f,$lines,(New-Object Text.UTF8Encoding($false)))','& icacls.exe $f /inheritance:r /grant ''Administrators:F'' /grant ''SYSTEM:F''|Out-Null','Write-Output (''wrote ''+$lines.Count+'' key(s) -> ''+$f)');Invoke-ElevatedBlock ($s -join \"`n\")"
     },
     {
       "id": "ssh-config-write",
@@ -67,7 +67,7 @@
       "api": "ps-exec",
       "usePrelude": true,
       "tags": ["SSH", "状态"],
-      "command": "$h=Get-SandboxUserHome;$env:PATH=\"$(Join-Path $h 'scoop\\shims');$env:PATH\";$s=Get-Service sshd -ErrorAction SilentlyContinue;if($s){$s|Select-Object Name,Status,StartType|Format-Table -AutoSize|Out-String}else{'sshd not registered'};Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue|Select-Object LocalAddress,LocalPort,OwningProcess|Format-Table -AutoSize|Out-String;Get-Command ssh,ssh-keygen,sshd -ErrorAction SilentlyContinue|Select-Object Name,Source|Format-Table -AutoSize|Out-String"
+      "command": "$h=Get-SandboxUserHome;$env:PATH=\"$(Join-Path $h 'scoop\\shims');$env:SystemRoot\\System32\\OpenSSH;$env:PATH\";'User: '+(& whoami);$s=Get-Service sshd -ErrorAction SilentlyContinue;if($s){$s|Select-Object Name,Status,StartType|Format-Table -AutoSize|Out-String}else{'sshd not registered'};Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue|Select-Object LocalAddress,LocalPort,OwningProcess|Format-Table -AutoSize|Out-String;Get-Command ssh,ssh-keygen,sshd -ErrorAction SilentlyContinue|Select-Object Name,Source|Format-Table -AutoSize|Out-String"
     },
     {
       "id": "ssh-client-keygen",
@@ -76,7 +76,7 @@
       "api": "ps-exec",
       "usePrelude": true,
       "tags": ["SSH", "密钥"],
-      "command": "$h=Get-SandboxUserHome;$env:PATH=\"$(Join-Path $h 'scoop\\shims');$env:PATH\";$d=Join-Path $h '.ssh';New-Item -ItemType Directory -Force -Path $d|Out-Null;$k=Join-Path $d 'id_ed25519';if(-not(Test-Path -LiteralPath $k)){& ssh-keygen.exe -t ed25519 -N '' -f $k|Out-String};Get-Content -LiteralPath \"$k.pub\" -Raw"
+      "command": "$h=Get-SandboxUserHome;$env:PATH=\"$(Join-Path $h 'scoop\\shims');$env:SystemRoot\\System32\\OpenSSH;$env:PATH\";$d=Join-Path $h '.ssh';New-Item -ItemType Directory -Force -Path $d|Out-Null;$k=Join-Path $d 'id_ed25519';if(-not(Test-Path -LiteralPath $k)){$kg=(Get-Command ssh-keygen.exe -ErrorAction Stop).Source;$p=Start-Process -FilePath $kg -ArgumentList \"-t ed25519 -N `\"`\" -f `\"$k`\" -q\" -NoNewWindow -Wait -PassThru;if($p.ExitCode -ne 0){throw ('ssh-keygen failed exit='+$p.ExitCode)}};Get-Content -LiteralPath \"$k.pub\" -Raw"
     },
     {
       "id": "sshd-enable-service",
@@ -97,7 +97,7 @@
           "placeholder": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
         }
       ],
-      "command": "$f=Join-Path (Get-SandboxDownloadsDir) 'wb.ps1';iwr '{{url:scripts/wb.ps1}}' -OutFile $f -UseBasicParsing;$x=Get-Content -LiteralPath $f -Raw -Encoding UTF8;[IO.File]::WriteAllText($f,$x,(New-Object Text.UTF8Encoding($true)));& powershell -NoProfile -ExecutionPolicy Bypass -File $f -Action sshd -PubKey {{b64:pubKeys}} 2>&1|Out-String"
+      "command": "$f=Install-WbScript '{{url:scripts/wb.ps1}}';$k={{b64:pubKeys}};$b64=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($k));$a=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$f,'-Action','sshd');if($k.Trim()){$a+=@('-PubKeyB64',$b64)};& powershell.exe @a 2>&1|Out-String"
     }
   ]
 }

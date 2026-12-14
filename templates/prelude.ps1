@@ -142,26 +142,60 @@ function Invoke-RobustDownload {
 }
 
 function Start-GuiOrLauncher([string]$FilePath, [string[]]$ArgumentList = @()) {
+    $wd = $null
+    if ($FilePath -and (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        $wd = Split-Path -Parent $FilePath
+    }
     try {
-        if ($ArgumentList -and $ArgumentList.Count -gt 0) {
-            Start-Process -FilePath $FilePath -ArgumentList $ArgumentList
-        } else {
-            Start-Process -FilePath $FilePath
-        }
+        $spArgs = @{ FilePath = $FilePath }
+        if ($ArgumentList -and $ArgumentList.Count -gt 0) { $spArgs.ArgumentList = $ArgumentList }
+        if ($wd) { $spArgs.WorkingDirectory = $wd }
+        Start-Process @spArgs
         return $true
     } catch {
         try {
-            if ($ArgumentList -and $ArgumentList.Count -gt 0) {
-                Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -Verb RunAs
-            } else {
-                Start-Process -FilePath $FilePath -Verb RunAs
-            }
+            $spArgs = @{ FilePath = $FilePath; Verb = 'RunAs' }
+            if ($ArgumentList -and $ArgumentList.Count -gt 0) { $spArgs.ArgumentList = $ArgumentList }
+            if ($wd) { $spArgs.WorkingDirectory = $wd }
+            Start-Process @spArgs
             return $true
         } catch {
             Write-Output "[hint] auto launch blocked by session policy, run it manually: $FilePath"
             return $false
         }
     }
+}
+
+function Install-WbScript([string]$PrimaryUrl = '', [string]$PreferredMirror = 'https://ghfast.top/') {
+    $dl = Get-SandboxDownloadsDir
+    $dest = Join-Path $dl 'wb.ps1'
+    $tmp = Join-Path $dl 'wb.ps1.latest'
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    $urls = New-Object System.Collections.Generic.List[string]
+    if ($PrimaryUrl) { $urls.Add($PrimaryUrl) }
+    foreach ($u in @(
+        'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/scripts/wb.ps1',
+        'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/scripts/wb.ps1'
+    )) {
+        if (-not $urls.Contains($u)) { $urls.Add($u) }
+    }
+    foreach ($u in (Expand-GitHubMirrorUrls 'https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/scripts/wb.ps1' $PreferredMirror)) {
+        if (-not $urls.Contains($u)) { $urls.Add($u) }
+    }
+    Invoke-RobustDownload -Urls $urls.ToArray() -DestPath $tmp -ExpectedType 'TEXT' -MinBytes 4096 | Out-Null
+    $txt = Get-Content -LiteralPath $tmp -Raw -Encoding UTF8
+    # Write UTF-8 with BOM so Windows PowerShell 5.1 parses Chinese text in wb.ps1 cleanly
+    [IO.File]::WriteAllText($dest, $txt, (New-Object System.Text.UTF8Encoding($true)))
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+
+    $binDir = Join-Path (Get-SandboxUserHome) 'Tools\bin'
+    if (-not (Test-Path -LiteralPath $binDir)) {
+        New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    }
+    $cmdPath = Join-Path $binDir 'wb.cmd'
+    Set-Content -LiteralPath $cmdPath -Value "@echo off`r`npowershell -NoProfile -ExecutionPolicy Bypass -File `"$dest`" %*`r`n" -Encoding ASCII
+    Add-SandboxUserPath @($binDir)
+    return $dest
 }
 
 function Ensure-ScoopChinaReady([string]$PreferredMirror = 'https://ghfast.top/', [bool]$EnableGhProxy = $true) {
@@ -306,7 +340,7 @@ function Get-KnownAppTable {
         [pscustomobject]@{ Id = 'nvim';        Name = 'Neovim';           Paths = @((Join-Path $pf 'Neovim\bin\nvim.exe'), (Join-Path $shim 'nvim.exe')) }
         [pscustomobject]@{ Id = 'yazi';        Name = 'Yazi';             Paths = @((Join-Path $shim 'yazi.exe'), (Join-Path $h 'Tools\yazi\*\yazi.exe')) }
         [pscustomobject]@{ Id = 'neohtop';     Name = 'NeoHtop';          Paths = @((Join-Path $local 'Programs\neohtop\NeoHtop.exe'), (Join-Path $pf 'NeoHtop\NeoHtop.exe'), (Join-Path $shim 'neohtop.exe')) }
-        [pscustomobject]@{ Id = 'qutebrowser'; Name = 'qutebrowser';      Paths = @((Join-Path $pf 'qutebrowser\qutebrowser.exe'), (Join-Path $shim 'qutebrowser.exe')) }
+        [pscustomobject]@{ Id = 'qutebrowser'; Name = 'qutebrowser';      Paths = @((Join-Path $pf 'qutebrowser\qutebrowser.exe'), (Join-Path $local 'Programs\qutebrowser\qutebrowser.exe'), (Join-Path $h 'Tools\qutebrowser\qutebrowser.exe'), (Join-Path $h 'Tools\qutebrowser\*\qutebrowser.exe'), (Join-Path $apps 'qutebrowser\current\qutebrowser.exe'), (Join-Path $shim 'qutebrowser.exe')) }
         [pscustomobject]@{ Id = '7zip';        Name = '7-Zip';            Paths = @((Join-Path $pf '7-Zip\7zFM.exe')) }
         [pscustomobject]@{ Id = 'lightwan';    Name = 'LightWAN';         Paths = @((Join-Path $pf 'LightWAN\LightWAN.exe'), (Join-Path $pf86 'LightWAN\LightWAN.exe')) }
         [pscustomobject]@{ Id = 'wt';          Name = 'Windows Terminal'; Paths = @((Join-Path $local 'Microsoft\WindowsApps\wt.exe')) }

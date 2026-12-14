@@ -4,19 +4,24 @@
 .DESCRIPTION
     既可直接无参运行进入交互式数字菜单，也可带子命令在 Windows Terminal / WezTerm 中直接运行：
       wb                -> 打开交互式菜单
-      wb status         -> 查看 Scoop / 桶 / 逆向工具 / SSHD / Tailscale 状态
+      wb status         -> 查看 WebBridge(:18999) / Scoop / 桶 / 逆向工具 / qutebrowser / SSHD / Tailscale 状态
+      wb server         -> 一键同步并后台启动/重启 Web Bridge 自有服务端 (:18999)
+      wb qutebrowser    -> 免 Scoop 直装 qutebrowser v3.7.0 (-Mode silent 静默安装 | portable 绿色免装)
       wb init           -> 安装 Scoop + Python + Git + 7zip + sudo 并挂载 main/extras/versions/java 四大南大镜像桶
       wb buckets        -> 一键补齐 main / extras / versions (兼容 version) / java 南大镜像桶
       wb re             -> 一键安装逆向分析套件 (temurin25-jdk + ghidra + x64dbg + imhex + dark)
       wb sshd           -> 启用并配置 sshd（优先系统内置 OpenSSH.Server 能力，失败退回 Scoop 版）+ 自启 + 放行 22 + PowerShell 默认终端
+      wb ssh-keys       -> 同时写入 administrators_authorized_keys 与 ~/.ssh/authorized_keys 并修正 ACL
+      wb ssh-status     -> 查看 sshd 服务、22 端口监听与当前用户名
+      wb ssh-keygen     -> 生成 ~/.ssh/id_ed25519（无密码，修复 PS5.1 空参数挂起）
       wb tailscale      -> 一键：安装 Tailscale + 注册启动 tailscaled 服务 + 入网登录
       wb ts-install     -> 只装 Tailscale 并注册服务（不登录）
       wb ts-up          -> 只做登录入网，可加 -Hostname / -AcceptRoutes / -EnableSsh
-      wb ts-status      -> 组网状态总览（后端状态 / 本机 IP / 在线节点数 / 版本）
+      wb ts-status      -> 组网状态总览（后端状态 / 本机 IP / 在线节点数 / AuthURL / 版本）
       wb ts-ip          -> 只输出本机 Tailscale IP
       wb ts-peers       -> 节点列表（主机名 / IP / 系统 / 在线 / 最后出现）
       wb ts-ping        -> 连通性测试，需 -Target <主机名或 100.x>
-      wb ts-serve       -> 把本地端口反代到 tailnet，-Port 指定（默认 59997）；tailnet 没开 HTTPS 时加 -Http 80
+      wb ts-serve       -> 把本地端口反代到 tailnet，-Port 指定（默认 18999，原 59997 也可）；tailnet 没开 HTTPS 时加 -Http 80
       wb ts-serve-off   -> 清除所有 serve 反代
       wb ts-exit-node   -> 出口节点，-Mode advertise|use|off，use 需 -Target
       wb ts-down        -> 断开组网（保留登录态）
@@ -30,12 +35,14 @@ param(
     [string]$Mirror = 'https://ghfast.top/',
     [string]$AuthKey = '',
     [string]$PubKey = '',
-    # Tailscale 单项操作用
+    [string]$PubKeyB64 = '',
+    # Tailscale / Server / qutebrowser 参数
     [string]$Target = '',
-    [int]$Port = 59997,
+    [int]$Port = 18999,
     [int]$Http = 0,
-    [string]$Mode = 'advertise',
+    [string]$Mode = '',
     [string]$Hostname = '',
+    [string]$Token = '',
     [switch]$AcceptRoutes,
     [switch]$EnableSsh
 )
@@ -43,6 +50,14 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+if (-not $PubKey -and $PubKeyB64) {
+    try {
+        $PubKey = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($PubKeyB64))
+    } catch {
+        throw "PubKeyB64 解码失败: $($_.Exception.Message)"
+    }
+}
 
 function Write-Step([string]$Title) {
     Write-Host "`n========================================" -ForegroundColor Cyan
@@ -131,8 +146,16 @@ function Invoke-RobustDownload([string[]]$Urls, [string]$DestPath, [string]$Expe
         Write-Host "下载: $u" -ForegroundColor Yellow
         $prev = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
-        try { & curl.exe -fL --ssl-no-revoke --connect-timeout 15 --retry 1 -A $ua $u -o $tmp } catch {}
+        try { & curl.exe -fsSL --ssl-no-revoke --connect-timeout 15 --max-time 300 --retry 1 -A $ua $u -o $tmp 2>$null } catch {}
         $ErrorActionPreference = $prev
+        if (-not (Test-DownloadedFile -FilePath $tmp -ExpectedType $ExpectedType -MinBytes $MinBytes)) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            try {
+                $wc = New-Object System.Net.WebClient
+                $wc.Headers.Add('User-Agent', $ua)
+                $wc.DownloadFile($u, $tmp)
+            } catch {}
+        }
         if (Test-DownloadedFile -FilePath $tmp -ExpectedType $ExpectedType -MinBytes $MinBytes) {
             Move-Item -LiteralPath $tmp -Destination $DestPath -Force
             return $DestPath
@@ -272,13 +295,81 @@ function Install-ReverseSuite([string[]]$Targets = @('temurin25-jdk', 'ghidra', 
     Write-Host "逆向与 JDK 工具安装完成！" -ForegroundColor Green
 }
 
-function Setup-OpenSshService([string]$AuthorizedKeysText = '') {
-    $escapedKeys = ($AuthorizedKeysText -join "`n").Replace("'", "''")
+function Set-SshAuthorizedKeys([string]$AuthorizedKeysText = '') {
+    $lines = @($AuthorizedKeysText -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($lines.Count -eq 0) { throw "公钥内容为空，请传入 -PubKey 或 -PubKeyB64" }
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    $uHome = Get-SandboxUserHome
+    $uDir = Join-Path $uHome '.ssh'
+    if (-not (Test-Path -LiteralPath $uDir)) { New-Item -ItemType Directory -Force -Path $uDir | Out-Null }
+    $uFile = Join-Path $uDir 'authorized_keys'
+    [IO.File]::WriteAllLines($uFile, $lines, $utf8)
+    $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    & icacls.exe $uFile /inheritance:r /grant "$($env:USERNAME):F" /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
+    $ErrorActionPreference = $prev
+    Write-Output ("wrote " + $lines.Count + " key(s) -> " + $uFile)
 
+    $tmpKeys = Join-Path $env:TEMP ("wb-keys-" + [Guid]::NewGuid().ToString('N').Substring(0, 6) + ".txt")
+    [IO.File]::WriteAllLines($tmpKeys, $lines, $utf8)
+    try {
+        $escapedTmp = $tmpKeys.Replace("'", "''")
+        $elevated = @"
+`$ErrorActionPreference = 'Continue'
+`$utf8 = New-Object System.Text.UTF8Encoding(`$false)
+`$lines = @(Get-Content -LiteralPath '$escapedTmp' | ForEach-Object { `$_.Trim() } | Where-Object { `$_ })
+`$sshDir = Join-Path `$env:ProgramData 'ssh'
+if (-not (Test-Path -LiteralPath `$sshDir)) { New-Item -ItemType Directory -Force -Path `$sshDir | Out-Null }
+`$cfg = Join-Path `$sshDir 'sshd_config'
+if (Test-Path -LiteralPath `$cfg) {
+    `$cfgText = Get-Content -LiteralPath `$cfg -Raw
+    if (`$cfgText -notmatch '(?m)^\s*PubkeyAuthentication\s+yes') {
+        [IO.File]::WriteAllText(`$cfg, ('PubkeyAuthentication yes' + [Environment]::NewLine + `$cfgText), `$utf8)
+        Write-Output 'sshd_config: PubkeyAuthentication enabled'
+    }
+}
+`$authFile = Join-Path `$sshDir 'administrators_authorized_keys'
+[IO.File]::WriteAllLines(`$authFile, `$lines, `$utf8)
+& icacls.exe `$authFile /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
+if (`$LASTEXITCODE -ne 0) { Write-Output ('WARNING: icacls exit ' + `$LASTEXITCODE) }
+Write-Output ('wrote ' + `$lines.Count + ' key(s) -> ' + `$authFile)
+"@
+        Invoke-ElevatedBlock $elevated
+    } finally {
+        Remove-Item -LiteralPath $tmpKeys -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Show-SshStatus {
+    $h = Get-SandboxUserHome
+    $env:PATH = "$(Join-Path $h 'scoop\shims');$env:SystemRoot\System32\OpenSSH;$env:PATH"
+    Write-Output ("User: " + (& whoami))
+    $s = Get-Service sshd -ErrorAction SilentlyContinue
+    if ($s) { $s | Select-Object Name, Status, StartType | Format-Table -AutoSize | Out-String | Write-Output }
+    else { Write-Output 'sshd not registered' }
+    Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress, LocalPort, OwningProcess | Format-Table -AutoSize | Out-String | Write-Output
+    Get-Command ssh, ssh-keygen, sshd -ErrorAction SilentlyContinue | Select-Object Name, Source | Format-Table -AutoSize | Out-String | Write-Output
+}
+
+function New-SshEd25519Key {
+    $h = Get-SandboxUserHome
+    $env:PATH = "$(Join-Path $h 'scoop\shims');$env:SystemRoot\System32\OpenSSH;$env:PATH"
+    $d = Join-Path $h '.ssh'
+    New-Item -ItemType Directory -Force -Path $d | Out-Null
+    $k = Join-Path $d 'id_ed25519'
+    if (-not (Test-Path -LiteralPath $k)) {
+        $kg = (Get-Command ssh-keygen.exe -ErrorAction Stop).Source
+        $p = Start-Process -FilePath $kg -ArgumentList "-t ed25519 -N `"`" -f `"$k`" -q" -NoNewWindow -Wait -PassThru
+        if ($p.ExitCode -ne 0) { throw "ssh-keygen failed exit=$($p.ExitCode)" }
+    }
+    Get-Content -LiteralPath "$k.pub" -Raw | Write-Output
+}
+
+function Setup-OpenSshService([string]$AuthorizedKeysText = '') {
     # 1) 优先启用系统内置 OpenSSH.Server 能力：比 Scoop 版干净，且与
     #    ssh-setup/sshd-standalone 卡片走同一条路，两边行为一致。
     Write-Step "启用 OpenSSH Server（优先系统内置能力，不装 Scoop）"
     $ensureCode = @'
+$ErrorActionPreference = 'Continue'
 if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
     try { Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null }
     catch { Write-Output ('capability failed: ' + $_.Exception.Message) }
@@ -300,7 +391,9 @@ if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
     if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
         Write-Host "系统内置 OpenSSH.Server 不可用，回退到 Scoop 版 openssh" -ForegroundColor Yellow
         $scoopPs1 = Ensure-ScoopCore
+        $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
         & $scoopPs1 install --no-update-scoop sudo openssh
+        $ErrorActionPreference = $prev
         $uHome = Get-SandboxUserHome
         $installer = Join-Path $uHome 'scoop\apps\openssh\current\install-sshd.ps1'
         if (-not (Test-Path -LiteralPath $installer)) { throw "未找到 install-sshd.ps1: $installer" }
@@ -309,54 +402,33 @@ if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
     }
     if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) { throw "sshd 未能注册为系统服务" }
 
-    # 3) 自启 + 启动 + 放行 22 + 默认 shell + 公钥。每步独立兜底，
-    #    否则装完服务却卡在防火墙那一步，整卡看起来是彻底失败。
+    # 3) 自启 + 启动 + 放行 22 + 默认 shell
     Write-Step "配置并启动 OpenSSH (sshd) 系统服务"
-    $elevatedCode = @"
-`$ErrorActionPreference = 'Stop'
-try { Set-Service -Name sshd -StartupType Automatic -ErrorAction Stop } catch { Write-Output ('startup type failed: ' + `$_.Exception.Message) }
-try { Start-Service sshd -ErrorAction Stop } catch { Write-Output ('start failed: ' + `$_.Exception.Message) }
+    $elevatedCode = @'
+$ErrorActionPreference = 'Continue'
+try { Set-Service -Name sshd -StartupType Automatic -ErrorAction Stop } catch { Write-Output ('startup type failed: ' + $_.Exception.Message) }
+try { Start-Service sshd -ErrorAction Stop } catch { Write-Output ('start failed: ' + $_.Exception.Message) }
 try {
     if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) {
         New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
         Write-Output 'firewall rule added'
     }
-} catch { Write-Output ('firewall step skipped: ' + `$_.Exception.Message) }
+} catch { Write-Output ('firewall step skipped: ' + $_.Exception.Message) }
 try {
     New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
-    Set-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value (Join-Path `$env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
+    Set-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe')
     Write-Output 'DefaultShell -> powershell'
-} catch { Write-Output ('default shell step skipped: ' + `$_.Exception.Message) }
-
-`$rawKeys = '$escapedKeys'.Trim()
-if (`$rawKeys) {
-    # 绝不能写 BOM：sshd_config 带 BOM 会让 sshd 启动即失败
-    # (Bad configuration option)，authorized_keys 带 BOM 会让第一把钥匙被静默丢弃。
-    `$utf8 = New-Object System.Text.UTF8Encoding(`$false)
-    `$sshDir = Join-Path `$env:ProgramData 'ssh'
-    if (-not (Test-Path -LiteralPath `$sshDir)) { New-Item -ItemType Directory -Force -Path `$sshDir | Out-Null }
-    `$cfg = Join-Path `$sshDir 'sshd_config'
-    if (Test-Path -LiteralPath `$cfg) {
-        `$cfgText = Get-Content -LiteralPath `$cfg -Raw
-        if (`$cfgText -notmatch '(?m)^\s*PubkeyAuthentication\s+yes') {
-            [IO.File]::WriteAllText(`$cfg, ('PubkeyAuthentication yes' + [Environment]::NewLine + `$cfgText), `$utf8)
-            Write-Output 'sshd_config: PubkeyAuthentication enabled'
-        }
-    } else {
-        Write-Output ('sshd_config missing, skipped: ' + `$cfg)
-    }
-    `$authFile = Join-Path `$sshDir 'administrators_authorized_keys'
-    `$lines = @(`$rawKeys -split '\r?\n' | ForEach-Object { `$_.Trim() } | Where-Object { `$_ })
-    [IO.File]::WriteAllLines(`$authFile, `$lines, `$utf8)
-    & icacls.exe `$authFile /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
-    if (`$LASTEXITCODE -ne 0) { Write-Output ('WARNING: icacls exit ' + `$LASTEXITCODE + ', sshd will reject keys with loose ACLs') }
-    Write-Output ('wrote ' + `$lines.Count + ' key(s) -> ' + `$authFile)
-    try { Restart-Service sshd -ErrorAction Stop } catch { Write-Output ('restart failed: ' + `$_.Exception.Message) }
-}
-"@
+} catch { Write-Output ('default shell step skipped: ' + $_.Exception.Message) }
+'@
     Invoke-ElevatedBlock $elevatedCode
-    Get-Service sshd | Select-Object Name, Status, StartType | Format-Table -AutoSize
-    try { Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue | Select-Object LocalAddress, LocalPort | Format-Table -AutoSize } catch {}
+
+    # 4) 如传入公钥则同时写入 administrators_authorized_keys 与 ~/.ssh/authorized_keys 并重启 sshd
+    if ($AuthorizedKeysText -and $AuthorizedKeysText.Trim()) {
+        Set-SshAuthorizedKeys -AuthorizedKeysText $AuthorizedKeysText
+        Invoke-ElevatedBlock "try { Restart-Service sshd -ErrorAction Stop } catch { Write-Output ('restart failed: ' + `$_.Exception.Message) }"
+    }
+
+    Show-SshStatus
 }
 
 function Get-TailscaleExe {
@@ -394,8 +466,14 @@ function Invoke-TailscaleCli {
         [switch]$AllowEmpty
     )
     $ts = Get-TailscaleExe
-    $out = (& $ts @Arguments 2>&1)
-    $code = $LASTEXITCODE
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = (& $ts @Arguments 2>&1)
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
     $text = (($out | Out-String).TrimEnd())
 
     if (-not $text) {
@@ -464,18 +542,24 @@ function Connect-Tailscale([string]$Key = '', [string]$HostName = '', [switch]$A
 
     if ($Key.Trim()) {
         Write-Host "正在使用 AuthKey 自动登录接入组网..." -ForegroundColor Cyan
-        & $ts @cliArgs 2>&1 | Out-String | Write-Host
+        $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try {
+            & $ts @cliArgs 2>&1 | Out-String | Write-Output
+        } finally {
+            $ErrorActionPreference = $prev
+        }
         Show-TailscaleStatus
         return
     }
 
-    Write-Host "正在拉起 Tailscale 登录授权（请在输出链接或弹出的浏览器页面完成登录）..." -ForegroundColor Yellow
+    Write-Host "正在拉起 Tailscale 登录授权（非阻塞获取登录链接）..." -ForegroundColor Yellow
     $outLog = Join-Path $env:TEMP 'ts-up.out.txt'
     $errLog = Join-Path $env:TEMP 'ts-up.err.txt'
     Remove-Item $outLog, $errLog -Force -ErrorAction SilentlyContinue
-    $proc = Start-Process -FilePath $ts -ArgumentList ($cliArgs + '--qr=false') -RedirectStandardOutput $outLog -RedirectStandardError $errLog -NoNewWindow -PassThru
+    # --timeout=12s 保证 tailscale up 打印完登录链接后自动退出，绝不卡死 59997 或流式终端
+    $proc = Start-Process -FilePath $ts -ArgumentList ($cliArgs + @('--qr=false', '--timeout=12s')) -RedirectStandardOutput $outLog -RedirectStandardError $errLog -WindowStyle Hidden -PassThru
     $loginUrl = $null
-    for ($i = 0; $i -lt 16; $i++) {
+    for ($i = 0; $i -lt 24; $i++) {
         Start-Sleep -Milliseconds 500
         $combined = (@(Get-Content $outLog -ErrorAction SilentlyContinue) + @(Get-Content $errLog -ErrorAction SilentlyContinue)) -join "`n"
         if ($combined -match '(https://login\.tailscale\.com/\S+)') {
@@ -484,11 +568,16 @@ function Connect-Tailscale([string]$Key = '', [string]$HostName = '', [switch]$A
         }
         if ($proc.HasExited) { break }
     }
+    if (-not $proc.HasExited) {
+        try { $proc.WaitForExit(4000) | Out-Null } catch {}
+    }
     if ($loginUrl) {
-        Write-Host "`n>>> Tailscale 授权链接: $loginUrl" -ForegroundColor Green
+        Write-Output "`n>>> Tailscale 授权链接: $loginUrl"
         try { Start-Process $loginUrl | Out-Null } catch {}
     } else {
-        & $ts status 2>&1 | Out-String | Write-Host
+        $combined = (@(Get-Content $outLog -ErrorAction SilentlyContinue) + @(Get-Content $errLog -ErrorAction SilentlyContinue)) -join "`n"
+        if ($combined.Trim()) { Write-Output $combined.Trim() }
+        Show-TailscaleStatus
     }
 }
 
@@ -508,6 +597,7 @@ function Show-TailscaleStatus {
         IPs     = ($j.Self.TailscaleIPs -join ', ')
         Peers   = $peers.Count
         Online  = @($peers | Where-Object { $_.Online }).Count
+        AuthURL = $j.AuthURL
         Version = $j.Version
     } | Format-List | Out-String -Width 200 | Write-Output
 }
@@ -532,7 +622,7 @@ function Test-TailscalePeer([string]$Target = '') {
     Invoke-TailscaleCli -Arguments @('ping', '-c', '4', $Target.Trim()) | Write-Output
 }
 
-function Set-TailscaleServe([int]$Port = 59997, [int]$Http = 0) {
+function Set-TailscaleServe([int]$Port = 18999, [int]$Http = 0) {
     if ($Http -gt 0) {
         Invoke-TailscaleCli -Arguments @('serve', "--http=$Http", '--bg', ("http://127.0.0.1:$Port")) -AllowEmpty | Write-Output
     } else {
@@ -575,24 +665,78 @@ function Stop-TailscaleConnection {
 
 function Uninstall-Tailscale {
     Write-Step "卸载 Tailscale"
-    $svc = Get-Service Tailscale -ErrorAction SilentlyContinue
-    if ($svc) {
-        try { Stop-Service Tailscale -Force -ErrorAction Stop } catch { Write-Host "停服务失败：$($_.Exception.Message)" -ForegroundColor Yellow }
-    }
-    $msiUninstaller = Join-Path $env:ProgramFiles 'Tailscale\uninstall.exe'
-    if (Test-Path -LiteralPath $msiUninstaller) {
-        $escaped = $msiUninstaller.Replace("'", "''")
-        Invoke-ElevatedBlock "Start-Process '$escaped' -ArgumentList '/S' -Wait"
-    } else {
-        $scoopApp = Join-Path (Get-SandboxUserHome) 'scoop\apps\tailscale'
-        if (Test-Path -LiteralPath $scoopApp) {
-            $escaped = $scoopApp.Replace("'", "''")
-            Invoke-ElevatedBlock "Remove-Item -LiteralPath '$escaped' -Recurse -Force -ErrorAction SilentlyContinue"
-        } else {
-            Write-Host "未发现 Tailscale 安装痕迹" -ForegroundColor DarkGray
+    $uHome = Get-SandboxUserHome
+    $scoopApp = (Join-Path $uHome 'scoop\apps\tailscale').Replace("'", "''")
+    $elevated = @"
+`$ErrorActionPreference = 'Continue'
+if (Get-Service Tailscale -ErrorAction SilentlyContinue) {
+    try { Stop-Service Tailscale -Force -ErrorAction Stop } catch { Write-Output ('stop failed: ' + `$_.Exception.Message) }
+}
+`$u = Join-Path `$env:ProgramFiles 'Tailscale\uninstall.exe'
+if (Test-Path -LiteralPath `$u) {
+    Start-Process -FilePath `$u -ArgumentList '/S' -Wait
+} elseif (Test-Path -LiteralPath '$scoopApp') {
+    Remove-Item -LiteralPath '$scoopApp' -Recurse -Force -ErrorAction SilentlyContinue
+} else {
+    Write-Output '未发现 Tailscale 安装痕迹'
+}
+Get-Service Tailscale -ErrorAction SilentlyContinue | Select-Object Name, Status | Format-Table -AutoSize
+"@
+    Invoke-ElevatedBlock $elevated
+}
+
+function Install-Qutebrowser([string]$InstallMode = 'silent', [bool]$Launch = $true) {
+    Write-Step "直装 qutebrowser v3.7.0 (模式: $InstallMode)"
+    $d = Get-SandboxDownloadsDir
+    $h = Get-SandboxUserHome
+    $findExe = {
+        foreach ($p in @(
+            (Join-Path $env:ProgramFiles 'qutebrowser\qutebrowser.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\qutebrowser\qutebrowser.exe'),
+            (Join-Path $h 'Tools\qutebrowser\qutebrowser.exe'),
+            (Join-Path $h 'scoop\apps\qutebrowser\current\qutebrowser.exe'),
+            (Join-Path $h 'scoop\shims\qutebrowser.exe')
+        )) {
+            if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return $p }
         }
+        $g = Get-ChildItem -Path (Join-Path $h 'Tools\qutebrowser\*\qutebrowser.exe') -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($g) { return $g.FullName }
+        return $null
     }
-    Get-Service Tailscale -ErrorAction SilentlyContinue | Select-Object Name, Status | Format-Table -AutoSize
+    $exe = & $findExe
+    if (-not $exe) {
+        if ($InstallMode.ToLowerInvariant() -eq 'portable') {
+            $zip = Join-Path $d 'qutebrowser-3.7.0-standalone.zip'
+            $dst = Join-Path $h 'Tools\qutebrowser'
+            Invoke-RobustDownload -Urls (Expand-GitHubMirrorUrls 'https://github.com/qutebrowser/qutebrowser/releases/download/v3.7.0/qutebrowser-3.7.0-windows-standalone.zip' $Mirror) -DestPath $zip -ExpectedType 'ZIP' -MinBytes 50000000 | Out-Null
+            Expand-Archive -LiteralPath $zip -DestinationPath $dst -Force
+        } else {
+            $setup = Join-Path $d 'qutebrowser-3.7.0-amd64.exe'
+            Invoke-RobustDownload -Urls (Expand-GitHubMirrorUrls 'https://github.com/qutebrowser/qutebrowser/releases/download/v3.7.0/qutebrowser-3.7.0-amd64.exe' $Mirror) -DestPath $setup -ExpectedType 'EXE' -MinBytes 50000000 | Out-Null
+            Start-Process -FilePath $setup -ArgumentList '/S' -Wait
+        }
+        $exe = & $findExe
+    }
+    if (-not $exe) { throw 'qutebrowser 安装后未在常规路径找到 qutebrowser.exe' }
+    Add-SandboxUserPath @((Split-Path -Parent $exe))
+    Write-Output ("qutebrowser ready: " + $exe)
+    if ($Launch) {
+        try { Start-Process -FilePath $exe -WorkingDirectory (Split-Path -Parent $exe) | Out-Null } catch {}
+    }
+}
+
+function Start-WebBridgeServer([int]$ListenPort = 18999, [string]$AuthToken = '') {
+    Write-Step "同步并启动 Web Bridge v3 自有服务端 (:$ListenPort)"
+    $starter = Join-Path $env:TEMP 'wb-start-server.ps1'
+    Remove-Item -LiteralPath $starter -Force -ErrorAction SilentlyContinue
+    $urls = @(
+        'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1',
+        'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1'
+    ) + (Expand-GitHubMirrorUrls 'https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1' $Mirror)
+    Invoke-RobustDownload -Urls $urls -DestPath $starter -ExpectedType 'TEXT' -MinBytes 500 | Out-Null
+    $pArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $starter, '-Port', [string]$ListenPort)
+    if ($AuthToken) { $pArgs += @('-Token', $AuthToken) }
+    & powershell.exe @pArgs
 }
 
 function Show-EnvironmentStatus {
@@ -602,13 +746,23 @@ function Show-EnvironmentStatus {
     $scoopPs1 = Join-Path $scoopDir 'apps\scoop\current\bin\scoop.ps1'
     $env:PATH = "$(Join-Path $scoopDir 'shims');$env:PATH"
 
+    Write-Host "[Web Bridge 自有服务端 (:18999)]" -ForegroundColor Green
+    try {
+        $h = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/health" -TimeoutSec 2
+        if ($h.ok) {
+            Write-Host ("  Running      : v{0} (PID={1}, Python={2}) -> http://127.0.0.1:{3}/ | MuMu: http://10.0.2.2:{3}/" -f $h.version, $h.pid, $h.pythonVersion, $Port) -ForegroundColor Cyan
+        }
+    } catch {
+        Write-Host "  Stopped      : 未运行（可执行 wb server 一键启动）" -ForegroundColor DarkGray
+    }
+
     if (Test-Path -LiteralPath $scoopPs1) {
-        Write-Host "[Scoop 已装软件桶]" -ForegroundColor Green
+        Write-Host "`n[Scoop 已装软件桶]" -ForegroundColor Green
         & $scoopPs1 bucket list
         Write-Host "`n[Scoop 已装应用]" -ForegroundColor Green
         & $scoopPs1 list
     } else {
-        Write-Host "Scoop: 尚未安装" -ForegroundColor Yellow
+        Write-Host "`nScoop: 尚未安装" -ForegroundColor Yellow
     }
 
     Write-Host "`n[关键后台服务状态]" -ForegroundColor Green
@@ -708,10 +862,10 @@ function Invoke-TailscaleMenu {
                     Test-TailscalePeer -Target $t
                 }
                 '5' {
-                    $p = Read-Host "本地端口 (回车用默认 59997)"
-                    $pv = 59997
+                    $p = Read-Host "本地端口 (回车用默认 18999，原 59997 也可)"
+                    $pv = 18999
                     if ($p.Trim()) { [void][int]::TryParse($p.Trim(), [ref]$pv) }
-                    $h = Read-Host "走明文 HTTP 请填端口 (回车用 HTTPS；没开 HTTPS 时这里填 80)"
+                    $h = Read-Host "走明文 HTTP 请填端口 (推荐填 80；回车用 HTTPS)"
                     $hv = 0
                     if ($h.Trim()) { [void][int]::TryParse($h.Trim(), [ref]$hv) }
                     Set-TailscaleServe -Port $pv -Http $hv
@@ -737,7 +891,9 @@ function Invoke-TailscaleMenu {
 
 function Invoke-MenuLoop {
     while ($true) {
-        Write-Host "`n================ Web Bridge 沙箱本地控制台 (wb) ================" -ForegroundColor Cyan
+        Write-Host "`n================ Web Bridge v3 沙箱本地控制台 (wb) ================" -ForegroundColor Cyan
+        Write-Host "  [s] 启动/重启 Web Bridge 自有服务端 (:18999 · Web 桌面与终端)"
+        Write-Host "  [b] 直装 qutebrowser v3.7.0 (免 Scoop 静默直装)"
         Write-Host "  [1] 初始化 Scoop + 四大南大镜像桶 (main/extras/versions/java) + Python"
         Write-Host "  [2] 单独补齐软件桶 (extras / versions / java)"
         Write-Host "  [3] 一键安装逆向套件 (Temurin JDK 25 + Ghidra + x64dbg + ImHex)"
@@ -751,6 +907,8 @@ function Invoke-MenuLoop {
         Write-Host "  [q] 退出"
         $choice = Read-Host "请输入编号并回车"
         switch ($choice.Trim().ToLowerInvariant()) {
+            's' { Start-WebBridgeServer -ListenPort $Port -AuthToken $Token }
+            'b' { Install-Qutebrowser -InstallMode $(if ($Mode) { $Mode } else { 'silent' }) }
             '1' { Install-BaseFoundation }
             '2' { Ensure-ScoopBuckets @('main','extras','versions','java') }
             '3' { Install-ReverseSuite }
@@ -774,10 +932,15 @@ function Invoke-MenuLoop {
 
 switch ($Action.ToLowerInvariant()) {
     'status'        { Show-EnvironmentStatus }
+    'server'        { Start-WebBridgeServer -ListenPort $Port -AuthToken $Token }
+    'qutebrowser'   { Install-Qutebrowser -InstallMode $(if ($Mode) { $Mode } else { 'silent' }) }
     'init'          { Install-BaseFoundation }
     'buckets'       { Ensure-ScoopBuckets @('main','extras','versions','java') }
     're'            { Install-ReverseSuite }
     'sshd'          { Setup-OpenSshService -AuthorizedKeysText $PubKey }
+    'ssh-keys'      { Set-SshAuthorizedKeys -AuthorizedKeysText $PubKey }
+    'ssh-status'    { Show-SshStatus }
+    'ssh-keygen'    { New-SshEd25519Key }
     'tailscale'     { Setup-TailscaleDaemon -Key $AuthKey -HostName $Hostname -AcceptRoutes:$AcceptRoutes -EnableSsh:$EnableSsh }
     'ts-install'    { Install-TailscaleDaemon }
     'ts-up'         { Connect-Tailscale -Key $AuthKey -HostName $Hostname -AcceptRoutes:$AcceptRoutes -EnableSsh:$EnableSsh }
@@ -787,7 +950,7 @@ switch ($Action.ToLowerInvariant()) {
     'ts-ping'       { Test-TailscalePeer -Target $Target }
     'ts-serve'      { Set-TailscaleServe -Port $Port -Http $Http }
     'ts-serve-off'  { Clear-TailscaleServe }
-    'ts-exit-node'  { Set-TailscaleExitNode -Mode $Mode -Node $Target }
+    'ts-exit-node'  { Set-TailscaleExitNode -Mode $(if ($Mode) { $Mode } else { 'advertise' }) -Node $Target }
     'ts-down'       { Stop-TailscaleConnection }
     'ts-uninstall'  { Uninstall-Tailscale }
     'reproduce'     { Invoke-ReproduceFromCloud }
@@ -801,9 +964,10 @@ switch ($Action.ToLowerInvariant()) {
     'menu'          { Invoke-MenuLoop }
     default         {
         Write-Host "用法: wb <action> [参数]" -ForegroundColor Yellow
-        Write-Host "  menu | status | init | buckets | re | sshd | tailscale | reproduce | export | all" -ForegroundColor Yellow
-        Write-Host "  ts-install | ts-up | ts-status | ts-ip | ts-peers | ts-ping | ts-serve | ts-serve-off | ts-exit-node | ts-down | ts-uninstall" -ForegroundColor Yellow
-        Write-Host "参数: -AuthKey <key>  -PubKey <keys>  -Target <host|100.x>  -Port <n>  -Http <port>  -Mode advertise|use|off" -ForegroundColor Yellow
-        Write-Host "      -Hostname <name>  -AcceptRoutes  -EnableSsh" -ForegroundColor Yellow
+        Write-Host "  menu | status | server | qutebrowser | init | buckets | re | reproduce | export | all" -ForegroundColor Yellow
+        Write-Host "  sshd | ssh-keys | ssh-status | ssh-keygen" -ForegroundColor Yellow
+        Write-Host "  tailscale | ts-install | ts-up | ts-status | ts-ip | ts-peers | ts-ping | ts-serve | ts-serve-off | ts-exit-node | ts-down | ts-uninstall" -ForegroundColor Yellow
+        Write-Host "参数: -AuthKey <key>  -PubKey <keys>  -PubKeyB64 <b64>  -Target <host|100.x>  -Port <n>  -Http <port>  -Mode <mode>" -ForegroundColor Yellow
+        Write-Host "      -Hostname <name>  -Token <secret>  -AcceptRoutes  -EnableSsh" -ForegroundColor Yellow
     }
 }

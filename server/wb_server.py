@@ -38,7 +38,7 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-SERVER_VERSION = "3.0.1"
+SERVER_VERSION = "3.1.0"
 STARTED_AT = time.time()
 
 # Active running processes keyed by task_id -> {proc, cwd, cmd, started_at}
@@ -200,6 +200,10 @@ def scan_known_apps():
         ]),
         ("qutebrowser", "qutebrowser", "Browser", [
             os.path.join(pf, r"qutebrowser\qutebrowser.exe"),
+            os.path.join(local, r"Programs\qutebrowser\qutebrowser.exe"),
+            str(home / "Tools" / "qutebrowser" / "qutebrowser.exe"),
+            str(home / "Tools" / "qutebrowser" / "*" / "qutebrowser.exe"),
+            str(apps_dir / "qutebrowser" / "current" / "qutebrowser.exe"),
             str(shims / "qutebrowser.exe"),
         ]),
         ("chrome", "Google Chrome", "Browser", [

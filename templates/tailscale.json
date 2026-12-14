@@ -18,7 +18,7 @@
           "placeholder": "tskey-auth-..."
         }
       ],
-      "command": "$f=Join-Path (Get-SandboxDownloadsDir) 'wb.ps1';iwr '{{url:scripts/wb.ps1}}' -OutFile $f -UseBasicParsing;$x=Get-Content -LiteralPath $f -Raw -Encoding UTF8;[IO.File]::WriteAllText($f,$x,(New-Object Text.UTF8Encoding($true)));& powershell -NoProfile -ExecutionPolicy Bypass -File $f -Action tailscale -AuthKey {{ps:authKey}} 2>&1|Out-String"
+      "command": "$f=Install-WbScript '{{url:scripts/wb.ps1}}';& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Action tailscale -AuthKey {{ps:authKey}} 2>&1|Out-String"
     },
     {
       "id": "ts-service-only",
@@ -28,7 +28,7 @@
       "usePrelude": true,
       "timeoutMs": 600000,
       "tags": ["Tailscale", "安装"],
-      "command": "$f=Join-Path (Get-SandboxDownloadsDir) 'wb.ps1';iwr '{{url:scripts/wb.ps1}}' -OutFile $f -UseBasicParsing;$x=Get-Content -LiteralPath $f -Raw -Encoding UTF8;[IO.File]::WriteAllText($f,$x,(New-Object Text.UTF8Encoding($true)));& powershell -NoProfile -ExecutionPolicy Bypass -File $f -Action ts-install 2>&1|Out-String"
+      "command": "$f=Install-WbScript '{{url:scripts/wb.ps1}}';& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Action ts-install 2>&1|Out-String"
     },
     {
       "id": "ts-up",
@@ -66,7 +66,7 @@
           "default": false
         }
       ],
-      "command": "$t=Get-TailscaleExe;$a=@('up');$k={{ps:authKey}}.Trim();if($k){$a+=@('--authkey',$k)};$h={{ps:hostname}}.Trim();if($h){$a+=@('--hostname',$h)};if({{acceptRoutes}}){$a+='--accept-routes'};if({{ssh}}){$a+='--ssh'};& $t @a 2>&1|Out-String"
+      "command": "$f=Install-WbScript '{{url:scripts/wb.ps1}}';$a=@('-NoProfile','-ExecutionPolicy','Bypass','-File',$f,'-Action','ts-up');$k={{ps:authKey}}.Trim();if($k){$a+=@('-AuthKey',$k)};$h={{ps:hostname}}.Trim();if($h){$a+=@('-Hostname',$h)};if({{acceptRoutes}}){$a+='-AcceptRoutes'};if({{ssh}}){$a+='-EnableSsh'};& powershell.exe @a 2>&1|Out-String"
     },
     {
       "id": "ts-status",
@@ -75,7 +75,7 @@
       "api": "ps-exec",
       "usePrelude": true,
       "tags": ["Tailscale", "状态"],
-      "command": "$t=Get-TailscaleExe;$r=(& $t status --json 2>$null|Out-String);if(-not $r.Trim()){throw 'tailscale status returned nothing, is tailscaled running?'};$j=$r|ConvertFrom-Json;$p=@($j.Peer.PSObject.Properties.Value);[PSCustomObject]@{Backend=$j.BackendState;Self=$j.Self.HostName;IPs=($j.Self.TailscaleIPs -join ', ');Peers=$p.Count;Online=@($p|Where-Object{$_.Online}).Count;Version=$j.Version}|Format-List|Out-String"
+      "command": "$t=Get-TailscaleExe;$r=(& $t status --json 2>$null|Out-String);if(-not $r.Trim()){throw 'tailscale status returned nothing, is tailscaled running?'};$j=$r|ConvertFrom-Json;$p=@($j.Peer.PSObject.Properties.Value);[PSCustomObject]@{Backend=$j.BackendState;Self=$j.Self.HostName;IPs=($j.Self.TailscaleIPs -join ', ');Peers=$p.Count;Online=@($p|Where-Object{$_.Online}).Count;AuthURL=$j.AuthURL;Version=$j.Version}|Format-List|Out-String"
     },
     {
       "id": "ts-ip",
@@ -93,7 +93,7 @@
       "api": "ps-exec",
       "usePrelude": true,
       "tags": ["Tailscale", "节点"],
-      "command": "$t=Get-TailscaleExe;$r=(& $t status --json 2>$null|Out-String);if(-not $r.Trim()){throw 'tailscale status returned nothing'};$j=$r|ConvertFrom-Json;$p=@($j.Peer.PSObject.Properties.Value);if($p.Count -eq 0){'no peers'};$p|Select-Object HostName,@{N='IP';E={$_.TailscaleIPs[0]}},OS,Online,@{N='LastSeen';E={$_.LastSeen}}|Sort-Object Online -Descending|Format-Table -AutoSize|Out-String"
+      "command": "$t=Get-TailscaleExe;$r=(& $t status --json 2>$null|Out-String);if(-not $r.Trim()){throw 'tailscale status returned nothing'};$j=$r|ConvertFrom-Json;$p=@($j.Peer.PSObject.Properties.Value);if($p.Count -eq 0){'no peers';return};$p|Select-Object HostName,@{N='IP';E={$_.TailscaleIPs[0]}},OS,Online,@{N='LastSeen';E={$_.LastSeen}}|Sort-Object Online -Descending|Format-Table -AutoSize|Out-String"
     },
     {
       "id": "ts-ping",
@@ -125,9 +125,9 @@
       "params": [
         {
           "key": "port",
-          "label": "本地端口",
+          "label": "本地端口（Web Bridge 默认 18999，原 59997 也可填）",
           "type": "number",
-          "default": 59997,
+          "default": 18999,
           "min": 1,
           "max": 65535
         },
@@ -200,7 +200,7 @@
       "confirm": true,
       "timeoutMs": 300000,
       "tags": ["Tailscale", "卸载"],
-      "command": "$s=Get-Service Tailscale -ErrorAction SilentlyContinue;if($s){Stop-Service Tailscale -Force -ErrorAction SilentlyContinue};$u=Join-Path $env:ProgramFiles 'Tailscale\\uninstall.exe';if(Test-Path -LiteralPath $u){Start-Process -FilePath $u -ArgumentList '/S' -Wait}else{$u2=Join-Path (Get-SandboxUserHome) 'scoop\\apps\\tailscale';if(Test-Path -LiteralPath $u2){Remove-Item -LiteralPath $u2 -Recurse -Force}};Get-Service Tailscale -ErrorAction SilentlyContinue|Select-Object Name,Status|Format-Table -AutoSize|Out-String"
+      "command": "$uHome=Get-SandboxUserHome;$s=@('if(Get-Service Tailscale -EA SilentlyContinue){try{Stop-Service Tailscale -Force -EA Stop}catch{}}','$u=Join-Path $env:ProgramFiles ''Tailscale\\uninstall.exe''','if(Test-Path -LiteralPath $u){Start-Process -FilePath $u -ArgumentList ''/S'' -Wait}else{$u2='''+(Join-Path $uHome 'scoop\\apps\\tailscale')+''';if(Test-Path -LiteralPath $u2){Remove-Item -LiteralPath $u2 -Recurse -Force -EA SilentlyContinue}}','Get-Service Tailscale -EA SilentlyContinue|Select-Object Name,Status|Format-Table -AutoSize');Invoke-ElevatedBlock ($s -join \"`n\")"
     }
   ]
 }

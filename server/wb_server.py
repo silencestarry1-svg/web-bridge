@@ -42,7 +42,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "4.2.0"
+SERVER_VERSION = "4.2.1"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -1127,6 +1127,7 @@ def trigger_self_upgrade(listen_port: int, base_url: str = "", token: str = "") 
             try:
                 p = subprocess.Popen(
                     cmd,
+                    cwd=str(tmp_dir),
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,

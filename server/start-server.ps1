@@ -385,6 +385,9 @@ if (-not $SkipSync) {
         }
         Write-Output ('[2/4] Staged & verified ' + $filesToSync.Count + ' files in ' + $syncSec + 's (' + $usedBase + ')')
 
+        # Release our own CWD handle in case we were launched from inside $appRoot
+        try { Set-Location -LiteralPath $env:TEMP } catch {}
+
         # Stop previous listener cleanly before atomic directory swap
         Stop-PortListener -TargetPort $Port
 
@@ -396,10 +399,14 @@ if (-not $SkipSync) {
                 Move-Item -LiteralPath $appRoot -Destination $prevDir -Force
                 $swappedFromPrev = $true
             } catch {
-                # Fallback if an external handle locked a subdir: copy staging into appRoot
+                # Fallback if an external terminal/explorer locked $appRoot: still snapshot backup into $prevDir first!
+                try {
+                    New-Item -ItemType Directory -Force -Path $prevDir | Out-Null
+                    Copy-Item -Path (Join-Path $appRoot '*') -Destination $prevDir -Recurse -Force -ErrorAction SilentlyContinue
+                } catch {}
                 Copy-Item -Path (Join-Path $stageDir '*') -Destination $appRoot -Recurse -Force
                 Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
-                $swappedFromPrev = $false
+                $swappedFromPrev = Test-Path -LiteralPath (Join-Path $prevDir 'server\wb_server.py')
             }
         }
         if (Test-Path -LiteralPath $stageDir) {

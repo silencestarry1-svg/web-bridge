@@ -67,7 +67,7 @@
       "api": "ps-exec",
       "usePrelude": true,
       "tags": ["SSH", "状态"],
-      "command": "$h=Get-SandboxUserHome;$env:PATH=\"$(Join-Path $h 'scoop\\shims');$env:SystemRoot\\System32\\OpenSSH;$env:PATH\";'User: '+(& whoami);$s=Get-Service sshd -ErrorAction SilentlyContinue;if($s){$s|Select-Object Name,Status,StartType|Format-Table -AutoSize|Out-String}else{'sshd not registered'};Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue|Select-Object LocalAddress,LocalPort,OwningProcess|Format-Table -AutoSize|Out-String;Get-Command ssh,ssh-keygen,sshd -ErrorAction SilentlyContinue|Select-Object Name,Source|Format-Table -AutoSize|Out-String"
+      "command": "$h=Get-SandboxUserHome;$env:PATH=\"$(Join-Path $h 'scoop\\shims');$env:SystemRoot\\System32\\OpenSSH;$env:PATH\";'User: '+(& whoami);try{$ts=Get-TailscaleExe;$tip=(& $ts ip -4 2>$null|Out-String).Trim();if($tip -match '^100\\.'){'SSH via Tailscale: ssh '+$env:USERNAME+'@'+$tip}}catch{};$s=Get-Service sshd -ErrorAction SilentlyContinue;if($s){$s|Select-Object Name,Status,StartType|Format-Table -AutoSize|Out-String}else{'sshd not registered'};Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue|Select-Object LocalAddress,LocalPort,OwningProcess|Format-Table -AutoSize|Out-String;Get-Command ssh,ssh-keygen,sshd -ErrorAction SilentlyContinue|Select-Object Name,Source|Format-Table -AutoSize|Out-String"
     },
     {
       "id": "ssh-client-keygen",

@@ -19,7 +19,8 @@ v3.0.0 彻底重构为**前后端分离架构**：不再强绑定机器内置的
    - **命令与终端始终并列**：左侧紧凑可选命令列表 + 中间参数检视面板 + 右侧可拖拽宽度的常驻黑底终端（窄屏 / MuMu 自动切换「工作区 / 终端」标签）。
    - **免系统 Explorer 的完整 Web 桌面**（专为受限沙箱打造）：
      - `📁 文件`：盘符与常用目录书签、目录浏览、**内置深色代码编辑器**（自动识别 UTF-8 / UTF-8 BOM / GBK，`Ctrl+S` 保存、保存并运行）、新建文件/目录、上传/下载、重命名/删除、**「在此开终端」**。
-     - `🚀 应用`：自动扫描本机与 Scoop 已装软件一键启动、快速运行任意 `.exe` / `ms-windows-store://` / URL（支持管理员权限）、**实时进程查杀**、**跨端剪贴板读写同步**。
+     - `🚀 应用`：**📥 装机与环境配置中心**（统一维护 `config/software-catalog.json` + 自定义增删软件，单选/多选勾选安装，一键切换**「🌐 直链直装优先」/「🪣 Scoop 安装优先」**，装完自动应用 **Shell / Git 账户 / SSH 公钥与 config / Tailscale AuthKey / Pip 源 / 全局环境变量 / 收尾脚本**，支持整套方案 JSON 导入导出）、应用启动器、进程查杀、剪贴板同步。
+     - **🌐 Tailscale 顶栏三端联动**（与「本机 127.0.0.1」「MuMu 10.0.2.2」并列）：自动读取本机 `100.x` 地址与 Tailnet 节点，一键复制远程 Web 桌面/SSH 地址、放行 18999 防火墙、并发扫描在线节点的 `:18999` 服务并一键切换远程管控多台机器。
      - `🔧 59997`：一键部署自有服务端、通用手动启动命令、独立 `59997` 交互控制台。
 4. **模板缺陷修复**
    - Prelude 缓存按版本号命名（`wb-prelude-v3.0.0.ps1`），避免旧缓存遮蔽新增辅助函数；
@@ -73,6 +74,7 @@ v3.0.0 彻底重构为**前后端分离架构**：不再强绑定机器内置的
 | 桌面 | `GET /api/apps` / `POST /api/launch` | 扫描本机与 Scoop 应用、独立启动程序/URL/管理员运行 |
 | 进程 | `GET /api/processes` / `POST /api/processes/kill` | 实时进程过滤列表与结束进程 |
 | 剪贴板 | `GET /api/clipboard` / `POST /api/clipboard` | 主机系统剪贴板读写 |
+| Tailscale | `GET /api/tailscale/status` / `POST /api/tailscale/firewall` | 读取本机 Tailscale IP 与对端节点、一键放行 Web Bridge 端口防火墙 |
 | 兼容 | `POST /v1/taskmanager/exec` | 向下兼容原 59997 JSON 响应格式 |
 
 ---

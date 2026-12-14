@@ -19,12 +19,35 @@ function writeStorage(key, value) {
   }
 }
 
+export const DEFAULT_DEPLOY_PROFILE = {
+  defaultShell: "powershell.exe",
+  quteStartUrl: "http://127.0.0.1:18999/",
+  gitName: "",
+  gitEmail: "",
+  tsAuthKey: "",
+  tsHostname: "",
+  tsAcceptRoutes: false,
+  sshPubKeys:
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFdxBu5vEIuiuMXD4f7IbFbT2ADGfayvqOc+K1iVDzfv win11-yx4cvs9he\\administrator@TOC-2022-TEST1\n" +
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKd370g2q1qL9XIw7UWrNcpiqlloi1zlw5H1y5Yfsbyt sky@DESKTOP-0A0V7FI",
+  sshConfig:
+    "Host flyjp\n" +
+    "    HostName 20.89.120.152\n" +
+    "    Port 22\n" +
+    "    User azureuser\n" +
+    "    IdentityFile ~/.ssh/id_ed25519\n" +
+    "    IdentitiesOnly yes\n",
+  pipPackages: "requests httpx rich",
+  envVars: "",
+  postScript: ""
+};
+
 const DEFAULT_PERSISTED = {
-  backendMode: "agent", // "agent" (:18999 own server) | "taskmanager" (:59997 fallback)
-  agentBaseUrl: "",     // auto-filled on boot (same-origin or 127.0.0.1:18999 / 10.0.2.2:18999)
+  backendMode: "agent",
+  agentBaseUrl: "",
   agentToken: "",
-  tmBaseUrl: "",        // auto-filled on boot (127.0.0.1:59997 / 10.0.2.2:59997)
-  activeNav: "commands", // "commands" | "files" | "apps" | "tm"
+  tmBaseUrl: "",
+  activeNav: "commands",
   activeGroupId: "all",
   selectedTemplateId: "run-check-health",
   terminalShell: "ps",
@@ -35,6 +58,7 @@ const DEFAULT_PERSISTED = {
   favorites: [
     "run-check-health",
     "wb-install",
+    "software-batch-deploy",
     "ts-install",
     "sshd-standalone",
     "app-list",
@@ -42,7 +66,17 @@ const DEFAULT_PERSISTED = {
   ],
   customTemplates: [],
   history: [],
-  timeoutMs: 180000
+  timeoutMs: 180000,
+  // Unified Software & Auto-Config Deployment state
+  selectedSoftwareIds: ["lightwan", "qutebrowser", "wezterm", "neovim"],
+  softwareInstallMode: "direct", // "direct" | "scoop"
+  softwareMirror: "https://ghfast.top/",
+  softwareAutoLaunch: true,
+  customSoftware: [],
+  hiddenSoftwareIds: [],
+  deployProfile: { ...DEFAULT_DEPLOY_PROFILE },
+  // Tailscale linkage saved remote nodes
+  tailscaleNodes: [] // [{ id, name, ip, port, token }]
 };
 
 export function createStore(initialRuntime = {}) {
@@ -58,7 +92,17 @@ export function createStore(initialRuntime = {}) {
           paramValues: parsed.paramValues && typeof parsed.paramValues === "object" ? parsed.paramValues : {},
           favorites: Array.isArray(parsed.favorites) ? parsed.favorites : DEFAULT_PERSISTED.favorites,
           customTemplates: Array.isArray(parsed.customTemplates) ? parsed.customTemplates : [],
-          history: Array.isArray(parsed.history) ? parsed.history.slice(0, MAX_HISTORY) : []
+          history: Array.isArray(parsed.history) ? parsed.history.slice(0, MAX_HISTORY) : [],
+          selectedSoftwareIds: Array.isArray(parsed.selectedSoftwareIds)
+            ? parsed.selectedSoftwareIds
+            : DEFAULT_PERSISTED.selectedSoftwareIds,
+          customSoftware: Array.isArray(parsed.customSoftware) ? parsed.customSoftware : [],
+          hiddenSoftwareIds: Array.isArray(parsed.hiddenSoftwareIds) ? parsed.hiddenSoftwareIds : [],
+          deployProfile: {
+            ...DEFAULT_DEPLOY_PROFILE,
+            ...(parsed.deployProfile && typeof parsed.deployProfile === "object" ? parsed.deployProfile : {})
+          },
+          tailscaleNodes: Array.isArray(parsed.tailscaleNodes) ? parsed.tailscaleNodes : []
         };
       }
     } catch (_) {}
@@ -67,12 +111,14 @@ export function createStore(initialRuntime = {}) {
   let state = {
     ...persisted,
     searchQuery: "",
-    mobilePane: "workspace", // "workspace" | "terminal"
-    runningTask: null,       // { taskId, title, backend, startedAt, liveText }
+    mobilePane: "workspace",
+    runningTask: null,
     lastResult: null,
     agentHealth: { status: "idle", online: false, info: null, latencyMs: null, message: "未连接" },
     tmHealth: { status: "idle", online: false, latencyMs: null, message: "未检测" },
-    openFile: null,          // { path, name, content, savedContent, encoding, dirty }
+    tailscaleStatus: null, // live response from GET /api/tailscale/status
+    openFile: null,
+    appsSubTab: "deploy", // "deploy" | "apps" | "procs" | "clipboard"
     runtime: {
       mode: "local",
       isSelfHosted: false,
@@ -102,7 +148,15 @@ export function createStore(initialRuntime = {}) {
       favorites: state.favorites,
       customTemplates: state.customTemplates,
       history: state.history.slice(0, MAX_HISTORY),
-      timeoutMs: state.timeoutMs
+      timeoutMs: state.timeoutMs,
+      selectedSoftwareIds: state.selectedSoftwareIds,
+      softwareInstallMode: state.softwareInstallMode,
+      softwareMirror: state.softwareMirror,
+      softwareAutoLaunch: state.softwareAutoLaunch,
+      customSoftware: state.customSoftware,
+      hiddenSoftwareIds: state.hiddenSoftwareIds,
+      deployProfile: state.deployProfile,
+      tailscaleNodes: state.tailscaleNodes
     };
     writeStorage(STORAGE_KEY, JSON.stringify(snapshot));
   }
@@ -167,17 +221,69 @@ export function createStore(initialRuntime = {}) {
   function upsertCustomTemplate(tpl) {
     const list = [...state.customTemplates];
     const idx = list.findIndex((item) => item.id === tpl.id);
-    if (idx >= 0) {
-      list[idx] = tpl;
-    } else {
-      list.unshift(tpl);
-    }
+    if (idx >= 0) list[idx] = tpl;
+    else list.unshift(tpl);
     setState({ customTemplates: list });
   }
 
   function deleteCustomTemplate(templateId) {
     setState({
       customTemplates: state.customTemplates.filter((item) => item.id !== templateId)
+    });
+  }
+
+  function updateDeployProfile(patch, notify = false) {
+    setState(
+      { deployProfile: { ...state.deployProfile, ...patch } },
+      { persist: true, notify }
+    );
+  }
+
+  function toggleSoftwareSelected(id) {
+    const set = new Set(state.selectedSoftwareIds || []);
+    if (set.has(id)) set.delete(id);
+    else set.add(id);
+    setState({ selectedSoftwareIds: Array.from(set) });
+  }
+
+  function upsertCustomSoftware(item) {
+    const list = [...(state.customSoftware || [])];
+    const idx = list.findIndex((x) => x.id === item.id);
+    if (idx >= 0) list[idx] = item;
+    else list.push(item);
+    const sel = new Set(state.selectedSoftwareIds || []);
+    sel.add(item.id);
+    setState({ customSoftware: list, selectedSoftwareIds: Array.from(sel) });
+  }
+
+  function deleteSoftwareItem(id, isCustom) {
+    const sel = (state.selectedSoftwareIds || []).filter((x) => x !== id);
+    if (isCustom) {
+      setState({
+        customSoftware: (state.customSoftware || []).filter((x) => x.id !== id),
+        selectedSoftwareIds: sel
+      });
+    } else {
+      const hidden = Array.from(new Set([...(state.hiddenSoftwareIds || []), id]));
+      setState({ hiddenSoftwareIds: hidden, selectedSoftwareIds: sel });
+    }
+  }
+
+  function restoreHiddenSoftware() {
+    setState({ hiddenSoftwareIds: [] });
+  }
+
+  function upsertTailscaleNode(node) {
+    const list = [...(state.tailscaleNodes || [])];
+    const idx = list.findIndex((n) => n.id === node.id || (n.ip === node.ip && String(n.port) === String(node.port)));
+    if (idx >= 0) list[idx] = { ...list[idx], ...node };
+    else list.unshift({ id: node.id || "ts_" + Date.now().toString(36), ...node });
+    setState({ tailscaleNodes: list });
+  }
+
+  function deleteTailscaleNode(id) {
+    setState({
+      tailscaleNodes: (state.tailscaleNodes || []).filter((n) => n.id !== id)
     });
   }
 
@@ -190,6 +296,13 @@ export function createStore(initialRuntime = {}) {
     addHistoryEntry,
     clearHistory,
     upsertCustomTemplate,
-    deleteCustomTemplate
+    deleteCustomTemplate,
+    updateDeployProfile,
+    toggleSoftwareSelected,
+    upsertCustomSoftware,
+    deleteSoftwareItem,
+    restoreHiddenSoftware,
+    upsertTailscaleNode,
+    deleteTailscaleNode
   };
 }

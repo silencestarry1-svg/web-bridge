@@ -267,6 +267,7 @@ $filesToSync = @(
     'styles/workbench.css',
     'config/endpoints.json',
     'config/scoopfile.json',
+    'config/software-catalog.json',
     'src/boot.js',
     'src/main.js',
     'src/core/state.js',
@@ -325,6 +326,14 @@ if ($Token) {
     $argStr += (' --token "' + $safeTok + '"')
 }
 
+# Best-effort allow inbound TCP on $Port in Windows Firewall so Tailscale / LAN peers can connect
+try {
+    $ruleName = "WebBridge-Agent-$Port"
+    if (-not (Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue)) {
+        New-NetFirewallRule -Name $ruleName -DisplayName "Web Bridge Agent ($Port)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort $Port -ErrorAction SilentlyContinue | Out-Null
+    }
+} catch {}
+
 $launched = Start-DetachedDaemon -ExePath $py -ArgString $argStr -WorkDir $appRoot
 Write-Output ('[3/4] Spawned PID=' + $launched.Pid + ' via ' + $launched.Method)
 
@@ -344,6 +353,15 @@ for ($i = 0; $i -lt 30; $i++) {
             Write-Output ('[4/4] OK: wb_server v' + $resp.version + ' running (PID=' + $resp.pid + ', Python=' + $resp.pythonVersion + ', total=' + $totalSec + 's)')
             Write-Output ('PC URL  : http://127.0.0.1:' + $Port + '/')
             Write-Output ('MuMu URL: http://10.0.2.2:' + $Port + '/')
+            try {
+                $tsBin = @((Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'), (Join-Path $uHome 'scoop\apps\tailscale\current\tailscale.exe'), (Join-Path $uHome 'scoop\shims\tailscale.exe')) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+                if ($tsBin) {
+                    $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+                    $tsIp = (& $tsBin ip -4 2>$null | Out-String).Trim()
+                    $ErrorActionPreference = $prev
+                    if ($tsIp -match '^100\.') { Write-Output ('TS URL  : http://' + $tsIp + ':' + $Port + '/') }
+                }
+            } catch {}
             break
         }
     } catch {}

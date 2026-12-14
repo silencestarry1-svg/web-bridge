@@ -50,6 +50,8 @@ export function getDefaultParamsForTemplate(template, savedValues = {}) {
       values[param.key] = param.min !== undefined ? param.min : 0;
     } else if (param.type === "switch") {
       values[param.key] = false;
+    } else if (param.type === "checklist") {
+      values[param.key] = Array.isArray(param.default) ? [...param.default] : [];
     } else {
       values[param.key] = "";
     }
@@ -74,9 +76,10 @@ export function buildPreludePreamble() {
 function rewriteHostReachableUrl(urlStr) {
   try {
     const u = new URL(urlStr);
-    // MuMu uses 10.0.2.2 to reach the Windows host; commands run ON the Windows host where
-    // 10.0.2.2 is unreachable and loopback is 127.0.0.1.
-    if (u.hostname === "10.0.2.2") {
+    // Commands run ON the target Windows host:
+    // - MuMu uses 10.0.2.2 to reach the Windows host (unreachable from Windows itself).
+    // - Remote Tailscale clients visit http://100.x:18999/ where 127.0.0.1 is always faster & avoids hairpin NAT.
+    if (u.hostname === "10.0.2.2" || (/^100\./.test(u.hostname) && u.port)) {
       u.hostname = "127.0.0.1";
       return u.toString();
     }
@@ -155,6 +158,10 @@ export function compileTemplateCommand(
     if (paramDef && paramDef.type === "switch") {
       return val ? String(paramDef.trueValue ?? "$true") : String(paramDef.falseValue ?? "$false");
     }
+    if (paramDef && paramDef.type === "checklist") {
+      const arr = Array.isArray(val) ? val : String(val || "").split(/[,\s]+/).filter(Boolean);
+      return escapePowerShellSingleQuoted(arr.join(","));
+    }
     return String(val ?? "");
   });
 
@@ -195,6 +202,39 @@ export function shouldRequireConfirm(template, rawValues = {}) {
     return false;
   }
   return Boolean(template.confirm);
+}
+
+export function buildSoftwareDeployCommand({
+  items = [],
+  mode = "direct",
+  mirror = "https://ghfast.top/",
+  autoLaunch = true,
+  profile = {},
+  includePrelude = true
+}) {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new Error("请至少勾选一个要安装的软件或服务");
+  }
+  const cleanItems = items.map((it) => ({
+    id: it.id,
+    name: it.name,
+    direct: it.direct || null,
+    scoop: it.scoop || null,
+    postScript: it.postScript || ""
+  }));
+  const payload = {
+    mode: mode === "scoop" ? "scoop" : "direct",
+    mirror: mirror ?? "https://ghfast.top/",
+    autoLaunch: Boolean(autoLaunch),
+    items: cleanItems,
+    profile: {
+      ...profile,
+      wbUrl: resolveAssetUrl("scripts/wb.ps1")
+    }
+  };
+  const b64 = encodeUtf8Base64(JSON.stringify(payload));
+  const body = `$j=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${b64}'));Invoke-SoftwareDeploy -SpecJson $j`;
+  return includePrelude ? buildPreludePreamble() + body : body;
 }
 
 export async function fetchJsonResource(url, bustCache = false) {

@@ -1,0 +1,302 @@
+{
+  "version": "3.2.0",
+  "presets": [
+    {
+      "id": "starter",
+      "name": "⚡ 开局常用",
+      "items": ["lightwan", "qutebrowser", "wezterm", "neovim", "7zip", "git", "python"]
+    },
+    {
+      "id": "remote",
+      "name": "🔐 远程通道 (SSH+TS)",
+      "items": ["openssh", "tailscale"]
+    },
+    {
+      "id": "reverse",
+      "name": "🔬 逆向与开发套件",
+      "items": ["temurin25-jdk", "ghidra", "x64dbg", "imhex"]
+    },
+    {
+      "id": "tools",
+      "name": "🧰 效率终端工具",
+      "items": ["wezterm", "neovim", "yazi", "neohtop", "qutebrowser"]
+    }
+  ],
+  "items": [
+    {
+      "id": "lightwan",
+      "name": "LightWAN",
+      "category": "网络与远程",
+      "description": "国内直连 SD-WAN 客户端",
+      "defaultChecked": true,
+      "configHint": "下载校验并自动拉起",
+      "configKind": "launch",
+      "direct": {
+        "url": "https://www.lightwan.com.cn/download/windows",
+        "type": "EXE",
+        "destFile": "LightWANSetup.exe",
+        "minBytes": 1048576,
+        "silentArgs": ""
+      },
+      "scoop": null
+    },
+    {
+      "id": "qutebrowser",
+      "name": "qutebrowser",
+      "category": "浏览器与文件",
+      "description": "轻量 Vim 键位浏览器 (v3.7.0)",
+      "defaultChecked": true,
+      "configHint": "自动配 PATH 与默认主页",
+      "configKind": "qutebrowser",
+      "direct": {
+        "url": "https://github.com/qutebrowser/qutebrowser/releases/download/v3.7.0/qutebrowser-3.7.0-amd64.exe",
+        "type": "EXE",
+        "destFile": "qutebrowser-3.7.0-amd64.exe",
+        "minBytes": 50000000,
+        "silentArgs": "/S"
+      },
+      "scoop": {
+        "bucket": "extras",
+        "pkg": "qutebrowser"
+      }
+    },
+    {
+      "id": "wezterm",
+      "name": "WezTerm",
+      "category": "终端与编辑",
+      "description": "GPU 加速现代终端",
+      "defaultChecked": true,
+      "configHint": "自动写 .wezterm.lua 默认 Shell",
+      "configKind": "wezterm",
+      "direct": {
+        "url": "https://github.com/wezterm/wezterm/releases/download/20240203-110809-5046fc22/WezTerm-20240203-110809-5046fc22-setup.exe",
+        "type": "EXE",
+        "destFile": "WezTermSetup.exe",
+        "minBytes": 5000000,
+        "silentArgs": "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
+      },
+      "scoop": {
+        "bucket": "extras",
+        "pkg": "wezterm"
+      }
+    },
+    {
+      "id": "neovim",
+      "name": "Neovim",
+      "category": "终端与编辑",
+      "description": "现代 Vim 终端编辑器 (v0.12.6)",
+      "defaultChecked": true,
+      "configHint": "自动配 PATH 与 EDITOR=nvim",
+      "configKind": "neovim",
+      "direct": {
+        "url": "https://github.com/neovim/neovim/releases/download/v0.12.6/nvim-win64.msi",
+        "type": "MSI",
+        "destFile": "nvim-win64.msi",
+        "minBytes": 5000000,
+        "silentArgs": "/qn /norestart"
+      },
+      "scoop": {
+        "bucket": "main",
+        "pkg": "neovim"
+      }
+    },
+    {
+      "id": "yazi",
+      "name": "Yazi",
+      "category": "浏览器与文件",
+      "description": "极速终端文件管理器 (v26.9.1)",
+      "defaultChecked": false,
+      "configHint": "解压至 Tools\\yazi 并加入 PATH",
+      "configKind": "path",
+      "direct": {
+        "url": "https://github.com/sxyazi/yazi/releases/download/v26.9.1/yazi-x86_64-pc-windows-msvc.zip",
+        "type": "ZIP",
+        "destFile": "yazi.zip",
+        "extractDir": "Tools\\yazi",
+        "minBytes": 1000000
+      },
+      "scoop": {
+        "bucket": "main",
+        "pkg": "yazi"
+      }
+    },
+    {
+      "id": "7zip",
+      "name": "7-Zip",
+      "category": "基础工具",
+      "description": "高效压缩解压工具",
+      "defaultChecked": false,
+      "configHint": "自动加入 PATH",
+      "configKind": "path",
+      "direct": {
+        "url": "https://www.7-zip.org/a/7z2409-x64.exe",
+        "type": "EXE",
+        "destFile": "7zSetup.exe",
+        "minBytes": 1000000,
+        "silentArgs": "/S"
+      },
+      "scoop": {
+        "bucket": "main",
+        "pkg": "7zip"
+      }
+    },
+    {
+      "id": "neohtop",
+      "name": "NeoHtop",
+      "category": "基础工具",
+      "description": "图形化系统进程监控",
+      "defaultChecked": false,
+      "configHint": "静默或向导安装",
+      "configKind": "launch",
+      "direct": {
+        "url": "https://github.com/Abdenasser/neohtop/releases/download/v1.3.0/NeoHtop_1.3.0_x64-setup.exe",
+        "type": "EXE",
+        "destFile": "NeoHtopSetup.exe",
+        "minBytes": 1000000,
+        "silentArgs": "/S"
+      },
+      "scoop": {
+        "bucket": "extras",
+        "pkg": "neohtop"
+      }
+    },
+    {
+      "id": "tailscale",
+      "name": "Tailscale",
+      "category": "网络与远程",
+      "description": "点对点加密组网（自动联动顶部 Tailscale 切换）",
+      "defaultChecked": false,
+      "configHint": "自动注册服务 + 使用下方 AuthKey 入网",
+      "configKind": "tailscale",
+      "direct": {
+        "url": "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi",
+        "type": "MSI",
+        "destFile": "tailscale-setup-latest-amd64.msi",
+        "minBytes": 20000000,
+        "silentArgs": "/qn /norestart"
+      },
+      "scoop": {
+        "bucket": "extras",
+        "pkg": "tailscale"
+      }
+    },
+    {
+      "id": "openssh",
+      "name": "OpenSSH (sshd)",
+      "category": "网络与远程",
+      "description": "SSH 服务端与客户端（内置优先，Scoop 兜底）",
+      "defaultChecked": false,
+      "configHint": "自动开 22 端口 + 设 Shell + 写公钥与 ~/.ssh/config",
+      "configKind": "openssh",
+      "direct": null,
+      "scoop": {
+        "bucket": "main",
+        "pkg": "openssh"
+      }
+    },
+    {
+      "id": "python",
+      "name": "Python (Scoop 最新版)",
+      "category": "开发与逆向",
+      "description": "独立于沙箱自带旧版，全新安装 Python 3",
+      "defaultChecked": false,
+      "configHint": "自动配清华 Pip 源 + 安装下方预装库",
+      "configKind": "python",
+      "direct": null,
+      "scoop": {
+        "bucket": "main",
+        "pkg": "python"
+      }
+    },
+    {
+      "id": "git",
+      "name": "Git",
+      "category": "开发与逆向",
+      "description": "分布式版本控制工具",
+      "defaultChecked": false,
+      "configHint": "自动配下方 Git 账户名/邮箱与防换行改写",
+      "configKind": "git",
+      "direct": null,
+      "scoop": {
+        "bucket": "main",
+        "pkg": "git"
+      }
+    },
+    {
+      "id": "temurin25-jdk",
+      "name": "Temurin JDK 25",
+      "category": "开发与逆向",
+      "description": "Eclipse Temurin OpenJDK 25（Ghidra 必需）",
+      "defaultChecked": false,
+      "configHint": "自动写 JAVA_HOME 与 bin PATH",
+      "configKind": "jdk",
+      "direct": null,
+      "scoop": {
+        "bucket": "java",
+        "pkg": "temurin25-jdk"
+      }
+    },
+    {
+      "id": "ghidra",
+      "name": "Ghidra",
+      "category": "开发与逆向",
+      "description": "NSA 开源反编译与逆向分析平台",
+      "defaultChecked": false,
+      "configHint": "自动联动配置 JAVA_HOME",
+      "configKind": "jdk",
+      "direct": null,
+      "scoop": {
+        "bucket": "extras",
+        "pkg": "ghidra"
+      }
+    },
+    {
+      "id": "x64dbg",
+      "name": "x64dbg",
+      "category": "开发与逆向",
+      "description": "Windows x64/x32 开源动态调试器",
+      "defaultChecked": false,
+      "configHint": "自动加入 Scoop shims",
+      "configKind": "path",
+      "direct": null,
+      "scoop": {
+        "bucket": "extras",
+        "pkg": "x64dbg"
+      }
+    },
+    {
+      "id": "imhex",
+      "name": "ImHex",
+      "category": "开发与逆向",
+      "description": "现代十六进制编辑器 (v1.38.1)",
+      "defaultChecked": false,
+      "configHint": "支持直链 MSI 或 Scoop 安装",
+      "configKind": "path",
+      "direct": {
+        "url": "https://github.com/WerWolv/ImHex/releases/download/v1.38.1/imhex-1.38.1-Windows-x86_64.msi",
+        "type": "MSI",
+        "destFile": "imhex-1.38.1-Windows-x86_64.msi",
+        "minBytes": 15000000,
+        "silentArgs": "/qn /norestart"
+      },
+      "scoop": {
+        "bucket": "extras",
+        "pkg": "imhex"
+      }
+    },
+    {
+      "id": "windows-terminal",
+      "name": "Windows Terminal",
+      "category": "终端与编辑",
+      "description": "微软现代多标签终端（Scoop 免商店直装）",
+      "defaultChecked": false,
+      "configHint": "自动加入 Scoop shims",
+      "configKind": "path",
+      "direct": null,
+      "scoop": {
+        "bucket": "extras",
+        "pkg": "windows-terminal"
+      }
+    }
+  ]
+}

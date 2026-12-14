@@ -3,6 +3,8 @@ import {
   detectDefaultUrls,
   checkAgentHealth,
   autoProbeAgentUrls,
+  fetchTailscaleStatus,
+  openAgentFirewall,
   killAgentTask,
   executeAgentStreamSyncStart,
   executeTaskManagerSyncStart
@@ -10,7 +12,8 @@ import {
 import {
   fetchJsonResource,
   loadTemplateCatalog,
-  assembleCatalog
+  assembleCatalog,
+  buildPreludePreamble
 } from "./core/template-engine.js";
 import { showToast } from "./ui/dom.js";
 import { createTopbar } from "./ui/topbar.js";
@@ -40,6 +43,7 @@ async function bootstrapApp() {
   };
 
   let endpointsConfig;
+  let softwareCatalog = { items: [], presets: [] };
   let repoGroups = [];
   let catalog = { groups: [], allTemplates: [] };
 
@@ -49,6 +53,10 @@ async function bootstrapApp() {
     appEl.innerHTML = `<div style="padding:32px;color:#b91c1c;font-family:system-ui">加载 config/endpoints.json 失败：${err.message}</div>`;
     return;
   }
+
+  try {
+    softwareCatalog = await fetchJsonResource(new URL("config/software-catalog.json", runtime.baseRoot).toString());
+  } catch (_) {}
 
   const store = createStore(runtime);
   const detected = detectDefaultUrls(endpointsConfig);
@@ -156,6 +164,18 @@ async function bootstrapApp() {
   let appsView;
   let commandView;
 
+  async function refreshTailscaleStatus({ notify = true } = {}) {
+    const s = store.getState();
+    if (!s.agentHealth || !s.agentHealth.online) return null;
+    try {
+      const ts = await fetchTailscaleStatus(s.agentBaseUrl, s.agentToken);
+      store.setState({ tailscaleStatus: ts }, { persist: false, notify });
+      return ts;
+    } catch (_) {
+      return null;
+    }
+  }
+
   async function probeAgent(overrideUrl, { silent = false } = {}) {
     const s = store.getState();
     const targetUrl = overrideUrl || s.agentBaseUrl;
@@ -169,8 +189,9 @@ async function bootstrapApp() {
     if (!silent) {
       showToast(health.online ? `🟢 自有服务端已连接 (${health.latencyMs}ms)` : `🟠 连接失败: ${health.message}`);
     }
-    if (health.online && filesView) {
-      filesView.resetLoaded();
+    if (health.online) {
+      if (filesView) filesView.resetLoaded();
+      refreshTailscaleStatus({ notify: true });
     }
     return health;
   }
@@ -387,6 +408,9 @@ async function bootstrapApp() {
         bustCache: true,
         customTemplates: store.getState().customTemplates
       });
+      try {
+        softwareCatalog = await fetchJsonResource(new URL("config/software-catalog.json", targetRoot).toString(), true);
+      } catch (_) {}
       repoGroups = loaded.groups.filter((g) => !g.isCustomGroup);
       catalog = loaded;
       store.setState(
@@ -408,7 +432,45 @@ async function bootstrapApp() {
     onProbeAgent: (url) => probeAgent(url),
     onAutoDetectAgent: () => autoDetectAgent(),
     onHotReloadTemplates: () => hotReloadTemplates(),
-    onForceUpdateApp: () => runtime.forceUpdateApp && runtime.forceUpdateApp()
+    onForceUpdateApp: () => runtime.forceUpdateApp && runtime.forceUpdateApp(),
+    onRefreshTailscale: (opts) => refreshTailscaleStatus(opts),
+    onConnectTailscalePeer: ({ ip, port = 18999 }) => {
+      const nextAgent = `http://${ip}:${port}`;
+      const nextTm = `http://${ip}:59997`;
+      store.setState({
+        agentBaseUrl: nextAgent,
+        tmBaseUrl: nextTm,
+        backendMode: "agent",
+        terminalCwd: "",
+        fsPath: ""
+      });
+      probeAgent(nextAgent);
+    },
+    onOpenFirewall: async () => {
+      const s = store.getState();
+      let port = 18999;
+      try {
+        port = Number(new URL(s.agentBaseUrl).port) || 18999;
+      } catch (_) {}
+      try {
+        const res = await openAgentFirewall(s.agentBaseUrl, s.agentToken, port);
+        showToast(`🛡️ 防火墙 TCP ${port} 已放行 (${res.output || "OK"})`);
+      } catch (err) {
+        showToast("放行防火墙失败（可能需要管理员权限）: " + err.message, 3800);
+      }
+    },
+    onExposeTailscaleServe: () => {
+      const s = store.getState();
+      let port = 18999;
+      try {
+        port = Number(new URL(s.agentBaseUrl).port) || 18999;
+      } catch (_) {}
+      runCommand({
+        title: `Tailscale Serve 暴露 :${port}`,
+        shell: "ps",
+        command: `${buildPreludePreamble()}$t=Get-TailscaleExe;& $t serve --http=80 --bg ("http://127.0.0.1:${port}") 2>&1|Out-String;'--- serve status ---';& $t serve status 2>&1|Out-String`
+      });
+    }
   });
 
   commandView = createCommandView({
@@ -422,6 +484,9 @@ async function bootstrapApp() {
         store.setState({ mobilePane: "terminal" }, { persist: false, notify: true });
       }
       showToast("已填入右侧终端输入框");
+    },
+    onOpenDeployCenter: () => {
+      store.setState({ activeNav: "apps", appsSubTab: "deploy", mobilePane: "workspace" });
     }
   });
 
@@ -437,7 +502,16 @@ async function bootstrapApp() {
 
   appsView = createAppsView({
     container: paneMap.apps,
-    store
+    store,
+    getSoftwareCatalog: () => softwareCatalog,
+    onRunCommand: (opts) => runCommand(opts),
+    onSendToTerminal: ({ command, shell }) => {
+      terminalDock.setDraft(command, shell);
+      if (window.innerWidth <= 960) {
+        store.setState({ mobilePane: "terminal" }, { persist: false, notify: true });
+      }
+      showToast("已填入右侧终端输入框");
+    }
   });
 
   const tmView = createTmBootstrapView({

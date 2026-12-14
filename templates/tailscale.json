@@ -79,12 +79,12 @@
     },
     {
       "id": "ts-ip",
-      "title": "🔢 本机 Tailscale IP",
-      "subtitle": "输出本机分配到的 100.x 地址，方便填到别处",
+      "title": "🔢 本机 Tailscale IP & Web 桌面远程地址",
+      "subtitle": "输出本机 100.x 地址及可直接远程打开的 Web Bridge 桌面地址",
       "api": "ps-exec",
       "usePrelude": true,
       "tags": ["Tailscale", "IP"],
-      "command": "$t=Get-TailscaleExe;& $t ip -4 2>&1|Out-String"
+      "command": "$t=Get-TailscaleExe;$ip=(& $t ip -4 2>&1|Out-String).Trim();'Tailscale IP : '+$ip;if($ip -match '^100\\.'){'Web Bridge   : http://'+$ip+':18999/';'SSH Command  : ssh '+$env:USERNAME+'@'+$ip}"
     },
     {
       "id": "ts-peers",

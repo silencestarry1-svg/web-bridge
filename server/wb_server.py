@@ -38,7 +38,7 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-SERVER_VERSION = "3.1.0"
+SERVER_VERSION = "3.2.0"
 STARTED_AT = time.time()
 
 # Active running processes keyed by task_id -> {proc, cwd, cmd, started_at}
@@ -394,6 +394,115 @@ def list_running_processes(query: str = "", limit: int = 120):
             pass
 
 
+def find_tailscale_exe() -> str:
+    home = get_sandbox_user_home()
+    candidates = [
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"Tailscale\tailscale.exe"),
+        os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), r"Tailscale\tailscale.exe"),
+        str(home / "scoop" / "apps" / "tailscale" / "current" / "tailscale.exe"),
+        str(home / "scoop" / "shims" / "tailscale.exe"),
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return c
+    return shutil.which("tailscale") or ""
+
+
+def get_tailscale_status(listen_port: int = 18999) -> dict:
+    ts = find_tailscale_exe()
+    if not ts:
+        return {
+            "ok": True,
+            "installed": False,
+            "backendState": "NotInstalled",
+            "self": None,
+            "peers": [],
+            "authUrl": "",
+            "version": "",
+        }
+    try:
+        out = subprocess.check_output(
+            [ts, "status", "--json"],
+            stderr=subprocess.DEVNULL,
+            env=get_process_env(),
+            timeout=5,
+        )
+        data = json.loads(decode_console_line(out))
+    except Exception as exc:
+        return {
+            "ok": True,
+            "installed": True,
+            "backendState": "Stopped",
+            "error": str(exc),
+            "self": None,
+            "peers": [],
+            "authUrl": "",
+            "version": "",
+        }
+
+    self_obj = data.get("Self") or {}
+    self_ips = self_obj.get("TailscaleIPs") or []
+    self_ipv4 = next((ip for ip in self_ips if "." in str(ip)), self_ips[0] if self_ips else "")
+    peers_raw = data.get("Peer") or {}
+    peers = []
+    for peer in peers_raw.values():
+        p_ips = peer.get("TailscaleIPs") or []
+        p_ipv4 = next((ip for ip in p_ips if "." in str(ip)), p_ips[0] if p_ips else "")
+        peers.append({
+            "hostName": peer.get("HostName") or "",
+            "dnsName": str(peer.get("DNSName") or "").rstrip("."),
+            "ip": p_ipv4,
+            "ips": p_ips,
+            "os": peer.get("OS") or "",
+            "online": bool(peer.get("Online", False)),
+            "lastSeen": peer.get("LastSeen") or "",
+        })
+    peers.sort(key=lambda x: (not x["online"], x["hostName"].lower()))
+
+    return {
+        "ok": True,
+        "installed": True,
+        "backendState": data.get("BackendState") or "",
+        "version": data.get("Version") or "",
+        "authUrl": data.get("AuthURL") or "",
+        "self": {
+            "hostName": self_obj.get("HostName") or "",
+            "dnsName": str(self_obj.get("DNSName") or "").rstrip("."),
+            "ip": self_ipv4,
+            "ips": self_ips,
+            "agentUrl": f"http://{self_ipv4}:{listen_port}/" if self_ipv4 else "",
+        },
+        "peers": peers,
+    }
+
+
+def open_firewall_port(port: int) -> dict:
+    port = max(1, min(65535, int(port)))
+    rule_name = f"WebBridge-Agent-{port}"
+    ps_cmd = (
+        f"if (-not (Get-NetFirewallRule -Name '{rule_name}' -ErrorAction SilentlyContinue)) {{ "
+        f"New-NetFirewallRule -Name '{rule_name}' -DisplayName 'Web Bridge Agent ({port})' "
+        f"-Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort {port} | Out-Null; "
+        f"'added' }} else {{ 'exists' }}"
+    )
+    args, tmp = build_shell_command(ps_cmd, "ps")
+    try:
+        proc = subprocess.run(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=get_process_env(),
+            timeout=12,
+        )
+        out = decode_console_line(proc.stdout).strip()
+        return {"ok": proc.returncode == 0, "rule": rule_name, "port": port, "output": out}
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 def read_host_clipboard() -> str:
     args, tmp = build_shell_command("$c = Get-Clipboard -Raw; if ($c) { [Console]::Out.Write($c) }", "ps")
     try:
@@ -695,6 +804,11 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/processes":
             q = (qs.get("q") or [""])[0]
             self._send_json(200, {"ok": True, "processes": list_running_processes(q)})
+            return
+
+        if path == "/api/tailscale/status":
+            listen_port = self.server.server_port
+            self._send_json(200, get_tailscale_status(listen_port))
             return
 
         if path == "/api/clipboard":
@@ -999,6 +1113,12 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             else:
                 os.kill(pid, 9)
             self._send_json(200, {"ok": True, "killedPid": pid})
+            return
+
+        if path == "/api/tailscale/firewall":
+            port = int(body.get("port") or self.server.server_port)
+            res = open_firewall_port(port)
+            self._send_json(200 if res.get("ok") else 500, res)
             return
 
         if path == "/api/clipboard":

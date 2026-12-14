@@ -61,6 +61,11 @@ export function normalizeBaseUrl(rawInput) {
   return parsed.origin + parsed.pathname.replace(/\/+$/, "");
 }
 
+export function isTailscaleHost(hostname = "") {
+  const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  return /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(h) || h.endsWith(".ts.net");
+}
+
 export function inspectBrowserContext(baseUrl) {
   let isCrossOriginIframe = false;
   try {
@@ -86,17 +91,20 @@ export function inspectBrowserContext(baseUrl) {
   } catch (_) {}
 
   const mumu = isLikelyMuMu();
+  const isTailscale = isTailscaleHost(hostname);
   let envMismatchHint = null;
-  if (mumu && isLoopback) {
-    envMismatchHint = {
-      targetHost: "10.0.2.2",
-      message: "检测到当前为 MuMu / 安卓环境：127.0.0.1 指向模拟器自身，建议切换至 10.0.2.2。"
-    };
-  } else if (!mumu && hostname === "10.0.2.2") {
-    envMismatchHint = {
-      targetHost: "127.0.0.1",
-      message: "检测到当前为桌面浏览器：10.0.2.2 仅在 MuMu 内有效，本机浏览器建议切换至 127.0.0.1。"
-    };
+  if (!isTailscale) {
+    if (mumu && isLoopback) {
+      envMismatchHint = {
+        targetHost: "10.0.2.2",
+        message: "检测到当前为 MuMu / 安卓环境：127.0.0.1 指向模拟器自身，建议切换至 10.0.2.2。"
+      };
+    } else if (!mumu && hostname === "10.0.2.2") {
+      envMismatchHint = {
+        targetHost: "127.0.0.1",
+        message: "检测到当前为桌面浏览器：10.0.2.2 仅在 MuMu 内有效，本机浏览器建议切换至 127.0.0.1。"
+      };
+    }
   }
 
   return {
@@ -104,6 +112,7 @@ export function inspectBrowserContext(baseUrl) {
     protocol: window.location.protocol,
     isCrossOriginIframe,
     isLoopback,
+    isTailscale,
     hostname,
     permissionName,
     policyAllowed,
@@ -218,6 +227,14 @@ export function getAgentDownloadUrl(baseUrl, token, filePath) {
   url.searchParams.set("path", filePath);
   if (token && token.trim()) url.searchParams.set("token", token.trim());
   return url.toString();
+}
+
+export async function fetchTailscaleStatus(baseUrl, token = "") {
+  return agentGet(baseUrl, token, "/api/tailscale/status");
+}
+
+export async function openAgentFirewall(baseUrl, token = "", port = 18999) {
+  return agentPost(baseUrl, token, "/api/tailscale/firewall", { port });
 }
 
 export async function killAgentTask(baseUrl, token, taskId) {

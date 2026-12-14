@@ -10,7 +10,8 @@ export function createCommandView({
   store,
   getCatalog,
   onRunCommand,
-  onSendToTerminal
+  onSendToTerminal,
+  onOpenDeployCenter
 }) {
   let armedId = null;
   let armTimer = null;
@@ -95,6 +96,35 @@ export function createCommandView({
         <div class="param-field" style="display:flex;align-items:center;gap:8px">
           <input type="checkbox" id="${escapeHtml(inputId)}" data-param-key="${escapeHtml(param.key)}" style="width:16px;height:16px" ${val ? "checked" : ""} />
           <label for="${escapeHtml(inputId)}" style="margin:0;cursor:pointer">${escapeHtml(param.label || param.key)}</label>
+        </div>
+      `;
+    }
+    if (param.type === "checklist") {
+      const checkedSet = new Set(Array.isArray(val) ? val : String(val || "").split(",").filter(Boolean));
+      const opts = param.options || [];
+      return `
+        <div class="param-field" data-checklist-key="${escapeHtml(param.key)}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px">
+            <label style="margin:0">${escapeHtml(param.label || param.key)} (<span data-cl-count="${escapeHtml(param.key)}">${checkedSet.size}</span>/${opts.length})</label>
+            <div style="display:flex;gap:4px">
+              <button type="button" class="btn btn-ghost btn-xs" data-cl-all="${escapeHtml(param.key)}">全选</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-cl-none="${escapeHtml(param.key)}">清空</button>
+            </div>
+          </div>
+          <div class="checklist-grid">
+            ${opts
+              .map((o) => {
+                const v = typeof o === "object" ? o.value : o;
+                const l = typeof o === "object" ? o.label : o;
+                return `
+                  <label class="checklist-item">
+                    <input type="checkbox" data-cl-item="${escapeHtml(param.key)}" value="${escapeHtml(v)}" ${checkedSet.has(v) ? "checked" : ""} />
+                    <span>${escapeHtml(l)}</span>
+                  </label>
+                `;
+              })
+              .join("")}
+          </div>
         </div>
       `;
     }
@@ -192,6 +222,15 @@ export function createCommandView({
       </div>
 
       ${
+        tpl.openDeployCenter
+          ? `<div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:7px;padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+               <span style="font-size:12px;color:#1e40af">💡 需要<strong>增删自定义软件</strong>或配置 <strong>Git账户 / SSH公钥 / Tailscale Key / 环境变量</strong>？</span>
+               <button type="button" class="btn btn-primary btn-xs" id="insp-open-deploy">⚙️ 打开装机与环境配置中心</button>
+             </div>`
+          : ""
+      }
+
+      ${
         hasParams
           ? `<div class="param-box">${tpl.params.map((p) => renderParamField(tpl.id, p, vals[p.key])).join("")}</div>`
           : `<div style="font-size:12px;color:var(--text-muted);background:var(--bg-subtle);padding:8px 10px;border-radius:6px;border:1px solid var(--border)">
@@ -247,6 +286,49 @@ export function createCommandView({
       el.addEventListener("input", update);
       el.addEventListener("change", update);
     });
+
+    // Checklist multi-select bindings
+    const syncChecklist = (key) => {
+      const checked = Array.from(inspectorSlot.querySelectorAll(`[data-cl-item="${key}"]:checked`)).map((c) => c.value);
+      store.setTemplateParam(tpl.id, key, checked);
+      const cntEl = inspectorSlot.querySelector(`[data-cl-count="${key}"]`);
+      if (cntEl) cntEl.textContent = String(checked.length);
+      disarm();
+      const nextVals = getDefaultParamsForTemplate(tpl, store.getState().paramValues[tpl.id] || {});
+      const pre = inspectorSlot.querySelector("#insp-preview");
+      if (pre) {
+        try {
+          pre.textContent = compileTemplateCommand(tpl, nextVals, {
+            includePrelude: false,
+            strictTaskManager: store.getState().backendMode === "taskmanager"
+          });
+        } catch (e) {
+          pre.textContent = "# " + e.message;
+        }
+      }
+    };
+    inspectorSlot.querySelectorAll("[data-cl-item]").forEach((cb) => {
+      cb.addEventListener("change", () => syncChecklist(cb.getAttribute("data-cl-item")));
+    });
+    inspectorSlot.querySelectorAll("[data-cl-all]").forEach((btn) => {
+      btn.onclick = () => {
+        const key = btn.getAttribute("data-cl-all");
+        inspectorSlot.querySelectorAll(`[data-cl-item="${key}"]`).forEach((c) => { c.checked = true; });
+        syncChecklist(key);
+      };
+    });
+    inspectorSlot.querySelectorAll("[data-cl-none]").forEach((btn) => {
+      btn.onclick = () => {
+        const key = btn.getAttribute("data-cl-none");
+        inspectorSlot.querySelectorAll(`[data-cl-item="${key}"]`).forEach((c) => { c.checked = false; });
+        syncChecklist(key);
+      };
+    });
+
+    const deployJump = inspectorSlot.querySelector("#insp-open-deploy");
+    if (deployJump && typeof onOpenDeployCenter === "function") {
+      deployJump.onclick = () => onOpenDeployCenter();
+    }
 
     inspectorSlot.querySelector("#insp-star").onclick = () => store.toggleFavorite(tpl.id);
 

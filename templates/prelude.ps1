@@ -346,7 +346,7 @@ function Get-KnownAppTable {
         [pscustomobject]@{ Id = 'wt';          Name = 'Windows Terminal'; Paths = @((Join-Path $local 'Microsoft\WindowsApps\wt.exe')) }
         [pscustomobject]@{ Id = 'ghidra';      Name = 'Ghidra';           Paths = @((Join-Path $apps 'ghidra\current\ghidraRun.bat')) }
         [pscustomobject]@{ Id = 'x64dbg';      Name = 'x64dbg';           Paths = @((Join-Path $shim 'x64dbg.exe'), (Join-Path $apps 'x64dbg\current\release\x64\x64dbg.exe')) }
-        [pscustomobject]@{ Id = 'imhex';       Name = 'ImHex';            Paths = @((Join-Path $shim 'imhex.exe'), (Join-Path $apps 'imhex\current\ImHex.exe'), (Join-Path $pf 'ImHex\imhex.exe')) }
+        [pscustomobject]@{ Id = 'imhex';       Name = 'ImHex';            Paths = @((Join-Path $shim 'imhex.exe'), (Join-Path $apps 'imhex\current\ImHex.exe'), (Join-Path $pf 'ImHex\imhex-gui.exe'), (Join-Path $pf 'ImHex\imhex.exe')) }
         [pscustomobject]@{ Id = 'tailscale';   Name = 'Tailscale';        Paths = @((Join-Path $pf 'Tailscale\tailscale-ipn.exe'), (Join-Path $apps 'tailscale\current\tailscale-ipn.exe'), (Join-Path $shim 'tailscale-ipn.exe')) }
     )
 }
@@ -366,4 +366,294 @@ function Resolve-KnownApp([string]$Id) {
         if (Test-Path -LiteralPath $p) { return $p }
     }
     return $null
+}
+
+# Unified Software + Auto-Configuration Deployment Engine (Direct / Scoop switchable)
+function Apply-SoftwarePostConfig([string]$Id, [object]$Profile, [string]$InstalledPath = '', [string]$CustomScript = '', [bool]$AutoLaunch = $false) {
+    $h = Get-SandboxUserHome
+    $shellExe = if ($Profile -and $Profile.defaultShell) { [string]$Profile.defaultShell } else { 'powershell.exe' }
+
+    switch ($Id.ToLowerInvariant()) {
+        'wezterm' {
+            $shArgs = if ($shellExe -match 'cmd') { "'cmd.exe'" } elseif ($shellExe -match 'pwsh') { "'pwsh.exe', '-NoLogo'" } else { "'powershell.exe', '-NoLogo'" }
+            $lua = "return {`n  default_prog = { $shArgs },`n}`n"
+            [IO.File]::WriteAllText((Join-Path $h '.wezterm.lua'), $lua, (New-Object System.Text.UTF8Encoding($false)))
+            Add-SandboxUserPath @("$env:ProgramFiles\WezTerm")
+            Write-Output "[config] wezterm -> wrote ~/.wezterm.lua (default_prog=$shellExe)"
+        }
+        'neovim' {
+            Add-SandboxUserPath @("$env:ProgramFiles\Neovim\bin")
+            [Environment]::SetEnvironmentVariable('EDITOR', 'nvim', 'User')
+            $env:EDITOR = 'nvim'
+            Write-Output '[config] neovim -> PATH + EDITOR=nvim'
+        }
+        'qutebrowser' {
+            $qb = if ($InstalledPath) { $InstalledPath } else { Resolve-KnownApp 'qutebrowser' }
+            if ($qb) { Add-SandboxUserPath @((Split-Path -Parent $qb)) }
+            $qbCfgDir = Join-Path $env:APPDATA 'qutebrowser\config'
+            $qbCfg = Join-Path $qbCfgDir 'config.py'
+            if (-not (Test-Path -LiteralPath $qbCfg)) {
+                New-Item -ItemType Directory -Force -Path $qbCfgDir | Out-Null
+                $startUrl = if ($Profile -and $Profile.quteStartUrl) { [string]$Profile.quteStartUrl } else { 'http://127.0.0.1:18999/' }
+                $cfgBody = "config.load_autoconfig(False)`nc.url.start_pages = ['$startUrl']`nc.url.default_page = '$startUrl'`nc.auto_save.session = True`n"
+                [IO.File]::WriteAllText($qbCfg, $cfgBody, (New-Object System.Text.UTF8Encoding($false)))
+                Write-Output "[config] qutebrowser -> wrote $qbCfg (start=$startUrl)"
+            }
+            if ($AutoLaunch -and $qb) { Start-GuiOrLauncher -FilePath $qb | Out-Null }
+        }
+        'lightwan' {
+            $lw = if ($InstalledPath) { $InstalledPath } else { Resolve-KnownApp 'lightwan' }
+            if ($AutoLaunch -and $lw) { Start-GuiOrLauncher -FilePath $lw | Out-Null }
+        }
+        'python' {
+            $pyDir = Join-Path $h 'scoop\apps\python\current'
+            $pyExe = Join-Path $pyDir 'python.exe'
+            if (Test-Path -LiteralPath $pyExe) {
+                Add-SandboxUserPath @($pyDir, (Join-Path $pyDir 'Scripts'))
+                & $pyExe -m pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple 2>$null | Out-Null
+                Write-Output ('[config] python -> ' + (& $pyExe --version 2>&1) + ' + Tsinghua pip mirror')
+                $pips = if ($Profile -and $Profile.pipPackages) { [string]$Profile.pipPackages } else { '' }
+                $pkgArr = @($pips.Trim() -split '[\s,]+' | Where-Object { $_ })
+                if ($pkgArr.Count -gt 0) {
+                    Write-Output ('[config] pip install -> ' + ($pkgArr -join ' '))
+                    & $pyExe -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple @pkgArr 2>&1 | Out-String | Write-Output
+                }
+            }
+        }
+        'git' {
+            $env:PATH = "$(Join-Path $h 'scoop\shims');$env:PATH"
+            if (Get-Command git.exe -ErrorAction SilentlyContinue) {
+                & git.exe config --global core.autocrlf false 2>$null
+                if ($Profile -and $Profile.gitName -and ([string]$Profile.gitName).Trim()) {
+                    & git.exe config --global user.name ([string]$Profile.gitName).Trim() 2>$null
+                    Write-Output ('[config] git user.name = ' + ([string]$Profile.gitName).Trim())
+                }
+                if ($Profile -and $Profile.gitEmail -and ([string]$Profile.gitEmail).Trim()) {
+                    & git.exe config --global user.email ([string]$Profile.gitEmail).Trim() 2>$null
+                    Write-Output ('[config] git user.email = ' + ([string]$Profile.gitEmail).Trim())
+                }
+            }
+        }
+        'temurin25-jdk' {
+            $jdk = Join-Path $h 'scoop\apps\temurin25-jdk\current'
+            if (Test-Path -LiteralPath $jdk) {
+                Add-SandboxUserPath @((Join-Path $jdk 'bin'))
+                [Environment]::SetEnvironmentVariable('JAVA_HOME', $jdk, 'User')
+                $env:JAVA_HOME = $jdk
+                Write-Output ('[config] JAVA_HOME = ' + $jdk)
+            }
+        }
+        'ghidra' {
+            $jdk = Join-Path $h 'scoop\apps\temurin25-jdk\current'
+            if (Test-Path -LiteralPath $jdk) {
+                Add-SandboxUserPath @((Join-Path $jdk 'bin'))
+                [Environment]::SetEnvironmentVariable('JAVA_HOME', $jdk, 'User')
+                $env:JAVA_HOME = $jdk
+            }
+        }
+        'openssh' {
+            $wb = Install-WbScript -PrimaryUrl $(if ($Profile -and $Profile.wbUrl) { [string]$Profile.wbUrl } else { '' })
+            $pubKeys = if ($Profile -and $Profile.sshPubKeys) { [string]$Profile.sshPubKeys } else { '' }
+            $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $wb, '-Action', 'sshd')
+            if ($pubKeys.Trim()) {
+                $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($pubKeys))
+                $a += @('-PubKeyB64', $b64)
+            }
+            & powershell.exe @a 2>&1 | Out-String | Write-Output
+            $sshCfg = if ($Profile -and $Profile.sshConfig) { [string]$Profile.sshConfig } else { '' }
+            if ($sshCfg.Trim()) {
+                $d = Join-Path $h '.ssh'
+                New-Item -ItemType Directory -Force -Path $d | Out-Null
+                $cf = Join-Path $d 'config'
+                [IO.File]::WriteAllText($cf, ($sshCfg.TrimEnd() + "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+                Write-Output ('[config] wrote ~/.ssh/config -> ' + $cf)
+            }
+            if ($shellExe -match 'pwsh') {
+                $pwsh = Get-Command pwsh.exe -ErrorAction SilentlyContinue
+                if ($pwsh) {
+                    Invoke-ElevatedBlock ("Set-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value '" + $pwsh.Source.Replace("'", "''") + "'")
+                }
+            }
+        }
+        'tailscale' {
+            $wb = Install-WbScript -PrimaryUrl $(if ($Profile -and $Profile.wbUrl) { [string]$Profile.wbUrl } else { '' })
+            $tsKey = if ($Profile -and $Profile.tsAuthKey) { ([string]$Profile.tsAuthKey).Trim() } else { '' }
+            $tsHost = if ($Profile -and $Profile.tsHostname) { ([string]$Profile.tsHostname).Trim() } else { '' }
+            $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $wb, '-Action', 'tailscale')
+            if ($tsKey) { $a += @('-AuthKey', $tsKey) }
+            if ($tsHost) { $a += @('-Hostname', $tsHost) }
+            if ($Profile -and $Profile.tsAcceptRoutes) { $a += '-AcceptRoutes' }
+            & powershell.exe @a 2>&1 | Out-String | Write-Output
+        }
+        default {
+            if ($InstalledPath -and (Test-Path -LiteralPath $InstalledPath -PathType Leaf)) {
+                Add-SandboxUserPath @((Split-Path -Parent $InstalledPath))
+            }
+        }
+    }
+
+    if ($CustomScript -and $CustomScript.Trim()) {
+        Write-Output "[config] running custom postScript for $Id ..."
+        Invoke-Expression $CustomScript
+    }
+}
+
+function Invoke-SoftwareDeploy([string]$SpecJson) {
+    $spec = $SpecJson | ConvertFrom-Json
+    $mode = if ($spec.mode) { ([string]$spec.mode).ToLowerInvariant() } else { 'direct' }
+    $mirror = if ($null -ne $spec.mirror) { [string]$spec.mirror } else { 'https://ghfast.top/' }
+    $autoLaunch = [bool]$spec.autoLaunch
+    $profile = $spec.profile
+    $items = @($spec.items)
+    if ($items.Count -eq 0) { throw 'no software selected' }
+
+    $h = Get-SandboxUserHome
+    $d = Get-SandboxDownloadsDir
+
+    # 1. Apply global custom environment variables first
+    if ($profile -and $profile.envVars -and ([string]$profile.envVars).Trim()) {
+        foreach ($line in (([string]$profile.envVars) -split '\r?\n')) {
+            $trim = $line.Trim()
+            if (-not $trim -or $trim.StartsWith('#')) { continue }
+            $eq = $trim.IndexOf('=')
+            if ($eq -gt 0) {
+                $k = $trim.Substring(0, $eq).Trim()
+                $v = $trim.Substring($eq + 1).Trim()
+                if ($k) {
+                    [Environment]::SetEnvironmentVariable($k, $v, 'User')
+                    Set-Item -Path ("Env:" + $k) -Value $v
+                    Write-Output "[env] $k=$v"
+                }
+            }
+        }
+    }
+
+    # 2. Partition selected items into Scoop vs Direct (openssh/tailscale handled specially when needed)
+    $scoopItems = @()
+    $directItems = @()
+    $specialItems = @()
+    $neededBuckets = New-Object System.Collections.Generic.List[string]
+    $neededBuckets.Add('main')
+
+    foreach ($it in $items) {
+        $id = [string]$it.id
+        if ($id -eq 'openssh') {
+            $specialItems += $it
+            continue
+        }
+        $hasDirect = ($null -ne $it.direct -and $it.direct.url)
+        $hasScoop = ($null -ne $it.scoop -and $it.scoop.pkg)
+
+        if ($mode -eq 'scoop') {
+            if ($hasScoop) {
+                $scoopItems += $it
+                if ($it.scoop.bucket -and -not $neededBuckets.Contains([string]$it.scoop.bucket)) {
+                    $neededBuckets.Add([string]$it.scoop.bucket)
+                }
+            } elseif ($hasDirect) {
+                $directItems += $it
+            }
+        } else {
+            if ($hasDirect) {
+                $directItems += $it
+            } elseif ($hasScoop) {
+                $scoopItems += $it
+                if ($it.scoop.bucket -and -not $neededBuckets.Contains([string]$it.scoop.bucket)) {
+                    $neededBuckets.Add([string]$it.scoop.bucket)
+                }
+            }
+        }
+    }
+
+    # Auto-add temurin25-jdk if ghidra is selected via Scoop and jdk wasn't checked
+    if (($scoopItems | Where-Object { $_.id -eq 'ghidra' }) -and -not ($scoopItems | Where-Object { $_.id -eq 'temurin25-jdk' })) {
+        if (-not $neededBuckets.Contains('java')) { $neededBuckets.Add('java') }
+    }
+
+    # 3. Batch Scoop installation (one fast pass!)
+    if ($scoopItems.Count -gt 0) {
+        Write-Output ("=== [Scoop] installing " + $scoopItems.Count + " package(s) ===")
+        $scoopPs1 = Ensure-ScoopBucketsReady -BucketNames $neededBuckets.ToArray() -PreferredMirror $mirror
+        $pkgs = New-Object System.Collections.Generic.List[string]
+        $pkgs.Add('7zip')
+        $pkgs.Add('dark')
+        foreach ($it in $scoopItems) {
+            $specPkg = if ($it.scoop.bucket) { "$($it.scoop.bucket)/$($it.scoop.pkg)" } else { [string]$it.scoop.pkg }
+            if (-not $pkgs.Contains($specPkg)) { $pkgs.Add($specPkg) }
+            if ($it.id -eq 'ghidra' -and -not $pkgs.Contains('java/temurin25-jdk')) { $pkgs.Add('java/temurin25-jdk') }
+        }
+        $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        & $scoopPs1 install --no-update-scoop @($pkgs.ToArray()) 2>&1 | Out-String | Write-Output
+        $ErrorActionPreference = $prevEap
+        foreach ($it in $scoopItems) {
+            Apply-SoftwarePostConfig -Id ([string]$it.id) -Profile $profile -CustomScript ([string]$it.postScript) -AutoLaunch $autoLaunch
+        }
+    }
+
+    # 4. Direct downloads & installations
+    foreach ($it in $directItems) {
+        $id = [string]$it.id
+        $dirSpec = $it.direct
+        $existing = Resolve-KnownApp $id
+        if ($existing) {
+            Write-Output "[skip-install] $id already present: $existing"
+            Apply-SoftwarePostConfig -Id $id -Profile $profile -InstalledPath $existing -CustomScript ([string]$it.postScript) -AutoLaunch $autoLaunch
+            continue
+        }
+        Write-Output "=== [Direct] installing $id ==="
+        $destFile = if ($dirSpec.destFile) { [string]$dirSpec.destFile } else { "$id-setup.bin" }
+        $dlPath = Join-Path $d $destFile
+        $expType = if ($dirSpec.type) { ([string]$dirSpec.type).ToUpperInvariant() } else { 'ANY' }
+        $minBytes = if ($dirSpec.minBytes) { [long]$dirSpec.minBytes } else { 102400 }
+        $urls = Expand-GitHubMirrorUrls ([string]$dirSpec.url) $mirror
+        Invoke-RobustDownload -Urls $urls -DestPath $dlPath -ExpectedType $expType -MinBytes $minBytes | Out-Null
+
+        if ($expType -eq 'ZIP') {
+            $exRel = if ($dirSpec.extractDir) { [string]$dirSpec.extractDir } else { "Tools\$id" }
+            $exDir = Join-Path $h $exRel
+            Expand-Archive -LiteralPath $dlPath -DestinationPath $exDir -Force
+            $foundExe = Get-ChildItem -Path $exDir -Filter '*.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            $instPath = if ($foundExe) { $foundExe.FullName } else { $exDir }
+            if ($foundExe) { Add-SandboxUserPath @($foundExe.DirectoryName) }
+            Write-Output "[ok] extracted $id -> $exDir"
+            Apply-SoftwarePostConfig -Id $id -Profile $profile -InstalledPath $instPath -CustomScript ([string]$it.postScript) -AutoLaunch $autoLaunch
+        } elseif ($expType -eq 'MSI') {
+            $sArgs = if ($dirSpec.silentArgs) { ([string]$dirSpec.silentArgs -split '\s+') } else { @('/qn', '/norestart') }
+            $msiArgs = @('/i', $dlPath) + $sArgs
+            $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+            if ($isAdmin) {
+                Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait
+            } else {
+                $q = ($msiArgs | ForEach-Object { "'" + $_.Replace("'", "''") + "'" }) -join ','
+                Invoke-ElevatedBlock "Start-Process -FilePath 'msiexec.exe' -ArgumentList @($q) -Wait"
+            }
+            $instPath = Resolve-KnownApp $id
+            Write-Output "[ok] msi installed $id ($instPath)"
+            Apply-SoftwarePostConfig -Id $id -Profile $profile -InstalledPath ([string]$instPath) -CustomScript ([string]$it.postScript) -AutoLaunch $autoLaunch
+        } else {
+            $sArgsStr = if ($dirSpec.silentArgs) { ([string]$dirSpec.silentArgs).Trim() } else { '' }
+            if ($sArgsStr) {
+                Start-Process -FilePath $dlPath -ArgumentList ($sArgsStr -split '\s+') -Wait
+            } else {
+                Start-GuiOrLauncher -FilePath $dlPath | Out-Null
+            }
+            $instPath = Resolve-KnownApp $id
+            Write-Output "[ok] exe installed $id ($instPath)"
+            Apply-SoftwarePostConfig -Id $id -Profile $profile -InstalledPath ([string]$instPath) -CustomScript ([string]$it.postScript) -AutoLaunch $autoLaunch
+        }
+    }
+
+    # 5. System service items (e.g., OpenSSH)
+    foreach ($it in $specialItems) {
+        Write-Output ("=== [Service] configuring " + $it.id + " ===")
+        Apply-SoftwarePostConfig -Id ([string]$it.id) -Profile $profile -CustomScript ([string]$it.postScript) -AutoLaunch $autoLaunch
+    }
+
+    # 6. Global custom post-deploy script
+    if ($profile -and $profile.postScript -and ([string]$profile.postScript).Trim()) {
+        Write-Output '=== [Post-Deploy] running custom script ==='
+        Invoke-Expression ([string]$profile.postScript)
+    }
+
+    Write-Output ('=== Deploy complete (' + $items.Count + ' item(s), mode=' + $mode + ') ===')
 }

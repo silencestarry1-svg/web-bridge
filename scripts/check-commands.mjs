@@ -72,12 +72,13 @@ for (const group of manifest.groups || []) {
     let compiled = cmd;
     const params = Array.isArray(tpl.params) ? tpl.params : [];
     for (const p of params) {
-      const def = p.default !== undefined ? String(p.default) : "";
+      const def = Array.isArray(p.default) ? p.default.join(",") : p.default !== undefined ? String(p.default) : "";
+      const rawVal = p.type === "checklist" ? `'${def}'` : def;
       compiled = compiled
         .replace(new RegExp(`\\{\\{\\s*ps\\s*:\\s*${p.key}\\s*\\}\\}`, "g"), `'${def}'`)
         .replace(new RegExp(`\\{\\{\\s*num\\s*:\\s*${p.key}\\s*\\}\\}`, "g"), def || "0")
         .replace(new RegExp(`\\{\\{\\s*b64\\s*:\\s*${p.key}\\s*\\}\\}`, "g"), "B64")
-        .replace(new RegExp(`\\{\\{\\s*${p.key}\\s*\\}\\}`, "g"), def);
+        .replace(new RegExp(`\\{\\{\\s*${p.key}\\s*\\}\\}`, "g"), rawVal);
     }
     compiled = compiled
       .replace(/\{\{\s*url\s*:[^}]+\}\}/g, "https://cdn.example/x")

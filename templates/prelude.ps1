@@ -174,8 +174,8 @@ function Install-WbScript([string]$PrimaryUrl = '', [string]$PreferredMirror = '
     $urls = New-Object System.Collections.Generic.List[string]
     if ($PrimaryUrl) { $urls.Add($PrimaryUrl) }
     foreach ($u in @(
-        'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/scripts/wb.ps1',
-        'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/scripts/wb.ps1'
+        'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/scripts/wb.ps1',
+        'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/scripts/wb.ps1'
     )) {
         if (-not $urls.Contains($u)) { $urls.Add($u) }
     }

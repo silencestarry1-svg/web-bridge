@@ -196,7 +196,16 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
         return [PSCustomObject]@{ Ok = $false; Method = ''; Err = ($errs -join '; ') }
     }
 
-    # Step 1: Probe fastest working mirror using server/wb_server.py
+    # Step 1: Probe fastest working mirror using server/wb_server.py (with anti-downgrade guard against stale CDN!)
+    $curVer = $null
+    $liveSrv = Join-Path ($AppRoot -replace '\.staging$', '') 'server\wb_server.py'
+    if (Test-Path -LiteralPath $liveSrv) {
+        $liveTxt = Get-Content -LiteralPath $liveSrv -Raw -ErrorAction SilentlyContinue
+        if ($liveTxt -match 'SERVER_VERSION\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"') {
+            try { $curVer = [version]$Matches[1] } catch {}
+        }
+    }
+
     $winningBase = $null
     $winningMethod = ''
     $probeErrs = New-Object System.Collections.Generic.List[string]
@@ -205,6 +214,19 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
     foreach ($base in $bases) {
         $r = Invoke-SingleDownload -Url ($base + 'server/wb_server.py') -OutPath $probeTmp -MinLen 4096
         if ($r.Ok) {
+            # Reject stale CDN nodes serving an older version than what is already installed!
+            if ($curVer) {
+                $candTxt = Get-Content -LiteralPath $probeTmp -Raw -ErrorAction SilentlyContinue
+                if ($candTxt -match 'SERVER_VERSION\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"') {
+                    $candVer = $null
+                    try { $candVer = [version]$Matches[1] } catch {}
+                    if ($candVer -and ($candVer -lt $curVer)) {
+                        $probeErrs.Add("$base => stale v$candVer < installed v$curVer (skipped)")
+                        Remove-Item -LiteralPath $probeTmp -Force -ErrorAction SilentlyContinue
+                        continue
+                    }
+                }
+            }
             Move-Item -LiteralPath $probeTmp -Destination $probeDest -Force
             $winningBase = $base
             $winningMethod = $r.Method

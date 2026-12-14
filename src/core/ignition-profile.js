@@ -198,58 +198,75 @@ export function buildMiniIgnitionCommand({
 }
 
 /**
- * Build a DETACHED async Stage 1 bootstrap command specifically for 59997 TaskManager.
+ * Build a STRICT STAGE 1 DETACHED bootstrap command specifically for 59997 TaskManager.
  *
- * Returns in < 1 second via WMI Win32_Process.Create (zero synchronous download wait,
- * completely eliminates 59997 AbortError / timeout hangs!) while writing live progress
- * to `%TEMP%\wb-bootstrap.log` so the browser can stream status and auto-takeover :18999.
+ * Strict 2-Stage Rocket (v4.5):
+ *   1. Downloads ONLY 1 tiny 22 KB file (`server/wb_keeper.py`) across fast China mirrors (~0.5-1.5s)
+ *   2. Launches `python wb_keeper.py --port 18998 --webos-port 18999 --auto-bootstrap` DETACHED via WMI
+ *   3. Returns to 59997 in ~1.5s and IMMEDIATELY retires 59997 forever!
+ *   4. `:18998` Keeper handles downloading & starting Full WebOS (`:18999`) with live HTTP progress logs.
  */
-export function buildDetachedTmBootstrapCommand({ baseRoot, port = 18999, token = "" } = {}) {
+export function buildDetachedTmBootstrapCommand({
+  baseRoot,
+  port = 18999,
+  keeperPort = 18998,
+  token = "",
+  autoBootstrap = true
+} = {}) {
   const safePort = Math.max(1024, Math.min(65535, Number(port) || 18999));
+  const safeKeeper = Math.max(1024, Math.min(65535, Number(keeperPort) || 18998));
   const fallbackRoot = "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/";
   const primaryRoot = resolveFastPrimaryRoot(baseRoot);
-  const scriptUrls = Array.from(
+  const keeperUrls = Array.from(
     new Set([
-      primaryRoot + "server/start-server.ps1",
-      fallbackRoot + "server/start-server.ps1",
-      "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
-      "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
-      "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1"
+      primaryRoot + "server/wb_keeper.py",
+      fallbackRoot + "server/wb_keeper.py",
+      "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/wb_keeper.py",
+      "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/wb_keeper.py",
+      "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py"
     ])
   );
   const tokenArg =
-    token && String(token).trim() ? ` -Token '${String(token).trim().replace(/'/g, "''")}'` : "";
+    token && String(token).trim() ? ` --token "${String(token).trim().replace(/"/g, '\\"')}"` : "";
+  const autoArg = autoBootstrap ? " --auto-bootstrap" : "";
 
-  const workerLines = [
+  const scriptLines = [
     "$ErrorActionPreference='Continue'",
     "$ProgressPreference='SilentlyContinue'",
     "[Net.ServicePointManager]::SecurityProtocol=3072",
-    "$log=Join-Path $env:TEMP 'wb-bootstrap.log'",
-    "$f=Join-Path $env:TEMP 'wb-start-server.ps1'",
-    "'[0/4] Downloading start-server.ps1 ...' | Set-Content -LiteralPath $log -Encoding UTF8",
-    "Remove-Item -LiteralPath $f -Force -EA SilentlyContinue",
-    `$us=@(${scriptUrls.map((u) => `'${u}'`).join(",")})`,
-    "$got=$false",
+    `$kPort=${safeKeeper};$wPort=${safePort}`,
+    "$up=Get-NetTCPConnection -LocalPort $kPort -State Listen -EA SilentlyContinue",
+    "if($up){Write-Output ('STAGE1_KEEPER_ALREADY_UP port='+$kPort);exit 0}",
+    "$h=if(Test-Path 'C:\\Users\\cloudgame0'){'C:\\Users\\cloudgame0'}else{$HOME}",
+    "$kDir=Join-Path $h '.web-bridge\\keeper';New-Item -ItemType Directory -Force -Path $kDir|Out-Null",
+    "$kPy=Join-Path $kDir 'wb_keeper.py';$kLog=Join-Path $kDir 'keeper.log'",
+    "$appRoot=Join-Path $h 'Tools\\web-bridge'",
+    "$cands=@((Join-Path $h 'scoop\\apps\\python\\current\\python.exe'),(Join-Path $h 'scoop\\shims\\python.exe'),'D:\\python37\\python.exe','C:\\Python313\\python.exe','C:\\Python312\\python.exe','C:\\Python311\\python.exe','C:\\Python310\\python.exe')",
+    "$g=Get-Command python.exe -EA SilentlyContinue;if($g -and $g.Source -and ($g.Source -notmatch 'WindowsApps')){$cands+=$g.Source}",
+    "$py='';foreach($c in $cands){if($c -and (Test-Path -LiteralPath $c -PathType Leaf)){$v=& $c -c 'import sys;print(sys.version_info[0])' 2>$null;if($LASTEXITCODE -eq 0 -and ($v -match '^3')){$py=$c;break}}}",
+    "if(-not $py){throw 'No Python 3 found for Stage 1 Keeper'}",
+    `$us=@(${keeperUrls.map((u) => `'${u}'`).join(",")})`,
+    "$got=$false;Remove-Item -LiteralPath $kPy -Force -EA SilentlyContinue",
     "foreach($u in $us){",
-    "  try{& curl.exe -fsSL --connect-timeout 4 --max-time 10 $u -o $f 2>$null}catch{}",
-    "  if((Test-Path -LiteralPath $f) -and ((Get-Item -LiteralPath $f).Length -gt 200)){$got=$true;('[0/4] Downloaded via curl: '+$u)|Add-Content -LiteralPath $log -Encoding UTF8;break}",
-    "  try{Invoke-WebRequest -Uri $u -OutFile $f -UseBasicParsing -TimeoutSec 10;if((Test-Path -LiteralPath $f) -and ((Get-Item -LiteralPath $f).Length -gt 200)){$got=$true;('[0/4] Downloaded via iwr: '+$u)|Add-Content -LiteralPath $log -Encoding UTF8;break}}catch{}",
+    "  try{& curl.exe -fsSL --connect-timeout 4 --max-time 10 $u -o $kPy 2>$null}catch{}",
+    "  if((Test-Path -LiteralPath $kPy) -and ((Get-Item -LiteralPath $kPy).Length -gt 2000)){$got=$true;break}",
+    "  try{Invoke-WebRequest -Uri $u -OutFile $kPy -UseBasicParsing -TimeoutSec 10;if((Test-Path -LiteralPath $kPy) -and ((Get-Item -LiteralPath $kPy).Length -gt 2000)){$got=$true;break}}catch{}",
     "}",
-    "if(-not $got){'[ERR] Failed to download start-server.ps1 from all mirrors'|Add-Content -LiteralPath $log -Encoding UTF8;exit 1}",
-    `& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Port ${safePort} -BaseUrl '${primaryRoot}'${tokenArg} *>> $log`,
-    "('[done] exit='+$LASTEXITCODE)|Add-Content -LiteralPath $log -Encoding UTF8"
+    "if(-not $got){throw 'Failed to download server/wb_keeper.py from all mirrors'}",
+    "foreach($fp in @($kPort,$wPort)){try{if(-not (Get-NetFirewallRule -Name ('WebBridge-Agent-'+$fp) -EA SilentlyContinue)){New-NetFirewallRule -Name ('WebBridge-Agent-'+$fp) -DisplayName ('Web Bridge ('+$fp+')') -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort $fp -EA SilentlyContinue|Out-Null}}catch{}}",
+    `$a='\"'+$kPy+'\" --host 0.0.0.0 --port '+$kPort+' --webos-port '+$wPort+' --app-root \"'+$appRoot+'\" --base-url \"${primaryRoot}\" --log-file \"'+$kLog+'\"${tokenArg}${autoArg}'`,
+    "$cl='\"'+$py+'\" '+$a;$m='';$pidOut=0",
+    "try{$sc=[wmiclass]'Win32_ProcessStartup';$st=$sc.CreateInstance();$st.ShowWindow=0;$r=([wmiclass]'Win32_Process').Create($cl,$kDir,$st);if($r.ReturnValue -eq 0 -and $r.ProcessId){$m='WMI';$pidOut=[int]$r.ProcessId}}catch{}",
+    "if($pidOut -le 0){$pr=Start-Process -FilePath $py -ArgumentList $a -WorkingDirectory $kDir -WindowStyle Hidden -PassThru;$m='StartProcess';$pidOut=$pr.Id}",
+    "for($i=0;$i -lt 12;$i++){Start-Sleep -Milliseconds 250;if(Get-NetTCPConnection -LocalPort $kPort -State Listen -EA SilentlyContinue){break}}",
+    "Write-Output ('STAGE1_KEEPER_SPAWNED method='+$m+' pid='+$pidOut+' keeperPort='+$kPort+' webosPort='+$wPort)"
   ];
-  const workerB64 = btoa(workerLines.join("\r\n"));
+  const b64 = btoa(scriptLines.join("\r\n"));
 
   return (
-    `$w=Join-Path $env:TEMP 'wb-tm-boot.ps1';$l=Join-Path $env:TEMP 'wb-bootstrap.log';` +
-    `[IO.File]::WriteAllBytes($w,[Convert]::FromBase64String('${workerB64}'));` +
-    `'[0/4] Stage 1 detached bootstrapper queued...'|Set-Content -LiteralPath $l -Encoding UTF8;` +
-    `$cl='powershell.exe -NoProfile -ExecutionPolicy Bypass -File "'+$w+'"';` +
-    `$m='';$p=0;` +
-    `try{$sc=[wmiclass]'Win32_ProcessStartup';$st=$sc.CreateInstance();$st.ShowWindow=0;$r=([wmiclass]'Win32_Process').Create($cl,$env:TEMP,$st);if($r.ReturnValue -eq 0 -and $r.ProcessId){$m='WMI';$p=[int]$r.ProcessId}}catch{};` +
-    `if($p -le 0){$pr=Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "'+$w+'"') -WorkingDirectory $env:TEMP -WindowStyle Hidden -PassThru;$m='StartProcess';$p=$pr.Id};` +
-    `Write-Output ('STAGE1_SPAWNED method='+$m+' pid='+$p+' log='+$l)`
+    `$w=Join-Path $env:TEMP 'wb-stage1-keeper.ps1';` +
+    `[IO.File]::WriteAllBytes($w,[Convert]::FromBase64String('${b64}'));` +
+    `& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $w`
   );
 }
 

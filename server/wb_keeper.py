@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Web Bridge v4.2 — Independent Out-of-Band Keeper / Guardian (:18998)
-Zero third-party dependencies, Python 3.7+, intentionally tiny & ultra-stable.
+Web Bridge v4.5 — Stage 1 Mini Kernel & Out-of-Band Keeper Guardian (:18998)
+Zero third-party dependencies, Python 3.7+, single ~22 KB file that boots in < 1s.
 
-Runs from `~/.web-bridge/keeper/wb_keeper.py` (completely outside `Tools/web-bridge/`) so it:
-  1. Never locks or gets overwritten during WebOS (:18999) atomic staging upgrades.
-  2. Acts as a crash watchdog: automatically restarts :18999 if it exits unexpectedly (with backoff).
-  3. Provides an always-online Out-of-Band Rescue Console at http://<host>:18998/ (local, MuMu, Tailscale):
-       - Inspect :18999 health, current/previous backups, and server.log tail
-       - 1-click Restart :18999
-       - 1-click Rollback to `web-bridge.prev` if a bad update broke :18999
-       - 1-click Atomic Staging Upgrade from CDN (auto-rolls back on failure)
+Strict 2-Stage Rocket Role:
+  Stage 1 (:18998 Keeper/Mini) — starts first (from 59997 or 1-line Mini command), retiring 59997 immediately.
+  Stage 2 (:18999 Full WebOS)  — downloaded, verified (py_compile), launched, monitored, upgraded & rolled back
+                                 autonomously by :18998 with real-time progress logs exposed via /api/keeper/status.
+
+Runs from `~/.web-bridge/keeper/wb_keeper.py` (outside `Tools/web-bridge/`) so it never locks or gets
+overwritten during atomic staging upgrades of :18999.
 """
 
 import argparse
@@ -21,6 +20,7 @@ import os
 import re
 import shutil
 import socketserver
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-KEEPER_VERSION = "4.2.3"
+KEEPER_VERSION = "4.5.0"
 STARTED_AT = time.time()
 
 AUTH_TOKEN = ""
@@ -41,11 +41,53 @@ DEFAULT_BASE_URL = "https://ghfast.top/https://raw.githubusercontent.com/silence
 PYTHON_EXE = sys.executable
 
 OP_LOCK = threading.Lock()
+LOG_LOCK = threading.Lock()
 WATCHDOG_ENABLED = True
 OP_IN_PROGRESS = False
+OP_PHASE = "idle"
+OP_ERROR = ""
 CRASH_RESTARTS = 0
 LAST_OP_MSG = ""
 LAST_OP_AT = 0
+LIVE_OP_LINES = []
+
+
+def _append_op_log(line: str):
+    txt = str(line or "").rstrip("\r\n")
+    if not txt:
+        return
+    ts = time.strftime("%H:%M:%S")
+    entry = f"[{ts}] {txt}" if not txt.startswith("[") else txt
+    with LOG_LOCK:
+        LIVE_OP_LINES.append(entry)
+        if len(LIVE_OP_LINES) > 200:
+            del LIVE_OP_LINES[:-150]
+    try:
+        upg_log = Path(tempfile.gettempdir()) / "wb-self-upgrade.log"
+        with open(str(upg_log), "a", encoding="utf-8", errors="replace") as fh:
+            fh.write(entry + "\n")
+    except OSError:
+        pass
+
+
+def _reset_op_log(header: str = ""):
+    with LOG_LOCK:
+        LIVE_OP_LINES.clear()
+    try:
+        upg_log = Path(tempfile.gettempdir()) / "wb-self-upgrade.log"
+        upg_log.write_text("", encoding="utf-8")
+    except OSError:
+        pass
+    if header:
+        _append_op_log(header)
+
+
+def _get_live_op_log(max_chars: int = 3500) -> str:
+    with LOG_LOCK:
+        if LIVE_OP_LINES:
+            joined = "\n".join(LIVE_OP_LINES)
+            return joined[-max_chars:] if len(joined) > max_chars else joined
+    return _read_upgrade_log(max_chars)
 
 
 def _probe_webos(timeout: float = 2.0) -> dict:
@@ -143,28 +185,49 @@ def _prev_dir() -> Path:
     return APP_ROOT.parent / (APP_ROOT.name + ".prev")
 
 
+def _has_installed_webos() -> bool:
+    return (APP_ROOT / "server" / "wb_server.py").is_file()
+
+
 def do_restart_webos() -> dict:
-    global OP_IN_PROGRESS, LAST_OP_MSG, LAST_OP_AT
+    global OP_IN_PROGRESS, OP_PHASE, OP_ERROR, LAST_OP_MSG, LAST_OP_AT
     with OP_LOCK:
         OP_IN_PROGRESS = True
+        OP_PHASE = "restarting"
+        OP_ERROR = ""
+        _reset_op_log(f"[Keeper] 正在重启主 WebOS (:{WEBOS_PORT})...")
         try:
             _kill_port_listener(WEBOS_PORT)
             time.sleep(0.35)
             res = _spawn_webos_detached()
-            LAST_OP_MSG = f"restart {'ok' if res.get('ok') else 'failed'} (pid={res.get('pid')})"
+            ok = bool(res.get("ok"))
+            OP_PHASE = "done" if ok else "failed"
+            OP_ERROR = "" if ok else str(res.get("error") or "restart failed")
+            LAST_OP_MSG = f"restart {'ok' if ok else 'failed'} (pid={res.get('pid')})"
             LAST_OP_AT = int(time.time() * 1000)
+            _append_op_log(f"[Keeper] {LAST_OP_MSG}")
             return res
+        except Exception as exc:
+            OP_PHASE = "failed"
+            OP_ERROR = str(exc)
+            LAST_OP_MSG = f"restart error: {exc}"
+            LAST_OP_AT = int(time.time() * 1000)
+            _append_op_log(f"[Keeper] ❌ {LAST_OP_MSG}")
+            return {"ok": False, "error": str(exc)}
         finally:
             OP_IN_PROGRESS = False
 
 
 def do_rollback_webos() -> dict:
-    global OP_IN_PROGRESS, LAST_OP_MSG, LAST_OP_AT
+    global OP_IN_PROGRESS, OP_PHASE, OP_ERROR, LAST_OP_MSG, LAST_OP_AT
     with OP_LOCK:
         prev = _prev_dir()
         if not (prev / "server" / "wb_server.py").is_file():
             return {"ok": False, "error": f"No previous backup found at {prev}"}
         OP_IN_PROGRESS = True
+        OP_PHASE = "rolling_back"
+        OP_ERROR = ""
+        _reset_op_log(f"[Keeper] 正在原子回滚至上一版本 ({prev})...")
         try:
             _kill_port_listener(WEBOS_PORT)
             time.sleep(0.45)
@@ -175,12 +238,19 @@ def do_rollback_webos() -> dict:
                 os.replace(str(APP_ROOT), str(broken))
             os.replace(str(prev), str(APP_ROOT))
             res = _spawn_webos_detached()
-            LAST_OP_MSG = f"rollback {'ok' if res.get('ok') else 'failed'}"
+            ok = bool(res.get("ok"))
+            OP_PHASE = "done" if ok else "failed"
+            OP_ERROR = "" if ok else str(res.get("error") or "rollback failed")
+            LAST_OP_MSG = f"rollback {'ok' if ok else 'failed'}"
             LAST_OP_AT = int(time.time() * 1000)
+            _append_op_log(f"[Keeper] {LAST_OP_MSG}")
             return {"rolledBackFrom": str(prev), **res}
         except Exception as exc:
+            OP_PHASE = "failed"
+            OP_ERROR = str(exc)
             LAST_OP_MSG = f"rollback error: {exc}"
             LAST_OP_AT = int(time.time() * 1000)
+            _append_op_log(f"[Keeper] ❌ {LAST_OP_MSG}")
             return {"ok": False, "error": str(exc)}
         finally:
             OP_IN_PROGRESS = False
@@ -188,65 +258,117 @@ def do_rollback_webos() -> dict:
 
 def _resolve_fresh_base(base_url: str = "") -> str:
     cb = (base_url or "").strip()
-    if cb and not any(h in cb for h in ("127.0.0.1", "localhost", "10.", "192.168.", "100.", "@latest")):
+    is_fast_mirror = bool(
+        re.match(
+            r"^https://(?:ghfast\.top|gh-proxy\.com|ghproxy\.net|fastly\.jsdelivr\.net|testingcf\.jsdelivr\.net|gcore\.jsdelivr\.net)/",
+            cb,
+            re.IGNORECASE,
+        )
+    )
+    if is_fast_mirror and "@latest" not in cb:
         return cb.rstrip("/") + "/"
+    ctx = ssl._create_unverified_context()
     try:
         req = urllib.request.Request(
             "https://api.github.com/repos/silencestarry1-svg/web-bridge/commits/main",
-            headers={"Accept": "application/vnd.github.sha", "User-Agent": "WebBridge-Keeper/4.2"},
+            headers={"Accept": "application/vnd.github.sha", "User-Agent": "WebBridge-Keeper/4.5"},
         )
-        with urllib.request.urlopen(req, timeout=3) as r:
+        with urllib.request.urlopen(req, timeout=2.5, context=ctx) as r:
             sha = r.read().decode("ascii", errors="ignore").strip()
             if re.fullmatch(r"[0-9a-f]{40}", sha, re.IGNORECASE):
-                return f"https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@{sha[:12]}/"
+                return f"https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@{sha[:12]}/"
     except Exception:
         pass
     return "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/"
 
 
+def _curl_supports_no_revoke(curl_bin: str) -> bool:
+    if not curl_bin:
+        return False
+    try:
+        out = subprocess.check_output(
+            [curl_bin, "--help", "all"],
+            stderr=subprocess.STDOUT,
+            timeout=4,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        return b"--ssl-no-revoke" in out
+    except Exception:
+        return False
+
+
+def _download_starter_fast(starter_path: Path, clean_base: str) -> str:
+    urls = []
+    for u in (
+        clean_base + "server/start-server.ps1",
+        "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
+        "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
+        "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
+        "https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
+    ):
+        if u not in urls:
+            urls.append(u)
+
+    curl = shutil.which("curl.exe") or shutil.which("curl")
+    no_revoke = _curl_supports_no_revoke(curl) if curl else False
+    ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"
+    ctx = ssl._create_unverified_context()
+
+    for u in urls:
+        try:
+            if starter_path.exists():
+                starter_path.unlink()
+        except OSError:
+            pass
+        _append_op_log(f"[Keeper] 拉取引导器: {u}")
+        if curl:
+            try:
+                c_args = [curl, "-fsSL"]
+                if no_revoke:
+                    c_args.append("--ssl-no-revoke")
+                c_args.extend(["--connect-timeout", "4", "--max-time", "12", "-A", ua, u, "-o", str(starter_path)])
+                subprocess.run(
+                    c_args,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=15,
+                    creationflags=0x08000000 if os.name == "nt" else 0,
+                )
+            except Exception:
+                pass
+        if starter_path.is_file() and starter_path.stat().st_size > 500:
+            return u
+        try:
+            req = urllib.request.Request(u, headers={"User-Agent": ua})
+            with urllib.request.urlopen(req, timeout=10, context=ctx) as r:
+                data = r.read()
+            if len(data) > 500:
+                starter_path.write_bytes(data)
+                return u
+        except Exception:
+            pass
+    raise RuntimeError("Failed to download start-server.ps1 from all China/CDN mirrors")
+
+
 def do_upgrade_webos(base_url: str = "") -> dict:
-    global OP_IN_PROGRESS, LAST_OP_MSG, LAST_OP_AT
+    global OP_IN_PROGRESS, OP_PHASE, OP_ERROR, LAST_OP_MSG, LAST_OP_AT
     clean_base = _resolve_fresh_base(base_url)
 
     with OP_LOCK:
         OP_IN_PROGRESS = True
+        OP_PHASE = "downloading_starter"
+        OP_ERROR = ""
+        _reset_op_log(f"[Keeper v{KEEPER_VERSION}] 开始部署/原子升级完整 WebOS (:{WEBOS_PORT}) ...")
         try:
             tmp_dir = Path(tempfile.gettempdir())
             starter = tmp_dir / "wb-keeper-upgrade.ps1"
             upg_log = tmp_dir / "wb-self-upgrade.log"
-            urls = [
-                clean_base + "server/start-server.ps1",
-                "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
-                "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
-                "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
-                "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
-            ]
-            downloaded = False
-            curl = shutil.which("curl.exe") or shutil.which("curl")
-            for u in urls:
-                try:
-                    if curl:
-                        subprocess.run(
-                            [curl, "-fsSL", "--ssl-no-revoke", "--connect-timeout", "8", "--max-time", "20", u, "-o", str(starter)],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=25,
-                            creationflags=0x08000000 if os.name == "nt" else 0,
-                        )
-                    if starter.is_file() and starter.stat().st_size > 500:
-                        downloaded = True
-                        break
-                    with urllib.request.urlopen(u, timeout=15) as r:
-                        data = r.read()
-                    if len(data) > 500:
-                        starter.write_bytes(data)
-                        downloaded = True
-                        break
-                except Exception:
-                    pass
-            if not downloaded:
-                raise RuntimeError("Failed to download start-server.ps1 from all mirrors")
 
+            won_url = _download_starter_fast(starter, clean_base)
+            _append_op_log(f"[Keeper] 引导器就绪 ({won_url})")
+
+            OP_PHASE = "staging_webos"
             cmd = [
                 "powershell.exe",
                 "-NoProfile",
@@ -268,44 +390,80 @@ def do_upgrade_webos(base_url: str = "") -> dict:
             if (APP_ROOT / ".git").exists():
                 cmd.append("-SkipSync")
 
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                timeout=120,
+                stdin=subprocess.DEVNULL,
+                bufsize=0,
                 creationflags=0x08000000 if os.name == "nt" else 0,
             )
-            out_txt = proc.stdout.decode("utf-8", errors="replace")
-            try:
-                upg_log.write_text(out_txt, encoding="utf-8-sig")
-            except OSError:
-                pass
-            h = _probe_webos(2.0)
-            ok = proc.returncode == 0 and h["online"]
-            LAST_OP_MSG = f"upgrade {'ok' if ok else 'failed'} (exit={proc.returncode})"
+            out_lines = []
+            deadline = time.time() + 120.0
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    if proc.poll() is not None:
+                        break
+                    if time.time() > deadline:
+                        proc.kill()
+                        _append_op_log("[Keeper] ❌ 部署超时 (120s) 已中止")
+                        break
+                    time.sleep(0.05)
+                    continue
+                try:
+                    decoded = line.decode("utf-8").rstrip("\r\n")
+                except UnicodeDecodeError:
+                    decoded = line.decode("gb18030", errors="replace").rstrip("\r\n")
+                if decoded.strip():
+                    out_lines.append(decoded)
+                    _append_op_log(decoded)
+                    if "[2/4]" in decoded:
+                        OP_PHASE = "starting_webos"
+                    elif "[4/4]" in decoded:
+                        OP_PHASE = "verifying"
+
+            rc = proc.wait(timeout=10)
+            h = _probe_webos(2.5)
+            ok = (rc == 0) and bool(h.get("online"))
+            OP_PHASE = "done" if ok else "failed"
+            OP_ERROR = "" if ok else (h.get("error") or f"exit={rc}")
+            LAST_OP_MSG = f"upgrade {'ok' if ok else 'failed'} (exit={rc})"
             LAST_OP_AT = int(time.time() * 1000)
+            _append_op_log(f"[Keeper] {'✅ 完整 WebOS 已上线!' if ok else '❌ 部署未完成: ' + LAST_OP_MSG}")
             return {
                 "ok": ok,
-                "exitCode": proc.returncode,
-                "output": out_txt[-3000:],
+                "exitCode": rc,
+                "output": "\n".join(out_lines)[-3000:],
                 "health": h.get("info"),
                 "logFile": str(upg_log),
             }
         except Exception as exc:
+            OP_PHASE = "failed"
+            OP_ERROR = str(exc)
             LAST_OP_MSG = f"upgrade error: {exc}"
             LAST_OP_AT = int(time.time() * 1000)
+            _append_op_log(f"[Keeper] ❌ {LAST_OP_MSG}")
             return {"ok": False, "error": str(exc)}
         finally:
             OP_IN_PROGRESS = False
 
 
+def start_upgrade_async(base_url: str = "") -> dict:
+    if OP_IN_PROGRESS:
+        return {"ok": True, "started": False, "alreadyRunning": True, "opPhase": OP_PHASE}
+    t = threading.Thread(target=do_upgrade_webos, args=(base_url,), daemon=True)
+    t.start()
+    return {"ok": True, "started": True, "alreadyRunning": False, "opPhase": "starting"}
+
+
 def _watchdog_loop():
     global CRASH_RESTARTS
     consecutive_fails = 0
-    time.sleep(10)
+    time.sleep(12)
     while True:
         time.sleep(8)
-        if not WATCHDOG_ENABLED or OP_IN_PROGRESS:
+        if not WATCHDOG_ENABLED or OP_IN_PROGRESS or not _has_installed_webos():
             consecutive_fails = 0
             continue
         h = _probe_webos(1.8)
@@ -317,9 +475,8 @@ def _watchdog_loop():
             continue
         if CRASH_RESTARTS >= 6:
             continue
-        # Backoff before auto-restart
         with OP_LOCK:
-            if OP_IN_PROGRESS or not WATCHDOG_ENABLED:
+            if OP_IN_PROGRESS or not WATCHDOG_ENABLED or not _has_installed_webos():
                 continue
             if _probe_webos(1.5)["online"]:
                 consecutive_fails = 0
@@ -338,7 +495,7 @@ RESCUE_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Web Bridge Keeper · 独立守护与救援台 (:__KPORT__)</title>
+<title>Web Bridge Keeper · Stage 1 独立守护与救援台 (:__KPORT__)</title>
 <style>
   body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#0f172a;color:#e2e8f0;padding:20px}
   .wrap{max-width:860px;margin:0 auto}
@@ -346,28 +503,28 @@ RESCUE_HTML = """<!doctype html>
   h1{margin:0 0 6px;font-size:18px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
   .muted{color:#94a3b8;font-size:12.5px}
   .pill{display:inline-block;padding:2px 9px;border-radius:999px;font-size:11.5px;font-weight:700}
-  .ok{background:#064e3b;color:#6ee7b7}.bad{background:#7f1d1d;color:#fca5a5}
+  .ok{background:#064e3b;color:#6ee7b7}.bad{background:#7f1d1d;color:#fca5a5}.busy{background:#1e3a8a;color:#93c5fd}
   .row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
   button,a.btn{border:1px solid #475569;background:#334155;color:#f8fafc;padding:7px 13px;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;text-decoration:none}
   button.primary,a.primary{background:#2563eb;border-color:#3b82f6}
   button.okbtn{background:#059669;border-color:#10b981}
   button.warn{background:#b45309;border-color:#f59e0b}
   button:disabled{opacity:.5;cursor:not-allowed}
-  pre{background:#020617;color:#cbd5e1;padding:12px;border-radius:8px;overflow:auto;max-height:280px;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-all}
+  pre{background:#020617;color:#cbd5e1;padding:12px;border-radius:8px;overflow:auto;max-height:320px;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-all}
   input{background:#0f172a;color:#f8fafc;border:1px solid #475569;border-radius:6px;padding:6px 9px;font-size:12.5px}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="card">
-    <h1>🛡️ Web Bridge 独立守护救援台 <span class="pill ok">Keeper v__KVER__ (:__KPORT__)</span></h1>
-    <div class="muted">本守护进程独立于主 WebOS (:__WPORT__) 运行；即便主服务更新失败、插件卡死或远程 Tailscale 失联，也可在此一键重启、回滚或重装，无需 59997 与 SSH。</div>
+    <h1>🛡️ Web Bridge Stage 1 独立守护救援台 <span class="pill ok">Keeper v__KVER__ (:__KPORT__)</span></h1>
+    <div class="muted">本迷你守护进程独立于主 WebOS (:__WPORT__) 运行；负责从零拉起、崩溃自愈、原子热更与一键回滚，完全不依赖 59997 与 SSH。</div>
     <div id="status" style="margin-top:12px;font-size:13.5px">正在检测主 WebOS (:__WPORT__) 状态...</div>
     <div class="row">
       <a class="btn primary" id="open-webos" href="#">🏠 打开主 WebOS (:__WPORT__)</a>
       <button class="okbtn" id="btn-restart">🔄 重启 WebOS (:__WPORT__)</button>
       <button class="warn" id="btn-rollback">⏪ 回滚到上一版</button>
-      <button class="primary" id="btn-upgrade">⚡ 原子拉取最新版并热更</button>
+      <button class="primary" id="btn-upgrade">⚡ 原子安装 / 拉取最新版</button>
       <button id="btn-refresh">🔎 刷新状态</button>
     </div>
     <div class="row" style="align-items:center">
@@ -376,7 +533,7 @@ RESCUE_HTML = """<!doctype html>
     </div>
   </div>
   <div class="card">
-    <strong style="font-size:13.5px">📄 操作结果 / server.log</strong>
+    <strong style="font-size:13.5px">📄 实时装机 / 升级日志 &amp; server.log</strong>
     <pre id="out">加载中...</pre>
   </div>
 </div>
@@ -387,31 +544,41 @@ tokEl.value = localStorage.getItem('wb_keeper_tok') || '';
 tokEl.oninput = () => localStorage.setItem('wb_keeper_tok', tokEl.value.trim());
 document.getElementById('open-webos').href = location.protocol + '//' + location.hostname + ':' + WPORT + '/';
 function hdrs(){ const t = tokEl.value.trim(); return t ? {'Content-Type':'application/json','X-WB-Token':t} : {'Content-Type':'application/json'}; }
+let pollTimer = null;
 async function refresh(){
   try{
     const r = await fetch('/api/keeper/status', {headers: hdrs()});
     const d = await r.json();
     const h = d.webos || {};
+    const busyBadge = d.opInProgress ? ' <span class="pill busy">⏳ ' + (d.opPhase||'部署中') + '</span>' : '';
     document.getElementById('status').innerHTML =
       (h.online
         ? '<span class="pill ok">🟢 主 WebOS 在线</span> v' + (h.info.version||'-') + ' · PID ' + (h.info.pid||'-') + ' · ' + (h.info.hostname||'')
-        : '<span class="pill bad">🔴 主 WebOS 离线</span> ' + (h.error||'')) +
+        : '<span class="pill bad">🔴 主 WebOS 离线</span> ' + (h.error||'')) + busyBadge +
       ' &nbsp;|&nbsp; 上一版备份: <strong>' + (d.hasPrevBackup ? '✅ 可回滚' : '⚪ 暂无') + '</strong>' +
-      ' &nbsp;|&nbsp; 自动看门狗重启次数: ' + (d.crashRestarts||0);
-    document.getElementById('btn-rollback').disabled = !d.hasPrevBackup;
-    document.getElementById('out').textContent = (d.serverLogTail || '(暂无 server.log)') + (d.upgradeLogTail ? '\\n\\n=== 最近升级日志 ===\\n' + d.upgradeLogTail : '');
+      ' &nbsp;|&nbsp; 看门狗重启: ' + (d.crashRestarts||0);
+    document.getElementById('btn-rollback').disabled = !d.hasPrevBackup || d.opInProgress;
+    document.getElementById('btn-upgrade').disabled = d.opInProgress;
+    document.getElementById('out').textContent =
+      (d.upgradeLogTail ? '=== 实时部署 / 升级日志 ===\\n' + d.upgradeLogTail + '\\n\\n' : '') +
+      (d.serverLogTail ? '=== server.log ===\\n' + d.serverLogTail : '(暂无 server.log)');
+    if (d.opInProgress && !pollTimer) {
+      pollTimer = setInterval(refresh, 1500);
+    } else if (!d.opInProgress && pollTimer) {
+      clearInterval(pollTimer); pollTimer = null;
+    }
   }catch(e){
     document.getElementById('status').textContent = '获取状态失败: ' + e.message;
   }
 }
-async function act(path, label){
+async function act(path, label, extra){
   const out = document.getElementById('out');
   out.textContent = '⏳ 正在执行 ' + label + ' ...';
   try{
-    const r = await fetch(path, {method:'POST', headers: hdrs(), body: '{}'});
+    const r = await fetch(path, {method:'POST', headers: hdrs(), body: JSON.stringify(extra || {})});
     const d = await r.json();
     out.textContent = JSON.stringify(d, null, 2);
-    setTimeout(refresh, 600);
+    setTimeout(refresh, 500);
   }catch(e){
     out.textContent = '执行失败: ' + e.message;
   }
@@ -419,7 +586,7 @@ async function act(path, label){
 document.getElementById('btn-refresh').onclick = refresh;
 document.getElementById('btn-restart').onclick = () => act('/api/keeper/restart', '重启 WebOS');
 document.getElementById('btn-rollback').onclick = () => act('/api/keeper/rollback', '回滚上一版');
-document.getElementById('btn-upgrade').onclick = () => act('/api/keeper/upgrade', '原子拉取最新版');
+document.getElementById('btn-upgrade').onclick = () => act('/api/keeper/upgrade', '原子拉取最新版', {async: true});
 refresh();
 </script>
 </body>
@@ -505,15 +672,19 @@ class KeeperHandler(http.server.BaseHTTPRequestHandler):
                 "keeperPort": KEEPER_PORT,
                 "webosPort": WEBOS_PORT,
                 "appRoot": str(APP_ROOT),
+                "hasInstalledWebos": _has_installed_webos(),
                 "hasPrevBackup": (_prev_dir() / "server" / "wb_server.py").is_file(),
                 "watchdogEnabled": WATCHDOG_ENABLED,
+                "opInProgress": OP_IN_PROGRESS,
+                "opPhase": OP_PHASE,
+                "opError": OP_ERROR,
                 "crashRestarts": CRASH_RESTARTS,
                 "uptimeSec": int(time.time() - STARTED_AT),
                 "lastOp": LAST_OP_MSG,
                 "lastOpAt": LAST_OP_AT,
-                "webos": _probe_webos(1.8),
+                "webos": _probe_webos(1.5),
                 "serverLogTail": _read_server_log(2500),
-                "upgradeLogTail": _read_upgrade_log(1800),
+                "upgradeLogTail": _get_live_op_log(3500),
             })
             return
 
@@ -533,8 +704,13 @@ class KeeperHandler(http.server.BaseHTTPRequestHandler):
             self._json(200 if res.get("ok") else 500, res)
             return
         if path == "/api/keeper/upgrade":
-            res = do_upgrade_webos(str(body.get("baseUrl") or ""))
-            self._json(200 if res.get("ok") else 500, res)
+            base_u = str(body.get("baseUrl") or "")
+            if body.get("async"):
+                res = start_upgrade_async(base_u)
+                self._json(200, res)
+            else:
+                res = do_upgrade_webos(base_u)
+                self._json(200 if res.get("ok") else 500, res)
             return
         if path == "/api/keeper/watchdog":
             global WATCHDOG_ENABLED
@@ -574,7 +750,7 @@ def _configure_stdio(log_file: str = ""):
 
 def main():
     global AUTH_TOKEN, WEBOS_PORT, KEEPER_PORT, APP_ROOT, DEFAULT_BASE_URL
-    ap = argparse.ArgumentParser(description="Web Bridge Out-of-Band Keeper Guardian")
+    ap = argparse.ArgumentParser(description="Web Bridge Stage 1 Mini Kernel & Keeper Guardian")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=18998)
     ap.add_argument("--webos-port", type=int, default=18999)
@@ -582,6 +758,7 @@ def main():
     ap.add_argument("--base-url", default=DEFAULT_BASE_URL)
     ap.add_argument("--token", default="")
     ap.add_argument("--log-file", default="")
+    ap.add_argument("--auto-bootstrap", action="store_true", help="Automatically install & launch WebOS (:18999) on startup if offline")
     args = ap.parse_args()
 
     _configure_stdio(args.log_file)
@@ -590,13 +767,28 @@ def main():
     WEBOS_PORT = int(args.webos_port)
     if args.app_root:
         APP_ROOT = Path(args.app_root).resolve()
+    else:
+        cg = Path(r"C:\Users\cloudgame0")
+        home = cg if cg.is_dir() else Path.home()
+        APP_ROOT = home / "Tools" / "web-bridge"
     if args.base_url:
         DEFAULT_BASE_URL = args.base_url.rstrip("/") + "/"
 
-    threading.Thread(target=_watchdog_loop, daemon=True).start()
+    # Bind :18998 HTTP server FIRST so the browser connects within ~1 second!
     srv = ThreadingHTTPServer((args.host, KEEPER_PORT), KeeperHandler)
+
+    threading.Thread(target=_watchdog_loop, daemon=True).start()
+
+    if args.auto_bootstrap:
+        def _auto_boot():
+            time.sleep(0.25)
+            h = _probe_webos(1.2)
+            if not h["online"]:
+                do_upgrade_webos(DEFAULT_BASE_URL)
+        threading.Thread(target=_auto_boot, daemon=True).start()
+
     try:
-        print(f"[wb-keeper v{KEEPER_VERSION}] Guarding WebOS :{WEBOS_PORT} from http://{args.host}:{KEEPER_PORT}/ (appRoot={APP_ROOT})", flush=True)
+        print(f"[wb-keeper v{KEEPER_VERSION}] Stage 1 Mini Guardian online at http://{args.host}:{KEEPER_PORT}/ (guarding :{WEBOS_PORT}, appRoot={APP_ROOT})", flush=True)
     except Exception:
         pass
     try:

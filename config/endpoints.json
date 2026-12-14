@@ -1,8 +1,15 @@
 {
-  "version": "3.0.0",
+  "version": "4.5.0",
   "autoDetectEnvironment": true,
+  "autoBoot": {
+    "enabled": true,
+    "requireTaskManager59997": true,
+    "keeperPort": 18998,
+    "webosPort": 18999
+  },
   "defaultTimeoutMs": 180000,
   "defaultAgentPort": 18999,
+  "defaultKeeperPort": 18998,
   "defaultTaskManagerPort": 59997,
   "agentEnvironments": [
     {

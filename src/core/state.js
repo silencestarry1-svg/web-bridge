@@ -82,6 +82,7 @@ const DEFAULT_PERSISTED = {
   hiddenSoftwareIds: [],
   deployProfile: { ...DEFAULT_DEPLOY_PROFILE },
   ignitionConfig: { ...DEFAULT_IGNITION_CONFIG },
+  autoBootOn59997: true,
   // Tailscale linkage saved remote nodes
   tailscaleNodes: [] // [{ id, name, ip, port, token }]
 };

@@ -63,6 +63,7 @@ export function createWebOsView({
   getVaultObject,
   getAutoWatchState,
   getKeeperState,
+  getAutoBootPolicy,
   onStartAutoWatch,
   onStopAutoWatch,
   onOneClickIgnite,
@@ -781,13 +782,21 @@ export function createWebOsView({
   function renderOfflineLaunchpad(s) {
     const watch = (typeof getAutoWatchState === "function" ? getAutoWatchState() : null) || { watching: false, attempts: 0 };
     const keeper = (typeof getKeeperState === "function" ? getKeeperState() : null) || { online: false, baseUrl: "", info: null };
+    const bootPolicy = (typeof getAutoBootPolicy === "function" ? getAutoBootPolicy() : null) || {
+      repoEnabled: true,
+      userEnabled: s.autoBootOn59997 !== false,
+      effectiveEnabled: s.autoBootOn59997 !== false,
+      keeperPort: 18998,
+      webosPort: 18999
+    };
     const tmOnline = Boolean(s.tmHealth && s.tmHealth.online);
     const isBusy = Boolean(s.runningTask);
+    const keeperDeploying = Boolean(keeper.online && keeper.info && keeper.info.opInProgress);
     const ic = { ...DEFAULT_IGNITION_CONFIG, ...(s.ignitionConfig || {}) };
     const enabledList = [
-      ic.enableKernel ? "内核 + 守护 :18998" : null,
-      ic.enableTailscale ? "Tailscale (自动适应管理员/免驱动)" : null,
-      ic.enableSshd ? "SSHD + 公钥" : null,
+      ic.enableKernel ? `守护 :${bootPolicy.keeperPort} → 内核 :${deployPort}` : null,
+      ic.enableTailscale ? "Tailscale (终端无交互)" : null,
+      ic.enableSshd ? "直链 OpenSSH (:22)" : null,
       ic.enableSoftware ? `常用软件 (${(s.selectedSoftwareIds || []).filter((x) => x !== "tailscale" && x !== "openssh").length} 项)` : null,
       ic.enableWebos ? "Stage 3 插件 & 体检" : null
     ].filter(Boolean);
@@ -796,15 +805,15 @@ export function createWebOsView({
       <div class="tm-layout">
         ${
           keeper.online
-            ? `<div class="ign-handoff-banner" style="background:#fffbeb;border-color:#fcd34d;color:#92400e">
+            ? `<div class="ign-handoff-banner" style="background:${keeperDeploying ? "#eff6ff" : "#fffbeb"};border-color:${keeperDeploying ? "#93c5fd" : "#fcd34d"};color:${keeperDeploying ? "#1e3a8a" : "#92400e"}">
                  <div>
-                   <strong>🛡️ 检测到独立守护端口 Keeper (${escapeHtml(keeper.baseUrl)}) 在线！</strong>
-                   <span style="margin-left:6px">主 WebOS (:${deployPort}) 当前离线，可直接经守护端口拉起或回滚，无需 59997。</span>
+                   <strong>🛡️ Stage 1 守护端口 Keeper (${escapeHtml(keeper.baseUrl)}) 已在线${keeperDeploying ? ` · ⏳ 正在部署 :${deployPort} (${escapeHtml(keeper.info.opPhase || "running")})` : "！"}</strong>
+                   <span style="margin-left:6px">${keeperDeploying ? "59997 已退役，完整 WebOS 部署日志正实时输出在右侧终端，上线后自动无缝切换。" : `主 WebOS (:${deployPort}) 当前离线，可直接经守护端口拉起、重装或回滚，无需 59997。`}</span>
                  </div>
                  <div style="display:flex;gap:6px;flex-wrap:wrap">
-                   <button type="button" class="btn btn-success btn-xs" id="wos-k-restart">🔄 拉起 WebOS</button>
-                   ${keeper.info && keeper.info.hasPrevBackup ? `<button type="button" class="btn btn-secondary btn-xs" id="wos-k-rollback">⏪ 回滚上一版</button>` : ""}
-                   <button type="button" class="btn btn-primary btn-xs" id="wos-k-upgrade">⚡ 原子重装最新</button>
+                   <button type="button" class="btn btn-success btn-xs" id="wos-k-restart" ${keeperDeploying ? "disabled" : ""}>🔄 拉起 WebOS</button>
+                   ${keeper.info && keeper.info.hasPrevBackup ? `<button type="button" class="btn btn-secondary btn-xs" id="wos-k-rollback" ${keeperDeploying ? "disabled" : ""}>⏪ 回滚上一版</button>` : ""}
+                   <button type="button" class="btn btn-primary btn-xs" id="wos-k-upgrade" ${keeperDeploying ? "disabled" : ""}>⚡ 原子重装最新</button>
                    <a class="btn btn-ghost btn-xs" href="${escapeHtml(keeper.baseUrl)}/" target="_blank" rel="noopener">↗ 救援台</a>
                  </div>
                </div>`
@@ -813,12 +822,18 @@ export function createWebOsView({
         <div class="surface-card ign-hero-card">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
             <div>
-              <h3 style="margin:0">🚀 多级火箭全自动点火发射台（任意环境通用 · Stage 0 → 稳态 WebOS）</h3>
+              <h3 style="margin:0">🚀 多级火箭两段式全自动点火台（Stage 0 → :18998 守护 → :${deployPort} 完整 WebOS）</h3>
               <div style="font-size:12px;color:var(--text-secondary);margin-top:3px">
-                在新沙箱 / 任意电脑中只需<strong>复制粘贴一条 200 字极简命令</strong>（或在有 59997 的云机点一次按钮），后续自动完成：<strong>${escapeHtml(enabledList.join(" → "))}</strong>
+                进页先检 <code>:${bootPolicy.keeperPort}</code>，无守护且检测到 <code>59997</code> 时<strong>自动免点击拉起至 :${deployPort}</strong>；无 59997 环境贴一条 Mini 命令同样秒启：<strong>${escapeHtml(enabledList.join(" → "))}</strong>
               </div>
             </div>
-            <span class="badge ${tmOnline ? "badge-green" : "badge-blue"}">${tmOnline ? "🟢 59997 在线 · 可一键点火" : "🌐 通用模式 · 免 59997"}</span>
+            <span class="badge ${keeper.online ? "badge-green" : tmOnline ? "badge-green" : "badge-blue"}">${
+              keeper.online
+                ? `🛡️ :${bootPolicy.keeperPort} 守护在线 · 59997 已退役`
+                : tmOnline
+                ? "🟢 59997 在线 · 自动两段点火就绪"
+                : "🌐 通用模式 · 免 59997"
+            }</span>
           </div>
 
           <div class="rocket-stages" style="margin-bottom:12px">
@@ -826,36 +841,57 @@ export function createWebOsView({
               <strong>Stage 0 · 固定入口</strong>
               <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">当前浏览器已就绪</div>
             </div>
-            <div class="rocket-stage standby">
-              <strong>Stage 1 · 通用 Mini + 守护</strong>
-              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">拉起 :18998 守护 + :${deployPort} 内核</div>
+            <div class="rocket-stage ${keeper.online ? "active" : watch.watching || isBusy ? "ready" : "standby"}">
+              <strong>Stage 1 · :${bootPolicy.keeperPort} 迷你守护</strong>
+              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">${keeper.online ? `✅ 已在线 (v${escapeHtml((keeper.info && keeper.info.version) || "4.5")})` : watch.watching || isBusy ? "⏳ 正在拉起 wb_keeper.py..." : "仅下 1 个 22KB 文件秒启"}</div>
+            </div>
+            <div class="rocket-stage ${keeperDeploying ? "ready" : "standby"}">
+              <strong>Stage 2 · :${deployPort} 完整 WebOS</strong>
+              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">${keeperDeploying ? `⏳ ${escapeHtml((keeper.info && keeper.info.opPhase) || "正在拉取并启动...")}` : `由 :${bootPolicy.keeperPort} 原子拉起与守护`}</div>
             </div>
             <div class="rocket-stage standby">
-              <strong>Stage 2 · 并行自动装配</strong>
-              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">Tailscale(含免驱动) + SSHD + 装机</div>
-            </div>
-            <div class="rocket-stage standby">
-              <strong>Stage 3 · 稳态 WebOS</strong>
-              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">脱离外网同源运行 · 原子热更可回滚</div>
+              <strong>Stage 3 · 全栈环境就绪</strong>
+              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">Tailscale + 直链 OpenSSH + 装机</div>
             </div>
           </div>
 
           ${renderVaultBarHtml(s)}
 
+          <!-- Auto-Boot Policy Bar (Default ON when 59997 exists; local toggle + GitHub remote kill-switch) -->
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:7px 10px;border-radius:8px;background:var(--bg-subtle);border:1px solid var(--border-subtle);margin-bottom:10px;font-size:12px">
+            ${
+              !bootPolicy.repoEnabled
+                ? `<span style="color:#92400e">🔒 <strong>进页自动经 59997 点火已被 GitHub 配置远程关闭</strong>（如需重新开启，请改仓库 <code>config/endpoints.json</code> 中 <code>autoBoot.enabled: true</code>）</span>`
+                : `<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-weight:600">
+                     <input type="checkbox" id="wos-autoboot-toggle" ${bootPolicy.userEnabled ? "checked" : ""} />
+                     ⚡ 进网页检测无 :${bootPolicy.keeperPort} 且存在 59997 时自动点火至 :${deployPort}（默认开启，可随时关闭）
+                   </label>
+                   <span style="font-size:11px;color:var(--text-muted)">远程开关：GitHub <code>config/endpoints.json</code> → <code>autoBoot.enabled</code></span>`
+            }
+          </div>
+
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
-            <button type="button" class="btn ${tmOnline ? "btn-success" : "btn-primary"}" id="wos-ign-copy-watch">
-              📋 复制极简 Mini 点火命令并自动等待接管（通用 · 免 59997）
+            <button type="button" class="btn ${tmOnline || keeper.online ? "btn-primary" : "btn-secondary"}" id="wos-ign-oneclick" ${isBusy ? "disabled" : ""}>
+              ${
+                isBusy
+                  ? "⏳ 正在拉起 Stage 1 守护..."
+                  : keeper.online
+                  ? `🚀 由 :${bootPolicy.keeperPort} 拉起 :${deployPort} 并继续全栈点火`
+                  : `🚀 经 59997 两段点火 (:${bootPolicy.keeperPort} → :${deployPort} → 全栈)`
+              }
             </button>
-            <button type="button" class="btn ${tmOnline ? "btn-primary" : "btn-secondary"}" id="wos-ign-oneclick" ${isBusy ? "disabled" : ""}>
-              ${isBusy ? "⏳ 正在发射 Stage 1 引导器..." : "🚀 通过 59997 一键点火（米咕云机专享）"}
+            <button type="button" class="btn ${tmOnline || keeper.online ? "btn-success" : "btn-primary"}" id="wos-ign-copy-watch">
+              📋 复制极简 Mini 命令并等待接管（通用 · 免 59997）
             </button>
-            <button type="button" class="btn btn-ghost btn-sm" id="wos-goto-tm-raw">🔧 59997 高级救援</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="wos-goto-tm-raw">🔧 59997 终端</button>
           </div>
 
           ${
             watch.watching
               ? `<div class="ign-watch-bar">
-                   <span>📡 <strong>自动接管监听中</strong>（第 ${watch.attempts} 次探测 127.0.0.1:${deployPort} / 10.0.2.2:${deployPort}）— 在目标机粘贴运行 Mini 命令后，页面将自动接入并直播进度！</span>
+                   <span>📡 <strong>自动接管监听中</strong>（第 ${watch.attempts} 次探测 :${bootPolicy.keeperPort} 守护 / :${deployPort} WebOS）— ${
+                     keeper.online ? `守护端口已在线，正等待 :${deployPort} 就绪并无缝切换！` : "正等待 Stage 1 守护上线并拉起完整 WebOS..."
+                   }</span>
                    <button type="button" class="btn btn-ghost btn-xs" id="wos-stop-watch">停止监听</button>
                  </div>`
               : ""
@@ -865,6 +901,14 @@ export function createWebOsView({
         </div>
       </div>
     `;
+
+    const abToggle = container.querySelector("#wos-autoboot-toggle");
+    if (abToggle) {
+      abToggle.onchange = () => {
+        store.setState({ autoBootOn59997: abToggle.checked });
+        showToast(abToggle.checked ? "✅ 已开启：检测到 59997 且无 :18998 时自动点火至 :18999" : "⏹ 已手动关闭进页 59997 自动点火");
+      };
+    }
 
     const kRest = container.querySelector("#wos-k-restart");
     if (kRest && onKeeperAction) kRest.onclick = () => onKeeperAction("restart");

@@ -661,6 +661,23 @@ async function bootstrapApp() {
 
   let autoWatchTimer = null;
   let autoWatchAttempts = 0;
+  let pendingAutoIgnite = false;
+
+  const autoBootCfg = (endpointsConfig && endpointsConfig.autoBoot) || {};
+  const defaultKeeperPort = Number(autoBootCfg.keeperPort || endpointsConfig.defaultKeeperPort) || 18998;
+  const defaultWebosPort = Number(autoBootCfg.webosPort || endpointsConfig.defaultAgentPort) || 18999;
+
+  function getAutoBootPolicy() {
+    const repoEnabled = autoBootCfg.enabled !== false;
+    const userEnabled = store.getState().autoBootOn59997 !== false;
+    return {
+      repoEnabled,
+      userEnabled,
+      effectiveEnabled: repoEnabled && userEnabled,
+      keeperPort: defaultKeeperPort,
+      webosPort: defaultWebosPort
+    };
+  }
 
   function stopAutoWatch() {
     if (autoWatchTimer) {
@@ -671,26 +688,31 @@ async function bootstrapApp() {
     }
   }
 
-  function startAutoWatch({ port = 18999, autoIgniteOnConnect = false, preferredHost = "", tmLogUrl = "" } = {}) {
+  function startAutoWatch({ port = defaultWebosPort, keeperPort = defaultKeeperPort, autoIgniteOnConnect = false, preferredHost = "" } = {}) {
     stopAutoWatch();
+    if (autoIgniteOnConnect) pendingAutoIgnite = true;
     autoWatchAttempts = 0;
-    const candidates = Array.from(
-      new Set([preferredHost ? `http://${preferredHost}:${port}` : "", `http://127.0.0.1:${port}`, `http://10.0.2.2:${port}`].filter(Boolean))
-    );
-    let logPullBusy = false;
+    const hostList = Array.from(new Set([preferredHost, "127.0.0.1", "10.0.2.2"].filter(Boolean)));
+    const agentCandidates = hostList.map((h) => `http://${h}:${port}`);
+    let lastKeeperLog = "";
+    let keeperKickTriggered = false;
 
     const tick = async () => {
       autoWatchAttempts += 1;
-      if (autoWatchAttempts > 60) {
+      if (autoWatchAttempts > 65) {
         stopAutoWatch();
         showToast("自动接管等待超时，可查看右侧终端日志或点击顶部「连接」", 4000);
         return;
       }
       if (webosView && store.getState().activeNav === "webos") webosView.render();
       const curTok = store.getState().agentToken;
-      for (const u of candidates) {
+
+      // 1. Check Full WebOS (:18999) first — instant handover as soon as Stage 2 is up!
+      for (const u of agentCandidates) {
         const h = await checkAgentHealth(u, curTok, 1400);
         if (h.online) {
+          const shouldIgnite = Boolean(autoIgniteOnConnect || pendingAutoIgnite);
+          pendingAutoIgnite = false;
           stopAutoWatch();
           const patch = {
             agentBaseUrl: u,
@@ -710,47 +732,47 @@ async function bootstrapApp() {
             webosView.resetLoaded();
             await webosView.refreshAll({ silent: true });
           }
-          if (autoIgniteOnConnect && webosView) {
-            showToast(`🚀 Stage 1 内核上线 (${u})，正在自动触发 Stage 2/3 全栈点火...`, 4500);
+          if (shouldIgnite && webosView) {
+            showToast(`🚀 Stage 2 WebOS (${u}) 上线，正在自动触发 Stage 3 全栈点火...`, 4500);
             await webosView.triggerBackendIgnition({ force: false });
           } else {
-            showToast(`🎉 检测到本地 WebOS 内核上线并自动接管 (${u})！`, 4200);
+            showToast(`🎉 完整 WebOS (:18999) 已自动上线接管 (${u})！`, 4200);
           }
           return;
         }
       }
 
-      // While waiting for detached Stage 1 bootstrapper, peek %TEMP%\wb-bootstrap.log every ~4s for live visibility
-      if (tmLogUrl && !logPullBusy && autoWatchAttempts % 2 === 0 && !store.getState().runningTask) {
-        logPullBusy = true;
-        try {
-          const peek = executeTaskManagerSyncStart({
-            baseUrl: tmLogUrl,
-            shell: "ps",
-            command: "$l=Join-Path $env:TEMP 'wb-bootstrap.log';if(Test-Path $l){Get-Content -LiteralPath $l -Tail 30 -EA SilentlyContinue|Out-String}else{'waiting...'}",
-            title: "Stage 1 引导日志",
-            timeoutMs: 4000
-          });
-          const lr = await peek.promise;
-          if (lr && lr.ok && lr.outputText && lr.outputText.trim()) {
-            const logText = lr.outputText.trim();
+      // 2. Poll Stage 1 Mini Keeper (:18998) — ZERO 59997 traffic! Live-stream Stage 2 install progress.
+      for (const h of hostList) {
+        const kRes = await checkKeeperStatus(`http://${h}:${port}`, curTok, keeperPort, 1400);
+        if (kRes.online && kRes.info) {
+          const wasOffline = !keeperState.online;
+          keeperState = kRes;
+          if (wasOffline) {
+            showToast(`🛡️ Stage 1 守护端口 (:${keeperPort}) 已上线！正由守护进程部署完整 WebOS (:${port})...`, 4000);
+            if (webosView && store.getState().activeNav === "webos") webosView.render();
+          }
+
+          const kLog = String(kRes.info.upgradeLogTail || "").trim();
+          if (kLog && kLog !== lastKeeperLog) {
+            lastKeeperLog = kLog;
             store.setState(
               {
                 lastResult: {
-                  id: "bootlog_" + Date.now(),
-                  backend: "taskmanager",
-                  ok: !logText.includes("[ERR]"),
+                  id: "keeper_boot_" + Date.now(),
+                  backend: "agent",
+                  ok: kRes.info.opPhase !== "failed",
                   httpStatus: 200,
-                  exitCode: 0,
-                  durationMs: lr.durationMs || 0,
+                  exitCode: kRes.info.opPhase === "failed" ? 1 : 0,
+                  durationMs: 0,
                   timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
-                  title: `Stage 1 后台引导实时日志 (第 ${autoWatchAttempts} 次探测 :${port})`,
-                  apiLabel: "59997 · Detached",
-                  baseUrl: tmLogUrl,
+                  title: `🛡️ Stage 1 守护 (:${keeperPort}) 正在部署 WebOS (:${port}) [${kRes.info.opPhase || "running"}]`,
+                  apiLabel: `Keeper :${keeperPort}`,
+                  baseUrl: kRes.baseUrl,
                   cwd: "",
-                  command: "%TEMP%\\wb-bootstrap.log",
-                  outputText: logText,
-                  rawText: logText,
+                  command: `POST ${kRes.baseUrl}/api/keeper/upgrade`,
+                  outputText: kLog,
+                  rawText: kLog,
                   rawJson: null,
                   isJson: false,
                   diagnostics: null
@@ -758,35 +780,67 @@ async function bootstrapApp() {
               },
               { persist: false, notify: true }
             );
-            if (logText.includes("[ERR]") || (logText.includes("[done] exit=") && !logText.includes("[done] exit=0"))) {
-              stopAutoWatch();
-              showToast("❌ Stage 1 后台引导失败，请查看右侧终端日志", 5000);
-            }
           }
-        } catch (_) {
-        } finally {
-          logPullBusy = false;
+
+          // If Keeper is online & idle while :18999 is down, instruct Keeper once to start/install :18999!
+          if (!kRes.info.opInProgress && !keeperKickTriggered) {
+            if (kRes.info.opPhase === "failed") {
+              stopAutoWatch();
+              showToast(`❌ 守护端口 :${keeperPort} 部署 :${port} 失败，可在卡片直接点「⚡ 原子重装最新」重试`, 5200);
+              return;
+            }
+            keeperKickTriggered = true;
+            try {
+              if (kRes.info.hasInstalledWebos && kRes.info.opPhase === "idle") {
+                await callKeeperAction(`http://${h}:${port}`, curTok, "restart", {}, keeperPort);
+              } else if (kRes.info.opPhase === "idle") {
+                await callKeeperAction(
+                  `http://${h}:${port}`,
+                  curTok,
+                  "upgrade",
+                  { async: true, baseUrl: runtime.baseRoot },
+                  keeperPort
+                );
+              }
+            } catch (_) {}
+          }
+          break;
         }
       }
     };
-    autoWatchTimer = setInterval(tick, 2000);
+    autoWatchTimer = setInterval(tick, 1800);
     tick();
   }
 
-  function bootstrapViaTm({ tmBaseUrl, port = 18999, token = "", autoIgnite = false }) {
+  function bootstrapViaTm({
+    tmBaseUrl,
+    port = defaultWebosPort,
+    keeperPort = defaultKeeperPort,
+    token = "",
+    autoIgnite = false,
+    isAutoBoot = false
+  }) {
     let host = "127.0.0.1";
     try {
       host = new URL(tmBaseUrl).hostname || "127.0.0.1";
     } catch (_) {}
+    if (autoIgnite) pendingAutoIgnite = true;
 
-    // Fire-and-return DETACHED Stage 1 launcher via WMI (< 1s!) so 59997 NEVER blocks or hits AbortError!
+    // Strict 2-Stage Rocket: 59997 ONLY downloads 1 tiny 22 KB wb_keeper.py & spawns :18998 (--auto-bootstrap),
+    // returning in ~1.5s and permanently retiring 59997!
     const cmd = buildDetachedTmBootstrapCommand({
       baseRoot: runtime.baseRoot,
       port,
-      token
+      keeperPort,
+      token,
+      autoBootstrap: true
     });
     const runPromise = runCommand({
-      title: autoIgnite ? `🚀 多级火箭 Stage 1 脱离点火 (:${port})` : `通过 59997 后台启动自有服务端 (:${port})`,
+      title: isAutoBoot
+        ? `🤖 自动检测 59997 · 启动 Stage 1 守护 (:${keeperPort} → :${port})`
+        : autoIgnite
+        ? `🚀 多级火箭 Stage 1 · 启动守护 (:${keeperPort} → :${port})`
+        : `通过 59997 启动 Stage 1 守护 (:${keeperPort})`,
       command: cmd,
       shell: "ps",
       timeoutMs: 25000,
@@ -796,30 +850,41 @@ async function bootstrapApp() {
 
     runPromise.then(async (res) => {
       if (res && res.ok) {
-        showToast(`🚀 Stage 1 引导器已在后台启动，正在实时拉取日志并等待 :${port} 上线接管...`, 4200);
+        showToast(`🛡️ Stage 1 守护 (:${keeperPort}) 已拉起，59997 退役，正在自动部署完整 WebOS (:${port})...`, 4500);
       } else {
-        showToast("59997 返回异常，仍持续探测 :18999 是否已启动（也可改用极简 Mini 命令）", 4500);
+        showToast(`59997 引导返回异常，继续探测 :${keeperPort} / :${port} 状态`, 4500);
       }
-      // Immediately start live auto-watch + bootstrap.log streaming + automatic Stage 2/3 ignition on connect!
       startAutoWatch({
         port,
-        autoIgniteOnConnect: autoIgnite,
-        preferredHost: host,
-        tmLogUrl: res && res.ok ? tmBaseUrl : ""
+        keeperPort,
+        autoIgniteOnConnect: Boolean(autoIgnite || pendingAutoIgnite),
+        preferredHost: host
       });
     });
   }
 
-  function oneClickIgnite({ tmBaseUrl, port = 18999, token = "" } = {}) {
+  function oneClickIgnite({ tmBaseUrl, port = defaultWebosPort, token = "" } = {}) {
     const s = store.getState();
     if (s.agentHealth && s.agentHealth.online && webosView) {
       store.setState({ activeNav: "webos" });
       webosView.triggerBackendIgnition({ force: false });
       return;
     }
+    pendingAutoIgnite = true;
+    // If Stage 1 Keeper (:18998) is ALREADY online, skip 59997 completely and drive :18998 -> :18999!
+    if (keeperState && keeperState.online) {
+      let kHost = "127.0.0.1";
+      try {
+        kHost = new URL(keeperState.baseUrl).hostname || "127.0.0.1";
+      } catch (_) {}
+      showToast(`🛡️ :${defaultKeeperPort} 守护已在线，跳过 59997 直接由守护拉起 :${port} 并点火...`, 4000);
+      startAutoWatch({ port, keeperPort: defaultKeeperPort, autoIgniteOnConnect: true, preferredHost: kHost });
+      return;
+    }
     bootstrapViaTm({
       tmBaseUrl: tmBaseUrl || s.tmBaseUrl,
       port,
+      keeperPort: defaultKeeperPort,
       token: token !== undefined ? token : s.agentToken,
       autoIgnite: true
     });
@@ -915,6 +980,7 @@ async function bootstrapApp() {
     getVaultObject: () => vaultData,
     getAutoWatchState: () => ({ watching: Boolean(autoWatchTimer), attempts: autoWatchAttempts }),
     getKeeperState: () => keeperState,
+    getAutoBootPolicy: () => getAutoBootPolicy(),
     onStartAutoWatch: (opts) => startAutoWatch(opts),
     onStopAutoWatch: () => stopAutoWatch(),
     onOneClickIgnite: (opts) => oneClickIgnite(opts),
@@ -1214,54 +1280,124 @@ async function bootstrapApp() {
     }
   }
 
-  // When offline at Stage 0, silently check if 59997 exists so the launchpad adapts cleanly to Migu vs generic PCs
+  // Zero-Click 2-Stage Auto-Boot on Page Load (Stage 0 -> :18998 Keeper -> :18999 Full WebOS)
+  // 1. Always check :18998 Keeper first.
+  // 2. If :18998 is online while :18999 is offline -> automatically ask :18998 to start/install :18999.
+  // 3. If :18998 is offline -> probe :59997. ONLY when :59997 exists AND autoBoot is enabled
+  //    (default ON; disableable in UI or remotely via GitHub config/endpoints.json -> autoBoot.enabled=false)
+  //    -> automatically fire 1.5s Stage 1 Keeper bootstrap without requiring a click!
   if (!initialOnline) {
-    probeKeeper(store.getState().agentBaseUrl);
-    const tmProbe = executeTaskManagerSyncStart({
-      baseUrl: store.getState().tmBaseUrl,
-      shell: "ps",
-      command: "$PSVersionTable.PSVersion.Major",
-      title: "Stage 0 探测 59997",
-      timeoutMs: 2500
-    });
-    tmProbe.promise.then((r) => {
+    const policy = getAutoBootPolicy();
+    const curState = store.getState();
+    const kHosts = !runtime.isSelfHosted
+      ? Array.from(
+          new Set([
+            (() => { try { return new URL(curState.agentBaseUrl).hostname; } catch (_) { return "127.0.0.1"; } })(),
+            "127.0.0.1",
+            "10.0.2.2"
+          ])
+        )
+      : [(() => { try { return new URL(curState.agentBaseUrl).hostname; } catch (_) { return "127.0.0.1"; } })()];
+
+    let foundKeeper = null;
+    for (const kh of kHosts) {
+      const kr = await checkKeeperStatus(`http://${kh}:${policy.webosPort}`, curState.agentToken, policy.keeperPort, 1500);
+      if (kr.online) {
+        foundKeeper = { host: kh, res: kr };
+        keeperState = kr;
+        if (webosView && store.getState().activeNav === "webos") webosView.render();
+        break;
+      }
+    }
+
+    if (foundKeeper) {
+      if (policy.effectiveEnabled && !runtime.isSelfHosted) {
+        showToast(`🛡️ 检测到 Stage 1 守护 (:${policy.keeperPort}) 在线，正在自动拉起完整 WebOS (:${policy.webosPort})...`, 4000);
+        startAutoWatch({
+          port: policy.webosPort,
+          keeperPort: policy.keeperPort,
+          autoIgniteOnConnect: Boolean(hashPatch && hashPatch.autoStartOnHash),
+          preferredHost: foundKeeper.host
+        });
+      }
+    } else {
+      // :18998 is offline -> probe 59997 (on configured host, plus 10.0.2.2 / 127.0.0.1 when on fixed remote URL)
+      const tmCandidates = !runtime.isSelfHosted
+        ? Array.from(new Set([curState.tmBaseUrl, "http://127.0.0.1:59997", "http://10.0.2.2:59997"].filter(Boolean)))
+        : [curState.tmBaseUrl].filter(Boolean);
+
+      let foundTm = null;
+      for (const tu of tmCandidates) {
+        const tmProbe = executeTaskManagerSyncStart({
+          baseUrl: tu,
+          shell: "ps",
+          command: "$PSVersionTable.PSVersion.Major",
+          title: "Stage 0 探测 59997",
+          timeoutMs: 2500
+        });
+        const r = await tmProbe.promise;
+        if (r && r.ok) {
+          foundTm = { url: tu, latencyMs: r.durationMs || null };
+          break;
+        }
+      }
+
       store.setState(
         {
+          tmBaseUrl: foundTm ? foundTm.url : curState.tmBaseUrl,
           tmHealth: {
-            status: r && r.ok ? "ok" : "fail",
-            online: Boolean(r && r.ok),
-            latencyMs: (r && r.durationMs) || null,
-            message: r && r.ok ? "在线" : "未发现"
+            status: foundTm ? "ok" : "fail",
+            online: Boolean(foundTm),
+            latencyMs: foundTm ? foundTm.latencyMs : null,
+            message: foundTm ? "在线" : "未发现"
           }
         },
         { persist: false, notify: true }
       );
-    });
+
+      // Auto-boot ONLY when 59997 exists, not already self-hosted, and enabled (both GitHub config & local switch)
+      if (foundTm && !runtime.isSelfHosted && policy.effectiveEnabled) {
+        let recentBoot = false;
+        try {
+          const lastTs = Number(sessionStorage.getItem("wb_autoboot_59997_ts") || "0");
+          if (Date.now() - lastTs < 45000) recentBoot = true;
+          else sessionStorage.setItem("wb_autoboot_59997_ts", String(Date.now()));
+        } catch (_) {}
+
+        if (recentBoot) {
+          let fh = "127.0.0.1";
+          try { fh = new URL(foundTm.url).hostname || "127.0.0.1"; } catch (_) {}
+          startAutoWatch({
+            port: policy.webosPort,
+            keeperPort: policy.keeperPort,
+            autoIgniteOnConnect: Boolean(hashPatch && hashPatch.autoStartOnHash),
+            preferredHost: fh
+          });
+        } else {
+          showToast(
+            `🤖 检测到 59997 在线且 :${policy.keeperPort} 未启，免点击自动两段点火 (:${policy.keeperPort} → :${policy.webosPort})...`,
+            4600
+          );
+          bootstrapViaTm({
+            tmBaseUrl: foundTm.url,
+            port: policy.webosPort,
+            keeperPort: policy.keeperPort,
+            token: curState.agentToken,
+            autoIgnite: Boolean(hashPatch && hashPatch.autoStartOnHash),
+            isAutoBoot: true
+          });
+        }
+      }
+    }
   }
 
   if (hashPatch) {
     showToast("🚀 已从专属链接加载多级火箭点火蓝图", 3600);
-    if (hashPatch.autoStartOnHash) {
-      if (initialOnline && webosView) {
-        const curH = store.getState().agentHealth;
-        const ignSt = curH && curH.info && curH.info.ignition && curH.info.ignition.status;
-        if (!ignSt || ignSt === "idle") {
-          webosView.triggerBackendIgnition({ force: false });
-        }
-      } else if (!initialOnline) {
-        // Probe 59997 quickly; if reachable, auto-ignite!
-        const tmCheck = executeTaskManagerSyncStart({
-          baseUrl: store.getState().tmBaseUrl,
-          shell: "ps",
-          command: "echo OK",
-          title: "自动点火探测 59997",
-          timeoutMs: 4000
-        });
-        tmCheck.promise.then((r) => {
-          if (r && r.ok) {
-            oneClickIgnite();
-          }
-        });
+    if (hashPatch.autoStartOnHash && initialOnline && webosView) {
+      const curH = store.getState().agentHealth;
+      const ignSt = curH && curH.info && curH.info.ignition && curH.info.ignition.status;
+      if (!ignSt || ignSt === "idle") {
+        webosView.triggerBackendIgnition({ force: false });
       }
     }
   }

@@ -4,14 +4,14 @@
 
 ---
 
-## 一、v4.1.0 多级火箭全自动点火架构 (Stage 0 → Stage 3)
+## 一、v4.2.0 双端口轻守卫 + 全自动多级火箭架构 (Stage 0 → Stage 3)
 
 | 阶段 | 定位 | 职责与能力 |
 | --- | --- | --- |
-| **Stage 0 · 固定浏览器入口** | 短链 / CDN / 专属 `#ignite=` 链接 | 打开固定网址即可点击一次「一键全自动点火」或复制 Mini 点火命令并自动等待接管；`#ignite=` 蓝图片段仅在浏览器本地解析，不经过服务器 |
-| **Stage 1 · 迷你助推器** | `server/start-server.ps1` (`-AutoIgnite`) | 纯 ASCII、零依赖；发现 Python 3、并行拉取内核文件、通过 WMI 脱离进程树启动 `:18999`，支持 `-AutoIgnite` 与 `-IgnitionProfileB64` 开机即点火 |
-| **Stage 2 · 后端自主点火内核** | `server/wb_server.py` + `server/ignition_engine.py` + `server/webos_runtime.py` | 后端持久化多级点火编排（刷新/换同源地址/切 MuMu 不中断）：**Wave 1** 同步 `wb.ps1` CLI 与防火墙 → **Wave 2 并行**自动安装配置 **Tailscale（MSI 锁防冲突 + 自动抓取网页授权链接）**、**SSHD（22 端口 + 双写公钥 + `~/.ssh/config`）**、**常用软件多线程装机与环境配置** → **Wave 3** 加载插件与全项体检；另含三端状态同步、后台任务引擎、`:18999` 自更新 |
-| **Stage 3 · 稳态可扩展 WebOS** | `server/plugins/*.py` + `/api/services` | 完全脱离外网本地同源运行；托管常驻服务 + 热插拔 Python 后端插件（内置 `sys_tools` 端口/环境与 `sandbox_doctor` `/api/ext/doctor` 沙箱全项稳态体检） |
+| **Stage 0 · 固定浏览器入口** | 短链 / CDN / 专属 `#ignite=` 链接 | 自动探测 `59997` 与 `:18998` 守护端口：有 `59997` 一键点火，无 `59997` 提供 **~200 字符极简通用 Mini 命令（PowerShell / CMD / Python 三选一）** 并自动监听接管 |
+| **Stage 1 · 原子引导 + 独立守护** | `server/start-server.ps1` + `server/wb_keeper.py` (`:18998`) | 纯 ASCII、零依赖；**影子目录预检 `py_compile` + 原子切换 + 健康失败自动回滚 `web-bridge.prev`**；常驻独立 `:18998` 守护端口（运行于 `~/.web-bridge/keeper/`，崩溃看门狗 + 带外 HTML 救援台 + 远程 Tailscale 一键重启/回滚/原子热更） |
+| **Stage 2 · 后端自主点火内核** | `server/wb_server.py` (`:18999`) + `server/ignition_engine.py` + `server/webos_runtime.py` | 后端持久化多级点火（刷新/切换不中断，日志自动脱敏 AuthKey，动态扫描便携目录注入 `PATH`）：**Wave 1** 同步 `wb.ps1` 与防火墙 → **Wave 2 并行**自动配置 **Tailscale（管理员走 Wintun 系统服务；非管理员自动降级 `-windows-mode=dev -tun=userspace-networking` 免驱动模式 + `serve`）**、**SSHD（非管理员优雅标 `blocked` 保留 WebOS 终端）**、**常用软件多线程装机** → **Wave 3** 加载插件与全项体检 |
+| **Stage 3 · 稳态可扩展 WebOS** | `server/plugins/*.py` + `/api/services` | 完全脱离外网本地同源运行；`/api/health` 暴露 `capabilities` 能力清单；托管常驻服务 + 热插拔 Python 插件（内置 `sys_tools` 与 `sandbox_doctor` `/api/ext/doctor` 含 Keeper 巡检） |
 
 ---
 
@@ -48,9 +48,9 @@
    # 如需通过 Tailscale 远程访问，建议加令牌：
    python server/wb_server.py --host 0.0.0.0 --port 18999 --token your-secret
    ```
-2. **或在任意 Windows PowerShell 粘贴一次 Mini 全自动点火命令**（无需 git、无需 59997，拉起 `:18999` 后自动并行完成 Tailscale + SSHD + 常用软件 + 插件体检）：
+2. **或在任意 Windows PowerShell 粘贴一次 ~200 字符极简 Mini 点火命令**（无需 git、无需 59997，同时拉起 `:18998` 独立守护 + `:18999` WebOS 并自动点火）：
    ```powershell
-   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;$f=Join-Path $env:TEMP 'wb-start-server.ps1';iwr 'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1' -OutFile $f -UseBasicParsing;& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Port 18999 -AutoIgnite
+   $f="$env:TEMP\wb.ps1";curl.exe -fsSL --ssl-no-revoke https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1 -o $f;& powershell -NoP -EP Bypass -File $f -AutoIgnite
    ```
 3. **浏览器直接打开（零跨域、零拦截）**：
    - 云机 / 本机桌面：`http://127.0.0.1:18999/`

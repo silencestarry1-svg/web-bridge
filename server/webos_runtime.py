@@ -17,6 +17,7 @@ import json
 import os
 import platform
 import queue
+import re
 import shutil
 import socket
 import subprocess
@@ -25,7 +26,19 @@ import time
 import uuid
 from pathlib import Path
 
-RUNTIME_VERSION = "4.0.0"
+RUNTIME_VERSION = "4.2.0"
+
+_SECRET_RE = [
+    (re.compile(r"tskey-(?:auth|api|client)-[A-Za-z0-9_-]{8,}", re.IGNORECASE), "tskey-***REDACTED***"),
+    (re.compile(r"(-Token\s+['\"]?)([^'\"\s]+)(['\"]?)", re.IGNORECASE), r"\1***REDACTED***\3"),
+    (re.compile(r"(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})", re.IGNORECASE), r"\1***REDACTED***"),
+]
+
+
+def _redact(text: str) -> str:
+    for pat, repl in _SECRET_RE:
+        text = pat.sub(repl, text)
+    return text
 
 
 def get_data_dir(user_home: Path) -> Path:
@@ -115,6 +128,7 @@ class PersistentJob:
     def append_text(self, text: str):
         if not text:
             return
+        text = _redact(text)
         with self.lock:
             self.chunks.append(text)
             self.total_chars += len(text)

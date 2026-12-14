@@ -181,3 +181,45 @@ export function buildMiniIgnitionCommand({
     `& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Port ${safePort} -BaseUrl '${primaryRoot}'${tokenArg}${igniteArg}${profArg}`
   );
 }
+
+/**
+ * Build universal Stage 1 Mini Commands for ANY Windows/sandbox environment (zero 59997 dependency!):
+ *   - psShort  : Ultra-short ~200-char PowerShell command (fastest copy-paste)
+ *   - cmdShort : Ultra-short ~210-char CMD / Win+R command
+ *   - pyShort  : Universal Python 3.7+ one-liner (works even without curl or PS prompt)
+ *   - psHa     : High-availability 3-mirror failover PowerShell command (supports embedded profile)
+ */
+export function buildUniversalMiniCommands({
+  baseRoot,
+  port = 18999,
+  token = "",
+  autoIgnite = true,
+  embedProfile = false,
+  state = null
+} = {}) {
+  const safePort = Math.max(1024, Math.min(65535, Number(port) || 18999));
+  const cleanRoot =
+    String(baseRoot || "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/").replace(/\/+$/, "") + "/";
+  const isRemoteHttp = /^https?:\/\/(?!127\.0\.0\.1|localhost|10\.|192\.168\.|100\.)/i.test(cleanRoot);
+  const primaryRoot = isRemoteHttp
+    ? cleanRoot
+    : "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/";
+  const scriptUrl = primaryRoot + "server/start-server.ps1";
+
+  const portArg = safePort === 18999 ? "" : ` -Port ${safePort}`;
+  const tokArg = token && String(token).trim() ? ` -Token '${String(token).trim().replace(/'/g, "''")}'` : "";
+  const ignArg = autoIgnite ? " -AutoIgnite" : "";
+
+  const psShort = `$f="$env:TEMP\\wb.ps1";curl.exe -fsSL --ssl-no-revoke ${scriptUrl} -o $f;& powershell -NoP -EP Bypass -File $f${portArg}${tokArg}${ignArg}`;
+  const cmdShort = `curl -fsSL --ssl-no-revoke ${scriptUrl} -o %TEMP%\\wb.ps1 && powershell -NoP -EP Bypass -File %TEMP%\\wb.ps1${portArg}${tokArg}${ignArg}`;
+
+  const pyArgs = ["'powershell'", "'-NoP'", "'-EP'", "'Bypass'", "'-File'", "p"];
+  if (safePort !== 18999) pyArgs.push("'-Port'", `'${safePort}'`);
+  if (token && String(token).trim()) pyArgs.push("'-Token'", `'${String(token).trim().replace(/'/g, "\\'")}'`);
+  if (autoIgnite) pyArgs.push("'-AutoIgnite'");
+  const pyShort = `python -c "import urllib.request,subprocess,tempfile,os;p=os.path.join(tempfile.gettempdir(),'wb.ps1');urllib.request.urlretrieve('${scriptUrl}',p);subprocess.run([${pyArgs.join(",")}])"`;
+
+  const psHa = buildMiniIgnitionCommand({ baseRoot, port: safePort, token, autoIgnite, embedProfile, state });
+
+  return { psShort, cmdShort, pyShort, psHa };
+}

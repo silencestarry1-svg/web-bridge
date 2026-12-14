@@ -8,10 +8,12 @@
 # 3. Verifies http://127.0.0.1:<Port>/api/health and prints server.log on failure.
 param(
     [int]$Port = 18999,
+    [int]$KeeperPort = 18998,
     [string]$BaseUrl = 'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/',
     [string]$Token = '',
     [string]$AppRoot = '',
     [switch]$SkipSync,
+    [switch]$NoKeeper,
     [switch]$AutoIgnite,
     [string]$IgnitionProfileB64 = ''
 )
@@ -266,6 +268,7 @@ $logFile = Join-Path $appRoot 'server.log'
 
 $filesToSync = @(
     'server/wb_server.py',
+    'server/wb_keeper.py',
     'server/webos_runtime.py',
     'server/ignition_engine.py',
     'server/plugins/sys_tools.py',
@@ -299,35 +302,118 @@ $filesToSync = @(
     'scripts/wb.ps1'
 )
 
+function Stop-PortListener([int]$TargetPort) {
+    try {
+        $existing = Get-NetTCPConnection -LocalPort $TargetPort -State Listen -ErrorAction SilentlyContinue
+        foreach ($conn in $existing) {
+            if ($conn.OwningProcess -gt 4) {
+                Stop-Process -Id $conn.OwningProcess -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Start-Sleep -Milliseconds 300
+    } catch {}
+}
+
+function Wait-WebOsHealth([int]$TargetPort, [int]$PidToWatch, [string]$AuthTok) {
+    $hdrs = if ($AuthTok) { @{ 'X-WB-Token' = $AuthTok } } else { @{} }
+    for ($i = 0; $i -lt 36; $i++) {
+        Start-Sleep -Milliseconds 250
+        if ($PidToWatch -gt 0 -and -not (Get-Process -Id $PidToWatch -ErrorAction SilentlyContinue)) {
+            return $null
+        }
+        $listening = Get-NetTCPConnection -LocalPort $TargetPort -State Listen -ErrorAction SilentlyContinue
+        if (-not $listening) { continue }
+        try {
+            $resp = Invoke-RestMethod -Uri ("http://127.0.0.1:$TargetPort/api/health") -Headers $hdrs -TimeoutSec 2
+            if ($resp -and $resp.ok) { return $resp }
+        } catch {}
+    }
+    return $null
+}
+
+function Build-ServerArgs([string]$RootDir, [string]$LogPath, [bool]$WantIgnite, [string]$AuthTok) {
+    $srvPy = Join-Path $RootDir 'server\wb_server.py'
+    $src = Get-Content -LiteralPath $srvPy -Raw -ErrorAction SilentlyContinue
+    $a = ('"' + $srvPy + '" --host 0.0.0.0 --port ' + $Port + ' --root "' + $RootDir + '"')
+    if ($src -match '--log-file') { $a += (' --log-file "' + $LogPath + '"') }
+    if ($WantIgnite -and ($src -match '--auto-ignite')) { $a += ' --auto-ignite' }
+    if ($AuthTok) {
+        $safeTok = $AuthTok.Replace('"', '\"')
+        $a += (' --token "' + $safeTok + '"')
+    }
+    return $a
+}
+
 $py = Find-PythonExe
 Write-Output ('[1/4] Python : ' + $py)
 
-if (-not $SkipSync) {
-    $usedBase = Sync-AssetsFast -AppRoot $appRoot -RelFiles $filesToSync -PrimaryBase $BaseUrl
-    $syncSec = [math]::Round(((Get-Date) - $tStart).TotalSeconds, 1)
-    Write-Output ('[2/4] Synced ' + $filesToSync.Count + ' files in ' + $syncSec + 's (' + $usedBase + ')')
-} else {
-    Write-Output '[2/4] SkipSync set, using existing files'
-}
+$isGitRepo = Test-Path -LiteralPath (Join-Path $appRoot '.git')
+$stageDir = $appRoot + '.staging'
+$prevDir = $appRoot + '.prev'
+$swappedFromPrev = $false
 
-# Stop previous listener on $Port if present
-try {
-    $existing = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
-    foreach ($conn in $existing) {
-        if ($conn.OwningProcess -gt 4) {
-            Stop-Process -Id $conn.OwningProcess -Force -ErrorAction SilentlyContinue
+if (-not $SkipSync) {
+    if ($isGitRepo) {
+        Write-Output '[2/4] Git repo detected, skipping remote sync to preserve workspace'
+    } else {
+        if (Test-Path -LiteralPath $stageDir) {
+            Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        $usedBase = Sync-AssetsFast -AppRoot $stageDir -RelFiles $filesToSync -PrimaryBase $BaseUrl
+        $syncSec = [math]::Round(((Get-Date) - $tStart).TotalSeconds, 1)
+
+        # Pre-flight Python bytecode check BEFORE stopping the running server!
+        $pyFiles = @(
+            'server\wb_server.py',
+            'server\wb_keeper.py',
+            'server\webos_runtime.py',
+            'server\ignition_engine.py',
+            'server\plugins\sys_tools.py',
+            'server\plugins\sandbox_doctor.py'
+        ) | ForEach-Object { Join-Path $stageDir $_ } | Where-Object { Test-Path -LiteralPath $_ }
+        if ($pyFiles.Count -gt 0) {
+            $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            $chkOut = & $py -m py_compile @pyFiles 2>&1
+            $chkCode = $LASTEXITCODE
+            $ErrorActionPreference = $prevEap
+            if ($chkCode -ne 0) {
+                Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+                throw ('Pre-flight py_compile failed on staged files (live server kept running): ' + ($chkOut -join ' '))
+            }
+            # Clean __pycache__ inside staging so directory stays tidy
+            Get-ChildItem -Path $stageDir -Directory -Filter '__pycache__' -Recurse -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Write-Output ('[2/4] Staged & verified ' + $filesToSync.Count + ' files in ' + $syncSec + 's (' + $usedBase + ')')
+
+        # Stop previous listener cleanly before atomic directory swap
+        Stop-PortListener -TargetPort $Port
+
+        if (Test-Path -LiteralPath $appRoot) {
+            if (Test-Path -LiteralPath $prevDir) {
+                Remove-Item -LiteralPath $prevDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            try {
+                Move-Item -LiteralPath $appRoot -Destination $prevDir -Force
+                $swappedFromPrev = $true
+            } catch {
+                # Fallback if an external handle locked a subdir: copy staging into appRoot
+                Copy-Item -Path (Join-Path $stageDir '*') -Destination $appRoot -Recurse -Force
+                Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+                $swappedFromPrev = $false
+            }
+        }
+        if (Test-Path -LiteralPath $stageDir) {
+            Move-Item -LiteralPath $stageDir -Destination $appRoot -Force
         }
     }
-    Start-Sleep -Milliseconds 200
-} catch {}
+} else {
+    Write-Output '[2/4] SkipSync set, using existing files'
+    Stop-PortListener -TargetPort $Port
+}
 
 if (Test-Path -LiteralPath $logFile) {
     Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
 }
-
-$serverSrc = Get-Content -LiteralPath $serverPy -Raw -ErrorAction SilentlyContinue
-$supportsLogFile = $serverSrc -match '--log-file'
-$supportsAutoIgnite = $serverSrc -match '--auto-ignite'
 
 if ($IgnitionProfileB64 -and $IgnitionProfileB64.Trim()) {
     try {
@@ -343,60 +429,83 @@ if ($IgnitionProfileB64 -and $IgnitionProfileB64.Trim()) {
     }
 }
 
-$argStr = ('"' + $serverPy + '" --host 0.0.0.0 --port ' + $Port + ' --root "' + $appRoot + '"')
-if ($supportsLogFile) {
-    $argStr += (' --log-file "' + $logFile + '"')
-}
-if ($AutoIgnite -and $supportsAutoIgnite) {
-    $argStr += ' --auto-ignite'
-}
-if ($Token) {
-    $safeTok = $Token.Replace('"', '\"')
-    $argStr += (' --token "' + $safeTok + '"')
-}
+$argStr = Build-ServerArgs -RootDir $appRoot -LogPath $logFile -WantIgnite ([bool]$AutoIgnite) -AuthTok $Token
 
-# Best-effort allow inbound TCP on $Port in Windows Firewall so Tailscale / LAN peers can connect
-try {
-    $ruleName = "WebBridge-Agent-$Port"
-    if (-not (Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue)) {
-        New-NetFirewallRule -Name $ruleName -DisplayName "Web Bridge Agent ($Port)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort $Port -ErrorAction SilentlyContinue | Out-Null
-    }
-} catch {}
-
-$launched = Start-DetachedDaemon -ExePath $py -ArgString $argStr -WorkDir $appRoot
-Write-Output ('[3/4] Spawned PID=' + $launched.Pid + ' via ' + $launched.Method)
-
-$healthy = $false
-for ($i = 0; $i -lt 30; $i++) {
-    Start-Sleep -Milliseconds 250
-    if ($launched.Pid -gt 0 -and -not (Get-Process -Id $launched.Pid -ErrorAction SilentlyContinue)) {
-        break
-    }
-    $listening = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
-    if (-not $listening) { continue }
+# Best-effort allow inbound TCP on $Port and $KeeperPort in Windows Firewall
+foreach ($fwPort in @($Port, $KeeperPort)) {
+    if ($fwPort -le 0) { continue }
     try {
-        $resp = Invoke-RestMethod -Uri ("http://127.0.0.1:$Port/api/health") -TimeoutSec 2
-        if ($resp.ok) {
-            $healthy = $true
-            $totalSec = [math]::Round(((Get-Date) - $tStart).TotalSeconds, 1)
-            Write-Output ('[4/4] OK: wb_server v' + $resp.version + ' running (PID=' + $resp.pid + ', Python=' + $resp.pythonVersion + ', total=' + $totalSec + 's)')
-            Write-Output ('PC URL  : http://127.0.0.1:' + $Port + '/')
-            Write-Output ('MuMu URL: http://10.0.2.2:' + $Port + '/')
-            try {
-                $tsBin = @((Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'), (Join-Path $uHome 'scoop\apps\tailscale\current\tailscale.exe'), (Join-Path $uHome 'scoop\shims\tailscale.exe')) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
-                if ($tsBin) {
-                    $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-                    $tsIp = (& $tsBin ip -4 2>$null | Out-String).Trim()
-                    $ErrorActionPreference = $prev
-                    if ($tsIp -match '^100\.') { Write-Output ('TS URL  : http://' + $tsIp + ':' + $Port + '/') }
-                }
-            } catch {}
-            break
+        $ruleName = "WebBridge-Agent-$fwPort"
+        if (-not (Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue)) {
+            New-NetFirewallRule -Name $ruleName -DisplayName "Web Bridge Agent ($fwPort)" -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort $fwPort -ErrorAction SilentlyContinue | Out-Null
         }
     } catch {}
 }
 
-if (-not $healthy) {
+$launched = Start-DetachedDaemon -ExePath $py -ArgString $argStr -WorkDir $appRoot
+Write-Output ('[3/4] Spawned PID=' + $launched.Pid + ' via ' + $launched.Method)
+
+$resp = Wait-WebOsHealth -TargetPort $Port -PidToWatch $launched.Pid -AuthTok $Token
+
+if (-not $resp) {
     $logTail = if (Test-Path -LiteralPath $logFile) { Get-Content -LiteralPath $logFile -Raw -ErrorAction SilentlyContinue } else { '(no server.log created)' }
+    if ($swappedFromPrev -and (Test-Path -LiteralPath (Join-Path $prevDir 'server\wb_server.py'))) {
+        Write-Output '[rollback] New version failed health check; restoring previous working backup...'
+        Stop-PortListener -TargetPort $Port
+        $brokenDir = $appRoot + '.broken'
+        if (Test-Path -LiteralPath $brokenDir) { Remove-Item -LiteralPath $brokenDir -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath $appRoot) { Move-Item -LiteralPath $appRoot -Destination $brokenDir -Force -ErrorAction SilentlyContinue }
+        Move-Item -LiteralPath $prevDir -Destination $appRoot -Force
+        $rbArgs = Build-ServerArgs -RootDir $appRoot -LogPath $logFile -WantIgnite $false -AuthTok $Token
+        $rbLaunched = Start-DetachedDaemon -ExePath $py -ArgString $rbArgs -WorkDir $appRoot
+        $rbResp = Wait-WebOsHealth -TargetPort $Port -PidToWatch $rbLaunched.Pid -AuthTok $Token
+        if ($rbResp) {
+            throw ('New version failed health check and was AUTOMATICALLY ROLLED BACK to v' + $rbResp.version + ' (PID=' + $rbResp.pid + '). Failure log: ' + $logTail)
+        }
+    }
     throw ('wb_server failed to pass health check on port ' + $Port + ' (PID=' + $launched.Pid + '). Log: ' + $logTail)
 }
+
+$totalSec = [math]::Round(((Get-Date) - $tStart).TotalSeconds, 1)
+Write-Output ('[4/4] OK: wb_server v' + $resp.version + ' running (PID=' + $resp.pid + ', Python=' + $resp.pythonVersion + ', total=' + $totalSec + 's)')
+Write-Output ('PC URL  : http://127.0.0.1:' + $Port + '/')
+Write-Output ('MuMu URL: http://10.0.2.2:' + $Port + '/')
+
+# Ensure independent Out-of-Band Keeper (:18998) is running from ~/.web-bridge/keeper/
+if (-not $NoKeeper -and $KeeperPort -gt 0 -and $KeeperPort -ne $Port) {
+    $srcKeeper = Join-Path $appRoot 'server\wb_keeper.py'
+    if (Test-Path -LiteralPath $srcKeeper) {
+        $keeperDir = Join-Path $uHome '.web-bridge\keeper'
+        New-Item -ItemType Directory -Force -Path $keeperDir | Out-Null
+        $dstKeeper = Join-Path $keeperDir 'wb_keeper.py'
+        Copy-Item -LiteralPath $srcKeeper -Destination $dstKeeper -Force -ErrorAction SilentlyContinue
+        $kListen = Get-NetTCPConnection -LocalPort $KeeperPort -State Listen -ErrorAction SilentlyContinue
+        if (-not $kListen) {
+            $kLog = Join-Path $keeperDir 'keeper.log'
+            $kArgs = ('"' + $dstKeeper + '" --host 0.0.0.0 --port ' + $KeeperPort + ' --webos-port ' + $Port + ' --app-root "' + $appRoot + '" --base-url "' + $BaseUrl + '" --log-file "' + $kLog + '"')
+            if ($Token) {
+                $safeTok = $Token.Replace('"', '\"')
+                $kArgs += (' --token "' + $safeTok + '"')
+            }
+            $kLaunched = Start-DetachedDaemon -ExePath $py -ArgString $kArgs -WorkDir $keeperDir
+            Write-Output ('Keeper  : http://127.0.0.1:' + $KeeperPort + '/ (PID=' + $kLaunched.Pid + ')')
+        } else {
+            Write-Output ('Keeper  : http://127.0.0.1:' + $KeeperPort + '/ (already running)')
+        }
+    }
+}
+
+try {
+    $tsBin = @((Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'), (Join-Path $uHome 'scoop\apps\tailscale\current\tailscale.exe'), (Join-Path $uHome 'scoop\shims\tailscale.exe')) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if ($tsBin) {
+        $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        $tsIp = (& $tsBin ip -4 2>$null | Out-String).Trim()
+        $ErrorActionPreference = $prev
+        if ($tsIp -match '^100\.') {
+            Write-Output ('TS URL  : http://' + $tsIp + ':' + $Port + '/')
+            if (-not $NoKeeper -and $KeeperPort -gt 0) {
+                Write-Output ('TS Keep : http://' + $tsIp + ':' + $KeeperPort + '/')
+            }
+        }
+    }
+} catch {}

@@ -27,6 +27,7 @@ import mimetypes
 import os
 import platform
 import queue
+import re
 import shutil
 import socketserver
 import string
@@ -41,9 +42,26 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "4.1.0"
+SERVER_VERSION = "4.2.0"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
+KEEPER_PORT = 18998
+
+SECRET_PATTERNS = [
+    (re.compile(r"tskey-(?:auth|api|client)-[A-Za-z0-9_-]{8,}", re.IGNORECASE), "tskey-***REDACTED***"),
+    (re.compile(r"(-Token\s+['\"]?)([^'\"\s]+)(['\"]?)", re.IGNORECASE), r"\1***REDACTED***\3"),
+    (re.compile(r"(X-WB-Token\s*[:=]\s*)([^\s\"']+)", re.IGNORECASE), r"\1***REDACTED***"),
+    (re.compile(r"(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})", re.IGNORECASE), r"\1***REDACTED***"),
+]
+
+
+def redact_secrets(text: str) -> str:
+    if not text:
+        return text
+    out = str(text)
+    for pat, repl in SECRET_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
 
 # Active running processes/tasks keyed by task_id -> {proc, cancel, procs, cwd, started_at}
 ACTIVE_TASKS = {}
@@ -70,6 +88,8 @@ def build_plugin_ctx(port: int = None) -> dict:
         "staticRoot": str(STATIC_ROOT),
         "port": p,
         "listenPort": p,
+        "keeperPort": KEEPER_PORT,
+        "isAdmin": is_admin(),
         "serverVersion": SERVER_VERSION,
         "getTailscaleStatus": lambda: get_tailscale_status(p),
         "scanKnownApps": scan_known_apps,
@@ -385,6 +405,12 @@ def init_webos_runtime():
                     "get_downloads_dir": get_downloads_dir,
                     "decode_console_line": decode_console_line,
                     "get_listen_port": lambda: LISTEN_PORT,
+                    "get_keeper_port": lambda: KEEPER_PORT,
+                    "is_admin": is_admin,
+                    "redact_secrets": redact_secrets,
+                    "find_tailscale_exe": find_tailscale_exe,
+                    "find_tailscaled_exe": find_tailscaled_exe,
+                    "get_userspace_tailscale_socket": get_userspace_tailscale_socket,
                     "open_firewall_port": open_firewall_port,
                     "get_tailscale_status": lambda: get_tailscale_status(LISTEN_PORT),
                     "download_file_robust": download_file_robust,
@@ -639,11 +665,34 @@ def get_process_env():
         str(home / "Tools" / "bin"),
         str(home / "scoop" / "apps" / "python" / "current"),
         str(home / "scoop" / "apps" / "python" / "current" / "Scripts"),
+        str(home / "scoop" / "apps" / "git" / "current" / "cmd"),
+        str(home / "scoop" / "apps" / "tailscale" / "current"),
     ]
+    # Dynamically include portable tool dirs under ~/Tools (registry-independent recovery!)
+    tools_root = home / "Tools"
+    if tools_root.is_dir():
+        try:
+            for sub in tools_root.iterdir():
+                if sub.is_dir() and sub.name.lower() not in ("web-bridge", "web-bridge.prev", "web-bridge.staging", "bin"):
+                    extra_bins.append(str(sub))
+                    # Include one nested level for versioned portable zips (e.g. Tools\yazi\yazi-x86_64-...)
+                    for child in sub.iterdir():
+                        if child.is_dir() and any(child.glob("*.exe")):
+                            extra_bins.append(str(child))
+                            break
+        except OSError:
+            pass
     existing = env.get("PATH", "")
-    prefix = ";".join(p for p in extra_bins if os.path.isdir(p) and p.lower() not in existing.lower())
-    if prefix:
-        env["PATH"] = prefix + ";" + existing
+    existing_lower = existing.lower()
+    add_list = []
+    seen = set()
+    for p in extra_bins:
+        pl = p.lower()
+        if pl not in seen and os.path.isdir(p) and pl not in existing_lower:
+            seen.add(pl)
+            add_list.append(p)
+    if add_list:
+        env["PATH"] = ";".join(add_list) + ";" + existing
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
     return env
@@ -749,6 +798,10 @@ def list_running_processes(query: str = "", limit: int = 120):
             pass
 
 
+def get_userspace_tailscale_socket() -> str:
+    return str(get_sandbox_user_home() / ".web-bridge" / "tailscale" / "tailscaled.sock")
+
+
 def find_tailscale_exe() -> str:
     home = get_sandbox_user_home()
     candidates = [
@@ -756,11 +809,26 @@ def find_tailscale_exe() -> str:
         os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), r"Tailscale\tailscale.exe"),
         str(home / "scoop" / "apps" / "tailscale" / "current" / "tailscale.exe"),
         str(home / "scoop" / "shims" / "tailscale.exe"),
+        str(home / "Tools" / "tailscale" / "tailscale.exe"),
     ]
     for c in candidates:
         if c and os.path.isfile(c):
             return c
     return shutil.which("tailscale") or ""
+
+
+def find_tailscaled_exe() -> str:
+    home = get_sandbox_user_home()
+    candidates = [
+        str(home / "scoop" / "apps" / "tailscale" / "current" / "tailscaled.exe"),
+        str(home / "scoop" / "shims" / "tailscaled.exe"),
+        str(home / "Tools" / "tailscale" / "tailscaled.exe"),
+        os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"Tailscale\tailscaled.exe"),
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return c
+    return shutil.which("tailscaled") or ""
 
 
 def get_tailscale_status(listen_port: int = 18999) -> dict:
@@ -769,26 +837,45 @@ def get_tailscale_status(listen_port: int = 18999) -> dict:
         return {
             "ok": True,
             "installed": False,
+            "mode": "none",
             "backendState": "NotInstalled",
+            "selfIp": "",
+            "onlinePeers": 0,
             "self": None,
             "peers": [],
             "authUrl": "",
             "version": "",
         }
-    try:
-        out = subprocess.check_output(
-            [ts, "status", "--json"],
-            stderr=subprocess.DEVNULL,
-            env=get_process_env(),
-            timeout=5,
-        )
-        data = json.loads(decode_console_line(out))
-    except Exception as exc:
+    data = None
+    mode = "service"
+    last_err = ""
+    # Try system service socket first (Admin/Wintun mode), then fall back to non-admin userspace socket
+    us_sock = get_userspace_tailscale_socket()
+    attempts = [("service", [ts, "status", "--json"])]
+    if os.path.exists(us_sock):
+        attempts.append(("userspace", [ts, f"--socket={us_sock}", "status", "--json"]))
+    for m_name, cmd in attempts:
+        try:
+            out = subprocess.check_output(
+                cmd,
+                stderr=subprocess.DEVNULL,
+                env=get_process_env(),
+                timeout=4,
+            )
+            data = json.loads(decode_console_line(out))
+            mode = m_name
+            break
+        except Exception as exc:
+            last_err = str(exc)
+    if data is None:
         return {
             "ok": True,
             "installed": True,
+            "mode": "stopped",
             "backendState": "Stopped",
-            "error": str(exc),
+            "error": last_err,
+            "selfIp": "",
+            "onlinePeers": 0,
             "self": None,
             "peers": [],
             "authUrl": "",
@@ -817,6 +904,8 @@ def get_tailscale_status(listen_port: int = 18999) -> dict:
     return {
         "ok": True,
         "installed": True,
+        "mode": mode,
+        "socks5": "127.0.0.1:1055" if mode == "userspace" else "",
         "backendState": data.get("BackendState") or "",
         "version": data.get("Version") or "",
         "authUrl": data.get("AuthURL") or "",
@@ -1242,10 +1331,23 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/health":
             home = get_sandbox_user_home()
             ign_snap = IGNITION_MANAGER.get_snapshot() if IGNITION_MANAGER else None
+            caps = ["fs", "terminal", "processes", "apps", "deploy", "clipboard", "tailscale", "upgrade"]
+            if STATE_STORE:
+                caps.append("state")
+            if JOB_MANAGER:
+                caps.append("jobs")
+            if SERVICE_MANAGER:
+                caps.append("services")
+            if PLUGIN_MANAGER:
+                caps.append("plugins")
+            if IGNITION_MANAGER:
+                caps.append("ignition")
             self._send_json(200, {
                 "ok": True,
                 "version": SERVER_VERSION,
                 "webos": bool(WEBOS_RUNTIME_MOD),
+                "keeperPort": KEEPER_PORT,
+                "capabilities": caps,
                 "ignition": {
                     "status": ign_snap["status"],
                     "running": ign_snap["running"],

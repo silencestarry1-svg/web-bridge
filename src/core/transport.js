@@ -374,6 +374,52 @@ export async function stopIgnition(baseUrl, token) {
   return agentPost(baseUrl, token, "/api/ignition/stop", {});
 }
 
+export function deriveKeeperUrl(agentBaseUrl, keeperPort = 18998) {
+  try {
+    const u = new URL(normalizeBaseUrl(agentBaseUrl || "http://127.0.0.1:18999"));
+    return `${u.protocol}//${u.hostname}:${keeperPort}`;
+  } catch (_) {
+    return `http://127.0.0.1:${keeperPort}`;
+  }
+}
+
+export async function checkKeeperStatus(agentBaseUrl, token = "", keeperPort = 18998, timeoutMs = 1800) {
+  const kBase = deriveKeeperUrl(agentBaseUrl, keeperPort);
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const res = await fetch(kBase + "/api/keeper/status", {
+      method: "GET",
+      mode: "cors",
+      cache: "no-store",
+      headers: buildAgentHeaders(token),
+      signal: controller ? controller.signal : undefined
+    });
+    if (!res.ok) return { online: false, baseUrl: kBase, info: null };
+    const info = await res.json();
+    return { online: Boolean(info && info.ok), baseUrl: kBase, info };
+  } catch (_) {
+    return { online: false, baseUrl: kBase, info: null };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function callKeeperAction(agentBaseUrl, token = "", action = "restart", body = {}, keeperPort = 18998) {
+  const kBase = deriveKeeperUrl(agentBaseUrl, keeperPort);
+  const res = await fetch(`${kBase}/api/keeper/${action}`, {
+    method: "POST",
+    mode: "cors",
+    headers: buildAgentHeaders(token, { "Content-Type": "application/json" }),
+    body: JSON.stringify(body || {})
+  });
+  const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+  if (!res.ok && data.ok !== true) {
+    throw new Error(data.error || `Keeper HTTP ${res.status}`);
+  }
+  return data;
+}
+
 /**
  * Subscribe to the persistent backend Multi-Stage Ignition SSE stream (/api/ignition/stream).
  * Returns a handle with `close()` so the view can safely detach and re-attach across refreshes.

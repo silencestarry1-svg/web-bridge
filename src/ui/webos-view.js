@@ -2,6 +2,7 @@ import { escapeHtml, copyTextSafe, showToast } from "./dom.js";
 import {
   agentGet,
   agentPost,
+  deriveKeeperUrl,
   fetchIgnitionStatus,
   startIgnition,
   retryIgnition,
@@ -12,7 +13,7 @@ import {
   DEFAULT_IGNITION_CONFIG,
   buildIgnitionPayload,
   buildPortableIgnitionUrl,
-  buildMiniIgnitionCommand
+  buildUniversalMiniCommands
 } from "../core/ignition-profile.js";
 
 function formatUptime(sec) {
@@ -33,6 +34,8 @@ function stageBadge(status) {
       return { cls: "badge-amber", text: "⚠️ 需授权" };
     case "partial":
       return { cls: "badge-amber", text: "🟡 部分完成" };
+    case "blocked":
+      return { cls: "badge-amber", text: "🔒 权限降级" };
     case "skipped":
       return { cls: "", text: "⏭ 已跳过" };
     case "cancelled":
@@ -49,9 +52,11 @@ export function createWebOsView({
   store,
   getSoftwareCatalog,
   getAutoWatchState,
+  getKeeperState,
   onStartAutoWatch,
   onStopAutoWatch,
   onOneClickIgnite,
+  onKeeperAction,
   onAttachJob,
   onShowOutputInTerminal,
   onOpenFileInEditor,
@@ -72,6 +77,7 @@ export function createWebOsView({
   let showBlueprint = false;
   let showIgnLog = false;
   let embedProfileInMini = false;
+  let miniCmdTab = "psShort"; // "psShort" | "cmdShort" | "pyShort" | "psHa"
   let ignLogText = "";
   let ignStream = null;
   let deployPort = 18999;
@@ -205,7 +211,7 @@ export function createWebOsView({
     const catalog = (typeof getSoftwareCatalog === "function" ? getSoftwareCatalog() : null) || { items: [] };
     const swItems = (catalog.items || []).filter((it) => it.id !== "tailscale" && it.id !== "openssh");
     const selSet = new Set(state.selectedSoftwareIds || []);
-    const miniCmd = buildMiniIgnitionCommand({
+    const cmds = buildUniversalMiniCommands({
       baseRoot: state.runtime && state.runtime.baseRoot,
       port: deployPort,
       token: state.agentToken,
@@ -213,6 +219,8 @@ export function createWebOsView({
       embedProfile: embedProfileInMini,
       state
     });
+    const activeTab = embedProfileInMini ? "psHa" : miniCmdTab;
+    const miniCmd = cmds[activeTab] || cmds.psShort;
 
     return `
       <div class="ign-blueprint" id="wos-blueprint-box">
@@ -274,21 +282,27 @@ export function createWebOsView({
 
         <div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border-subtle)">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
-            <span style="font-size:12px;font-weight:600;color:var(--text-secondary)">📦 便携 Mini 点火命令 & 专属固定链接（换新沙箱零重配）</span>
+            <span style="font-size:12px;font-weight:600;color:var(--text-secondary)">📦 通用 Stage 1 Mini 点火命令（免 59997 · 任意电脑 / 其他云沙箱通用）</span>
             <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
               <label style="font-size:11.5px;display:flex;align-items:center;gap:4px;cursor:pointer">
-                <input type="checkbox" id="bp-embed-mini" ${embedProfileInMini ? "checked" : ""} /> 嵌入自定义配置到 Mini 命令
+                <input type="checkbox" id="bp-embed-mini" ${embedProfileInMini ? "checked" : ""} /> 嵌入自定义配置到命令
               </label>
               <label style="font-size:11.5px;display:flex;align-items:center;gap:4px;cursor:pointer">
                 <input type="checkbox" data-ic="autoStartOnHash" ${ic.autoStartOnHash ? "checked" : ""} /> 打开专属链接时自动点火
               </label>
             </div>
           </div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:6px">
+            <button type="button" class="ign-sw-chip ${activeTab === "psShort" ? "selected" : ""}" data-mini-tab="psShort">⚡ PowerShell 极简 (${cmds.psShort.length}字)</button>
+            <button type="button" class="ign-sw-chip ${activeTab === "cmdShort" ? "selected" : ""}" data-mini-tab="cmdShort">🪟 CMD / Win+R (${cmds.cmdShort.length}字)</button>
+            <button type="button" class="ign-sw-chip ${activeTab === "pyShort" ? "selected" : ""}" data-mini-tab="pyShort">🐍 Python 通用 (${cmds.pyShort.length}字)</button>
+            <button type="button" class="ign-sw-chip ${activeTab === "psHa" ? "selected" : ""}" data-mini-tab="psHa">🛡️ 三镜像高可用版 (${cmds.psHa.length}字)</button>
+          </div>
           <pre class="cmd-preview-code" style="max-height:76px;margin-bottom:8px">${escapeHtml(miniCmd)}</pre>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button type="button" class="btn btn-primary btn-xs" id="bp-copy-mini">📋 复制 Mini 点火命令 (${miniCmd.length} 字符)</button>
+            <button type="button" class="btn btn-primary btn-xs" id="bp-copy-mini">📋 复制当前 Mini 命令 (${miniCmd.length} 字符)</button>
             <button type="button" class="btn btn-secondary btn-xs" id="bp-copy-link">🔗 复制专属点火链接 (#ignite=...)</button>
-            <span style="font-size:11px;color:var(--text-muted);align-self:center">提示：#hash 片段仅在浏览器本地解析，绝不会发送到任何公网服务器</span>
+            <span style="font-size:11px;color:var(--text-muted);align-self:center">启动后同时拉起 :18998 守护端口与 :${deployPort} WebOS</span>
           </div>
         </div>
       </div>
@@ -327,10 +341,19 @@ export function createWebOsView({
     const sshKeys = box.querySelector("#bp-ssh-keys");
     if (sshKeys) sshKeys.oninput = () => store.updateDeployProfile({ sshPubKeys: sshKeys.value }, false);
 
+    box.querySelectorAll("[data-mini-tab]").forEach((btn) => {
+      btn.onclick = () => {
+        miniCmdTab = btn.getAttribute("data-mini-tab");
+        if (miniCmdTab !== "psHa") embedProfileInMini = false;
+        render();
+      };
+    });
+
     const embedChk = box.querySelector("#bp-embed-mini");
     if (embedChk) {
       embedChk.onchange = () => {
         embedProfileInMini = embedChk.checked;
+        if (embedProfileInMini) miniCmdTab = "psHa";
         render();
       };
     }
@@ -339,7 +362,7 @@ export function createWebOsView({
     if (copyMiniBtn) {
       copyMiniBtn.onclick = async () => {
         const cur = store.getState();
-        const cmd = buildMiniIgnitionCommand({
+        const cmds = buildUniversalMiniCommands({
           baseRoot: cur.runtime && cur.runtime.baseRoot,
           port: deployPort,
           token: cur.agentToken,
@@ -347,9 +370,10 @@ export function createWebOsView({
           embedProfile: embedProfileInMini,
           state: cur
         });
+        const cmd = cmds[embedProfileInMini ? "psHa" : miniCmdTab] || cmds.psShort;
         const ok = await copyTextSafe(cmd);
         if (ok) {
-          showToast("📋 已复制 Mini 点火命令！在沙箱 PowerShell 粘贴运行一次即可全自动部署 WebOS", 4200);
+          showToast("📋 已复制 Mini 点火命令！在任意终端粘贴运行一次即可全自动部署 WebOS", 4200);
           if (!cur.agentHealth || !cur.agentHealth.online) {
             if (typeof onStartAutoWatch === "function") onStartAutoWatch({ port: deployPort });
           }
@@ -443,11 +467,13 @@ export function createWebOsView({
 
   function renderOfflineLaunchpad(s) {
     const watch = (typeof getAutoWatchState === "function" ? getAutoWatchState() : null) || { watching: false, attempts: 0 };
+    const keeper = (typeof getKeeperState === "function" ? getKeeperState() : null) || { online: false, baseUrl: "", info: null };
+    const tmOnline = Boolean(s.tmHealth && s.tmHealth.online);
     const isBusy = Boolean(s.runningTask);
     const ic = { ...DEFAULT_IGNITION_CONFIG, ...(s.ignitionConfig || {}) };
     const enabledList = [
-      ic.enableKernel ? "内核 + wb CLI" : null,
-      ic.enableTailscale ? "Tailscale 自动组网" : null,
+      ic.enableKernel ? "内核 + 守护 :18998" : null,
+      ic.enableTailscale ? "Tailscale (自动适应管理员/免驱动)" : null,
       ic.enableSshd ? "SSHD + 公钥" : null,
       ic.enableSoftware ? `常用软件 (${(s.selectedSoftwareIds || []).filter((x) => x !== "tailscale" && x !== "openssh").length} 项)` : null,
       ic.enableWebos ? "Stage 3 插件 & 体检" : null
@@ -455,15 +481,31 @@ export function createWebOsView({
 
     container.innerHTML = `
       <div class="tm-layout">
+        ${
+          keeper.online
+            ? `<div class="ign-handoff-banner" style="background:#fffbeb;border-color:#fcd34d;color:#92400e">
+                 <div>
+                   <strong>🛡️ 检测到独立守护端口 Keeper (${escapeHtml(keeper.baseUrl)}) 在线！</strong>
+                   <span style="margin-left:6px">主 WebOS (:${deployPort}) 当前离线，可直接经守护端口拉起或回滚，无需 59997。</span>
+                 </div>
+                 <div style="display:flex;gap:6px;flex-wrap:wrap">
+                   <button type="button" class="btn btn-success btn-xs" id="wos-k-restart">🔄 拉起 WebOS</button>
+                   ${keeper.info && keeper.info.hasPrevBackup ? `<button type="button" class="btn btn-secondary btn-xs" id="wos-k-rollback">⏪ 回滚上一版</button>` : ""}
+                   <button type="button" class="btn btn-primary btn-xs" id="wos-k-upgrade">⚡ 原子重装最新</button>
+                   <a class="btn btn-ghost btn-xs" href="${escapeHtml(keeper.baseUrl)}/" target="_blank" rel="noopener">↗ 救援台</a>
+                 </div>
+               </div>`
+            : ""
+        }
         <div class="surface-card ign-hero-card">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
             <div>
-              <h3 style="margin:0">🚀 多级火箭全自动点火发射台（Stage 0 → 稳态 WebOS）</h3>
+              <h3 style="margin:0">🚀 多级火箭全自动点火发射台（任意环境通用 · Stage 0 → 稳态 WebOS）</h3>
               <div style="font-size:12px;color:var(--text-secondary);margin-top:3px">
-                在新沙箱中只需<strong>点击一次</strong>或<strong>粘贴一次 Mini 指令</strong>，后续自动拉起本地内核并并行完成：<strong>${escapeHtml(enabledList.join(" → "))}</strong>
+                在新沙箱 / 任意电脑中只需<strong>复制粘贴一条 200 字极简命令</strong>（或在有 59997 的云机点一次按钮），后续自动完成：<strong>${escapeHtml(enabledList.join(" → "))}</strong>
               </div>
             </div>
-            <span class="badge badge-blue">Stage 0 · 待点火</span>
+            <span class="badge ${tmOnline ? "badge-green" : "badge-blue"}">${tmOnline ? "🟢 59997 在线 · 可一键点火" : "🌐 通用模式 · 免 59997"}</span>
           </div>
 
           <div class="rocket-stages" style="margin-bottom:12px">
@@ -472,25 +514,25 @@ export function createWebOsView({
               <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">当前浏览器已就绪</div>
             </div>
             <div class="rocket-stage standby">
-              <strong>Stage 1 · Mini 引导</strong>
-              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">59997 一键或粘贴指令拉起 :${deployPort}</div>
+              <strong>Stage 1 · 通用 Mini + 守护</strong>
+              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">拉起 :18998 守护 + :${deployPort} 内核</div>
             </div>
             <div class="rocket-stage standby">
               <strong>Stage 2 · 并行自动装配</strong>
-              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">Tailscale + SSHD + 常用软件自动就位</div>
+              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">Tailscale(含免驱动) + SSHD + 装机</div>
             </div>
             <div class="rocket-stage standby">
               <strong>Stage 3 · 稳态 WebOS</strong>
-              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">脱离外网同源运行 · 插件 · 后台任务</div>
+              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">脱离外网同源运行 · 原子热更可回滚</div>
             </div>
           </div>
 
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
-            <button type="button" class="btn btn-primary" id="wos-ign-oneclick" ${isBusy ? "disabled" : ""}>
-              ${isBusy ? "⏳ 正在发射 Stage 1 引导器..." : "🚀 一键全自动点火部署 WebOS（通过 59997）"}
+            <button type="button" class="btn ${tmOnline ? "btn-success" : "btn-primary"}" id="wos-ign-copy-watch">
+              📋 复制极简 Mini 点火命令并自动等待接管（通用 · 免 59997）
             </button>
-            <button type="button" class="btn btn-success" id="wos-ign-copy-watch">
-              📋 复制 Mini 点火命令并自动等待接管（免 59997）
+            <button type="button" class="btn ${tmOnline ? "btn-primary" : "btn-secondary"}" id="wos-ign-oneclick" ${isBusy ? "disabled" : ""}>
+              ${isBusy ? "⏳ 正在发射 Stage 1 引导器..." : "🚀 通过 59997 一键点火（米咕云机专享）"}
             </button>
             <button type="button" class="btn btn-ghost btn-sm" id="wos-goto-tm-raw">🔧 59997 高级救援</button>
           </div>
@@ -498,7 +540,7 @@ export function createWebOsView({
           ${
             watch.watching
               ? `<div class="ign-watch-bar">
-                   <span>📡 <strong>自动接管监听中</strong>（第 ${watch.attempts} 次探测 127.0.0.1:${deployPort} / 10.0.2.2:${deployPort}）— 在沙箱 PowerShell 粘贴运行刚才复制的 Mini 命令，启动后页面将自动接入并直播进度！</span>
+                   <span>📡 <strong>自动接管监听中</strong>（第 ${watch.attempts} 次探测 127.0.0.1:${deployPort} / 10.0.2.2:${deployPort}）— 在目标机粘贴运行 Mini 命令后，页面将自动接入并直播进度！</span>
                    <button type="button" class="btn btn-ghost btn-xs" id="wos-stop-watch">停止监听</button>
                  </div>`
               : ""
@@ -509,6 +551,13 @@ export function createWebOsView({
       </div>
     `;
 
+    const kRest = container.querySelector("#wos-k-restart");
+    if (kRest && onKeeperAction) kRest.onclick = () => onKeeperAction("restart");
+    const kRb = container.querySelector("#wos-k-rollback");
+    if (kRb && onKeeperAction) kRb.onclick = () => onKeeperAction("rollback");
+    const kUpg = container.querySelector("#wos-k-upgrade");
+    if (kUpg && onKeeperAction) kUpg.onclick = () => onKeeperAction("upgrade");
+
     container.querySelector("#wos-ign-oneclick").onclick = () => {
       if (typeof onOneClickIgnite === "function") {
         onOneClickIgnite({ port: deployPort, token: s.agentToken, tmBaseUrl: s.tmBaseUrl });
@@ -517,7 +566,7 @@ export function createWebOsView({
 
     container.querySelector("#wos-ign-copy-watch").onclick = async () => {
       const cur = store.getState();
-      const cmd = buildMiniIgnitionCommand({
+      const cmds = buildUniversalMiniCommands({
         baseRoot: cur.runtime && cur.runtime.baseRoot,
         port: deployPort,
         token: cur.agentToken,
@@ -525,9 +574,10 @@ export function createWebOsView({
         embedProfile: embedProfileInMini,
         state: cur
       });
+      const cmd = cmds[embedProfileInMini ? "psHa" : miniCmdTab] || cmds.psShort;
       const ok = await copyTextSafe(cmd);
       if (ok) {
-        showToast("📋 Mini 点火命令已复制！正在自动等待本机 :18999 上线接管...", 4200);
+        showToast("📋 极简 Mini 点火命令已复制！正在自动等待本机 :18999 上线接管...", 4200);
       } else {
         showToast("自动复制受限，请直接复制下方框内命令；已开启自动等待接管", 4200);
       }
@@ -586,6 +636,9 @@ export function createWebOsView({
     const hasRetryable = (ign.stages || []).some((st) => ["failed", "action_required", "partial", "cancelled"].includes(st.status));
     const sum = ign.summary || {};
     const listenPort = (metrics && metrics.listenPort) || deployPort;
+    const keeperPort = (s.agentHealth && s.agentHealth.info && s.agentHealth.info.keeperPort) || 18998;
+    const keeper = (typeof getKeeperState === "function" ? getKeeperState() : null) || { online: false, baseUrl: deriveKeeperUrl(s.agentBaseUrl, keeperPort), info: null };
+    const keeperUrl = keeper.baseUrl || deriveKeeperUrl(s.agentBaseUrl, keeperPort);
     const pcUrl = sum.pcUrl || `http://127.0.0.1:${listenPort}/`;
     const mumuUrl = sum.mumuUrl || `http://10.0.2.2:${listenPort}/`;
 
@@ -716,9 +769,19 @@ export function createWebOsView({
                 · 已运行 ${escapeHtml(formatUptime(metrics && metrics.uptimeSec))}
               </div>
             </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+              ${
+                keeper.online
+                  ? `<a class="badge badge-green" href="${escapeHtml(keeperUrl)}/" target="_blank" rel="noopener" style="text-decoration:none" title="打开独立守护救援台 (:${keeperPort})">🛡️ 守护 :${keeperPort} 在线 ↗</a>`
+                  : `<span class="badge" title="通过最新 start-server.ps1 启动后自动常驻独立守护端口 :${keeperPort}">🛡️ 守护 :${keeperPort} 未启</span>`
+              }
+              ${
+                keeper.online && keeper.info && keeper.info.hasPrevBackup
+                  ? `<button type="button" class="btn btn-secondary btn-xs" id="wos-keeper-rollback" title="一键原子回滚至上一可用版本 (web-bridge.prev)">⏪ 回滚上一版</button>`
+                  : ""
+              }
               <button type="button" class="btn btn-secondary btn-xs" id="wos-sync-state" title="把当前浏览器配置立即同步至服务端 ~/.web-bridge/workspace-state.json">☁️ 同步三端配置</button>
-              <button type="button" class="btn btn-success btn-xs" id="wos-self-upgrade">⚡ 自更新内核</button>
+              <button type="button" class="btn btn-success btn-xs" id="wos-self-upgrade">⚡ ${keeper.online ? "守护原子热更" : "自更新内核"}</button>
               <button type="button" class="btn btn-ghost btn-xs" id="wos-refresh">🔄 刷新</button>
             </div>
           </div>
@@ -989,6 +1052,14 @@ export function createWebOsView({
     if (logPre) logPre.scrollTop = logPre.scrollHeight;
 
     // Bind Telemetry, Jobs, Services, Plugins events
+    const kRbOnline = container.querySelector("#wos-keeper-rollback");
+    if (kRbOnline && onKeeperAction) {
+      kRbOnline.onclick = () => {
+        if (confirm("确认通过守护端口 :18998 原子回滚到上一可用版本？")) {
+          onKeeperAction("rollback");
+        }
+      };
+    }
     container.querySelector("#wos-refresh").onclick = () => refreshAll();
     container.querySelector("#wos-sync-state").onclick = () => onSyncStateNow && onSyncStateNow();
     container.querySelector("#wos-self-upgrade").onclick = () => onUpgradeOwnServer && onUpgradeOwnServer();

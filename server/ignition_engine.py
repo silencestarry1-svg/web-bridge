@@ -190,7 +190,9 @@ class IgnitionOrchestrator:
         if msg is None:
             return
         ts = time.strftime("%H:%M:%S")
-        text = str(msg).rstrip("\r\n")
+        redactor = self.hooks.get("redact_secrets")
+        raw_text = redactor(str(msg)) if callable(redactor) else str(msg)
+        text = raw_text.rstrip("\r\n")
         if not text:
             return
         lines_to_emit = []
@@ -233,7 +235,7 @@ class IgnitionOrchestrator:
     def _compute_progress_locked(self) -> int:
         if not self.stages:
             return 0
-        done_states = {"done", "skipped", "action_required", "partial", "failed", "cancelled"}
+        done_states = {"done", "skipped", "blocked", "action_required", "partial", "failed", "cancelled"}
         score = 0.0
         for s in self.stages:
             st = s.get("status")
@@ -496,19 +498,23 @@ class IgnitionOrchestrator:
                 except Exception as exc:
                     self._log("Tailscale", f"⚠️ Tailscale Serve 跳过: {exc}")
 
-            # Fast idempotent path: already running with 100.x IP
+            # Fast idempotent path: already running with 100.x IP (either Admin service or Userspace!)
             if cur.get("installed") and cur.get("backendState") == "Running" and str(cur.get("selfIp") or "").startswith("100.") and not force:
                 ip = cur["selfIp"]
                 peers_on = cur.get("onlinePeers", 0)
+                cur_mode = cur.get("mode") or "service"
                 _maybe_serve()
-                self._log("Tailscale", f"✅ Tailscale 已在线，跳过重装 ({ip}，在线节点 {peers_on})")
+                mode_tag = "Userspace免驱动" if cur_mode == "userspace" else "系统服务"
+                self._log("Tailscale", f"✅ Tailscale 已在线 ({mode_tag})，跳过重装 ({ip}，在线节点 {peers_on})")
                 self._update_stage(
                     sid,
                     status="done",
                     finishedAt=int(time.time() * 1000),
-                    detail=f"已在线 · {ip}（{peers_on} 个节点在线）",
+                    detail=f"已在线 ({mode_tag}) · {ip}（{peers_on} 个节点在线）",
                     meta={
                         "ip": ip,
+                        "mode": cur_mode,
+                        "socks5": cur.get("socks5") or "",
                         "webosUrl": f"http://{ip}:{listen_port}/",
                         "authUrl": "",
                         "backendState": "Running",
@@ -516,6 +522,125 @@ class IgnitionOrchestrator:
                 )
                 return
 
+            has_admin = bool(self.hooks.get("is_admin", lambda: True)())
+
+            # ── Non-Admin Userspace Networking Fallback (zero Wintun driver, zero UAC!) ──
+            if not has_admin:
+                self._log("Tailscale", "🔒 检测到当前为非管理员权限，自动切换至 Tailscale Userspace 免驱动模式...")
+                self._update_stage(sid, detail="非管理员模式 · 准备用户态 tailscaled (Userspace)...")
+                ts_exe = self.hooks["find_tailscale_exe"]()
+                tsd_exe = self.hooks["find_tailscaled_exe"]()
+                if not ts_exe or not tsd_exe:
+                    mirror = str(cfg.get("softwareMirror") if cfg.get("softwareMirror") is not None else "https://ghfast.top/")
+                    self._log("Tailscale", "正在通过用户级 Scoop 安装便携版 Tailscale (无需管理员权限)...")
+                    self._run_ps_prelude(
+                        f"$s = Ensure-ScoopBucketsReady -BucketNames @('main','extras') -PreferredMirror '{mirror.replace(chr(39), chr(39)*2)}'; "
+                        "$ErrorActionPreference='Continue'; & $s install --no-update-scoop extras/tailscale 2>&1 | Out-String | Write-Output",
+                        "Tailscale",
+                        timeout_sec=420,
+                    )
+                    ts_exe = self.hooks["find_tailscale_exe"]()
+                    tsd_exe = self.hooks["find_tailscaled_exe"]()
+                if not ts_exe or not tsd_exe:
+                    self._update_stage(
+                        sid,
+                        status="blocked",
+                        finishedAt=int(time.time() * 1000),
+                        detail="非管理员且未能安装便携版 Tailscale，已保留本地 WebOS 可用",
+                        meta={"mode": "blocked"},
+                    )
+                    return
+
+                home = self.hooks["get_sandbox_user_home"]()
+                state_dir = home / ".web-bridge" / "tailscale"
+                state_dir.mkdir(parents=True, exist_ok=True)
+                sock_path = self.hooks["get_userspace_tailscale_socket"]()
+                svc_mgr = self.hooks.get("service_manager")
+                if svc_mgr:
+                    tsd_cmd = (
+                        f"& '{tsd_exe.replace(chr(39), chr(39)*2)}' -windows-mode=dev -tun=userspace-networking "
+                        f"-statedir='{str(state_dir).replace(chr(39), chr(39)*2)}' "
+                        f"-socket='{sock_path.replace(chr(39), chr(39)*2)}' "
+                        "-socks5-server=127.0.0.1:1055 -port=0"
+                    )
+                    svc_mgr.start_service(
+                        {"id": "tailscale-userspace", "name": "Tailscale Userspace (免驱动)", "command": tsd_cmd, "port": 1055},
+                        str(home),
+                    )
+                    self._log("Tailscale", f"🚀 已通过 WebOS 托管启动用户态 tailscaled (SOCKS5 127.0.0.1:1055)")
+                for _ in range(20):
+                    if os.path.exists(sock_path):
+                        break
+                    time.sleep(0.3)
+
+                up_args = [ts_exe, f"--socket={sock_path}", "up", "--qr=false", "--timeout=12s"]
+                ts_key = str(deploy_profile.get("tsAuthKey") or "").strip()
+                ts_host = str(deploy_profile.get("tsHostname") or "").strip()
+                if ts_key:
+                    up_args.append(f"--auth-key={ts_key}")
+                if ts_host:
+                    up_args.append(f"--hostname={ts_host}")
+                if deploy_profile.get("tsAcceptRoutes"):
+                    up_args.append("--accept-routes")
+                up_proc = subprocess.run(
+                    up_args,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    env=self.hooks["get_process_env"](),
+                    timeout=35,
+                    creationflags=0x08000000 if os.name == "nt" else 0,
+                )
+                up_out = self.hooks["decode_console_line"](up_proc.stdout or b"")
+                if up_out.strip():
+                    self._log("Tailscale", up_out)
+
+                after_us = ts_fn()
+                ip_us = str(after_us.get("selfIp") or "")
+                auth_us = str(after_us.get("authUrl") or "")
+                if not auth_us:
+                    m = AUTH_URL_RE.search(up_out or "")
+                    if m:
+                        auth_us = m.group(0)
+                if ip_us.startswith("100.") and after_us.get("backendState") == "Running":
+                    # Auto-expose :18999 over Tailscale Serve in userspace mode so remote peers can reach WebOS directly!
+                    try:
+                        subprocess.run(
+                            [ts_exe, f"--socket={sock_path}", "serve", "--http=80", "--bg", f"http://127.0.0.1:{listen_port}"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=12,
+                            creationflags=0x08000000 if os.name == "nt" else 0,
+                        )
+                        self._log("Tailscale", f"🌐 Userspace Serve 已暴露 http://{ip_us}/ -> 127.0.0.1:{listen_port}")
+                    except Exception:
+                        pass
+                    self._update_stage(
+                        sid,
+                        status="done",
+                        finishedAt=int(time.time() * 1000),
+                        detail=f"Userspace 免驱动已在线 · {ip_us} (SOCKS5 :1055)",
+                        meta={"ip": ip_us, "mode": "userspace", "socks5": "127.0.0.1:1055", "webosUrl": f"http://{ip_us}/", "authUrl": "", "backendState": "Running"},
+                    )
+                elif auth_us:
+                    self._log("Tailscale", f"🔗 Userspace 待网页授权登录: {auth_us}")
+                    self._update_stage(
+                        sid,
+                        status="action_required",
+                        finishedAt=int(time.time() * 1000),
+                        detail="Userspace 已启动 · 点击右侧链接完成网页授权",
+                        meta={"ip": ip_us, "mode": "userspace", "authUrl": auth_us, "backendState": "NeedsLogin"},
+                    )
+                else:
+                    self._update_stage(
+                        sid,
+                        status="blocked",
+                        finishedAt=int(time.time() * 1000),
+                        detail=f"Userspace 状态: {after_us.get('backendState') or 'Pending'}（可填入 AuthKey 后重试）",
+                        meta={"ip": ip_us, "mode": "userspace", "authUrl": auth_us},
+                    )
+                return
+
+            # ── Admin Path (Default fast Wintun system service) ──
             # If not installed, download MSI outside lock and install under MSI_INSTALL_LOCK to prevent error 1618!
             if not cur.get("installed"):
                 self._update_stage(sid, detail="正在下载 Tailscale 安装包...")
@@ -630,6 +755,26 @@ class IgnitionOrchestrator:
 
             pub_keys = str(deploy_profile.get("sshPubKeys") or "").strip()
             ssh_cfg = str(deploy_profile.get("sshConfig") or "").strip()
+            has_admin = bool(self.hooks.get("is_admin", lambda: True)())
+
+            if not already_up and not has_admin:
+                # Non-admin graceful degradation: still write user-level ~/.ssh/config & ~/.ssh/authorized_keys!
+                home = self.hooks["get_sandbox_user_home"]()
+                ssh_dir = home / ".ssh"
+                ssh_dir.mkdir(parents=True, exist_ok=True)
+                if ssh_cfg:
+                    (ssh_dir / "config").write_text(ssh_cfg.rstrip() + "\r\n", encoding="utf-8")
+                if pub_keys:
+                    (ssh_dir / "authorized_keys").write_text(pub_keys.rstrip() + "\r\n", encoding="utf-8")
+                self._log("SSHD", "🔒 当前非管理员权限，无法注册 Windows sshd 系统服务；已降级保留 WebOS 内置终端并写入 ~/.ssh/config")
+                self._update_stage(
+                    sid,
+                    status="blocked",
+                    finishedAt=int(time.time() * 1000),
+                    detail="非管理员权限已优雅降级（WebOS 内置终端不受影响，已写入 ~/.ssh/config）",
+                    meta={"port": 22, "listening": False, "reason": "ADMIN_REQUIRED"},
+                )
+                return
 
             if already_up:
                 self._log("SSHD", "✅ 检测到 sshd 已在端口 22 运行，执行快速公钥与 ~/.ssh/config 同步...")
@@ -999,7 +1144,7 @@ class IgnitionOrchestrator:
                         self.status = "cancelled"
                     elif any(st == "failed" for st in statuses):
                         self.status = "partial" if any(st == "done" for st in statuses) else "failed"
-                    elif any(st in ("action_required", "partial") for st in statuses):
+                    elif any(st in ("action_required", "partial", "blocked") for st in statuses):
                         self.status = "action_required" if "action_required" in statuses else "partial"
                     else:
                         self.status = "done"

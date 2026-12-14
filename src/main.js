@@ -4,6 +4,8 @@ import {
   detectDefaultUrls,
   checkAgentHealth,
   autoProbeAgentUrls,
+  checkKeeperStatus,
+  callKeeperAction,
   fetchTailscaleStatus,
   openAgentFirewall,
   upgradeAgentServer,
@@ -207,6 +209,47 @@ async function bootstrapApp() {
   let stateSyncTimer = null;
   let lastSyncedJson = "";
   let applyingRemoteState = false;
+  let keeperState = { online: false, baseUrl: "", info: null };
+
+  async function probeKeeper(overrideUrl) {
+    const s = store.getState();
+    const kp = (s.agentHealth && s.agentHealth.info && s.agentHealth.info.keeperPort) || 18998;
+    const res = await checkKeeperStatus(overrideUrl || s.agentBaseUrl, s.agentToken, kp, 1800);
+    keeperState = res;
+    if (webosView && store.getState().activeNav === "webos") {
+      webosView.render();
+    }
+    return res;
+  }
+
+  async function runKeeperAction(action) {
+    const s = store.getState();
+    const kp = (s.agentHealth && s.agentHealth.info && s.agentHealth.info.keeperPort) || 18998;
+    const labelMap = { restart: "重启 WebOS", rollback: "原子回滚上一版", upgrade: "守护原子热更新" };
+    const lbl = labelMap[action] || action;
+    showToast(`🛡️ 正在经守护端口 :${kp} 执行「${lbl}」...`, 12000);
+    try {
+      const res = await callKeeperAction(
+        s.agentBaseUrl,
+        s.agentToken,
+        action,
+        action === "upgrade" ? { baseUrl: runtime.baseRoot } : {},
+        kp
+      );
+      if (res && res.ok) {
+        showToast(`✅ ${lbl}完成！正在重连并刷新页面...`, 2600);
+        await probeAgent(s.agentBaseUrl, { silent: true });
+        await probeKeeper(s.agentBaseUrl);
+        if (action === "upgrade" || action === "rollback") {
+          setTimeout(() => location.reload(), 650);
+        }
+      } else {
+        showToast(`⚠️ ${lbl}未成功: ${(res && res.error) || "请查看救援台日志"}`, 4500);
+      }
+    } catch (err) {
+      showToast(`守护操作失败: ${err.message}`, 4500);
+    }
+  }
 
   function extractSyncableState(s) {
     const out = {};
@@ -338,6 +381,7 @@ async function bootstrapApp() {
       refreshTailscaleStatus({ notify: true });
       pullOrSeedServerState({ toast: false });
     }
+    probeKeeper(targetUrl);
     return health;
   }
 
@@ -467,8 +511,13 @@ async function bootstrapApp() {
 
   async function upgradeOwnServer({ port, token } = {}) {
     const s = store.getState();
+    // Prefer out-of-band :18998 Keeper atomic staging upgrade + auto-rollback when available!
+    if (keeperState && keeperState.online) {
+      await runKeeperAction("upgrade");
+      return;
+    }
     if (!s.agentHealth || !s.agentHealth.online) {
-      showToast("尚未连接自有服务端，请先通过 59997 或手动启动");
+      showToast("尚未连接自有服务端，请先通过 Mini 命令或 59997 启动");
       return;
     }
     const oldPid = s.agentHealth.info && s.agentHealth.info.pid;
@@ -816,9 +865,11 @@ async function bootstrapApp() {
     store,
     getSoftwareCatalog: () => softwareCatalog,
     getAutoWatchState: () => ({ watching: Boolean(autoWatchTimer), attempts: autoWatchAttempts }),
+    getKeeperState: () => keeperState,
     onStartAutoWatch: (opts) => startAutoWatch(opts),
     onStopAutoWatch: () => stopAutoWatch(),
     onOneClickIgnite: (opts) => oneClickIgnite(opts),
+    onKeeperAction: (act) => runKeeperAction(act),
     onIgnitionComplete: () => {
       refreshTailscaleStatus({ silent: true });
       if (appsView) appsView.refreshApps();
@@ -1054,6 +1105,31 @@ async function bootstrapApp() {
       await pullOrSeedServerState({ toast: false });
       refreshTailscaleStatus({ silent: true });
     }
+  }
+
+  // When offline at Stage 0, silently check if 59997 exists so the launchpad adapts cleanly to Migu vs generic PCs
+  if (!initialOnline) {
+    probeKeeper(store.getState().agentBaseUrl);
+    const tmProbe = executeTaskManagerSyncStart({
+      baseUrl: store.getState().tmBaseUrl,
+      shell: "ps",
+      command: "$PSVersionTable.PSVersion.Major",
+      title: "Stage 0 探测 59997",
+      timeoutMs: 2500
+    });
+    tmProbe.promise.then((r) => {
+      store.setState(
+        {
+          tmHealth: {
+            status: r && r.ok ? "ok" : "fail",
+            online: Boolean(r && r.ok),
+            latencyMs: (r && r.durationMs) || null,
+            message: r && r.ok ? "在线" : "未发现"
+          }
+        },
+        { persist: false, notify: true }
+      );
+    });
   }
 
   if (hashPatch) {

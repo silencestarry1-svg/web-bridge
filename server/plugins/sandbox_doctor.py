@@ -50,14 +50,20 @@ def handle_get(path, qs, ctx):
     def add(item_id: str, label: str, status: str, detail: str):
         checks.append({"id": item_id, "label": label, "status": status, "detail": detail})
 
-    # 1. Local WebOS Kernel
-    add("kernel", f"WebOS 内核 (:{listen_port})", "pass", f"运行中 · v{ctx.get('serverVersion', '-')}")
+    # 1. Local WebOS Kernel & Independent Keeper (:18998)
+    add("kernel", f"WebOS 内核 (:{listen_port})", "pass", f"运行中 · v{ctx.get('serverVersion', '-')}" + (" · 管理员" if ctx.get("isAdmin") else " · 非管理员用户态"))
+    keeper_port = int(ctx.get("keeperPort") or 18998)
+    if _tcp_listening(keeper_port):
+        add("keeper", f"独立守护端口 Keeper (:{keeper_port})", "pass", f"在线 · 支持带外重启/原子回滚/远程救援")
+    else:
+        add("keeper", f"独立守护端口 Keeper (:{keeper_port})", "warn", "未启动（建议通过 start-server.ps1 拉起守护端口）")
 
     # 2. Tailscale
     ts_fn = ctx.get("getTailscaleStatus")
     ts = ts_fn() if callable(ts_fn) else {}
     if ts.get("installed") and ts.get("backendState") == "Running" and str(ts.get("selfIp") or "").startswith("100."):
-        add("tailscale", "Tailscale 组网", "pass", f"在线 · {ts['selfIp']}（{ts.get('onlinePeers', 0)} 节点在线）")
+        tmode = "Userspace 免驱动" if ts.get("mode") == "userspace" else "系统服务"
+        add("tailscale", "Tailscale 组网", "pass", f"在线 ({tmode}) · {ts['selfIp']}（{ts.get('onlinePeers', 0)} 节点在线）")
     elif ts.get("installed"):
         add("tailscale", "Tailscale 组网", "warn", f"已安装但未入网 · 状态={ts.get('backendState') or 'Stopped'}")
     else:

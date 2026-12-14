@@ -76,16 +76,25 @@ function Find-PythonExe {
     throw 'No working Python 3 interpreter found (checked Scoop, AppData, D:\python37, PATH).'
 }
 
-function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$PrimaryBase) {
+function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$PrimaryBase, [string]$PythonExe = '') {
     $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0'
     $cleanPrimary = $PrimaryBase.TrimEnd('/') + '/'
+
+    # Extract tag/ref if PrimaryBase points to jsDelivr (@v4.x.y or @latest) so alternate jsDelivr hosts fetch the SAME version
+    $refTag = 'latest'
+    if ($cleanPrimary -match 'web-bridge@([^/]+)/') { $refTag = $Matches[1] }
+
     $bases = New-Object System.Collections.Generic.List[string]
     foreach ($b in @(
         $cleanPrimary,
-        'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/',
-        'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/',
+        ("https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         'https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
-        'https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/'
+        ("https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
+        'https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
+        'https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
+        ("https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
+        ("https://cdn.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
+        'https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/'
     )) {
         if ($b -and -not $bases.Contains($b)) { $bases.Add($b) }
     }
@@ -98,60 +107,168 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
         }
     }
 
+    # Probe curl.exe capabilities safely (older Win10 curl 7.55 lacks --ssl-no-revoke and --parallel!)
     $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
-    $winningBase = $null
-
-    # Pick fastest mirror via batch curl over one reused HTTP/2 keep-alive connection (~1-3s total!)
+    $curlNoRevoke = $false
+    $curlParallel = $false
     if ($curlCmd) {
-        $probeDest = Join-Path $AppRoot 'server\wb_server.py'
-        $probeTmp = $probeDest + '.probe'
-        foreach ($base in $bases) {
-            Remove-Item -LiteralPath $probeTmp -Force -ErrorAction SilentlyContinue
-            $prev = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-                & curl.exe -fsSL --ssl-no-revoke --connect-timeout 6 --max-time 12 -A $ua ($base + 'server/wb_server.py') -o $probeTmp 2>$null
-            } catch {}
-            $ErrorActionPreference = $prev
-            if ((Test-Path -LiteralPath $probeTmp) -and ((Get-Item -LiteralPath $probeTmp).Length -gt 4096)) {
-                Move-Item -LiteralPath $probeTmp -Destination $probeDest -Force
-                $winningBase = $base
-                break
-            }
-        }
-        Remove-Item -LiteralPath $probeTmp -Force -ErrorAction SilentlyContinue
-
-        if ($winningBase) {
-            $hasParallel = $false
-            try { $hasParallel = ((& curl.exe --help 2>$null) -join ' ') -match '--parallel' } catch {}
-            $curlArgs = New-Object System.Collections.Generic.List[string]
-            $curlArgs.Add('-fsSL')
-            $curlArgs.Add('--ssl-no-revoke')
-            if ($hasParallel) {
-                $curlArgs.Add('--parallel')
-                $curlArgs.Add('--parallel-max'); $curlArgs.Add('6')
-            }
-            $curlArgs.Add('--connect-timeout'); $curlArgs.Add('8')
-            $curlArgs.Add('--max-time'); $curlArgs.Add('25')
-            $curlArgs.Add('-A'); $curlArgs.Add($ua)
-            foreach ($rel in $RelFiles) {
-                if ($rel -eq 'server/wb_server.py') { continue }
-                $dest = Join-Path $AppRoot ($rel -replace '/', '\')
-                $curlArgs.Add(($winningBase + $rel))
-                $curlArgs.Add('-o'); $curlArgs.Add($dest)
-            }
-            $prev = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-                & curl.exe @curlArgs 2>$null
-            } catch {}
-            $ErrorActionPreference = $prev
-        }
+        try {
+            $helpAll = ((& curl.exe --help all 2>$null) -join ' ')
+            if (-not $helpAll) { $helpAll = ((& curl.exe --help 2>$null) -join ' ') }
+            $curlNoRevoke = $helpAll -match '--ssl-no-revoke'
+            $curlParallel = $helpAll -match '--parallel'
+        } catch {}
     }
 
-    # Verify every file exists and > 64 bytes; repair any missing file across all mirrors
-    $orderedBases = @()
-    if ($winningBase) { $orderedBases += $winningBase }
+    function Invoke-SingleDownload([string]$Url, [string]$OutPath, [int]$MinLen = 64) {
+        $errs = New-Object System.Collections.Generic.List[string]
+        Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
+
+        # Tier A: curl.exe (only pass --ssl-no-revoke if supported)
+        if ($curlCmd) {
+            $cArgs = New-Object System.Collections.Generic.List[string]
+            $cArgs.Add('-fsSL')
+            if ($curlNoRevoke) { $cArgs.Add('--ssl-no-revoke') }
+            $cArgs.Add('--connect-timeout'); $cArgs.Add('8')
+            $cArgs.Add('--max-time'); $cArgs.Add('22')
+            $cArgs.Add('-A'); $cArgs.Add($ua)
+            $cArgs.Add($Url)
+            $cArgs.Add('-o'); $cArgs.Add($OutPath)
+            $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            try {
+                & curl.exe @cArgs 2>$null
+                $rc = $LASTEXITCODE
+            } catch { $rc = -1 }
+            $ErrorActionPreference = $prev
+            if ((Test-Path -LiteralPath $OutPath) -and ((Get-Item -LiteralPath $OutPath).Length -ge $MinLen)) {
+                return [PSCustomObject]@{ Ok = $true; Method = 'curl'; Err = '' }
+            }
+            $errs.Add("curl=$rc")
+            Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
+        }
+
+        # Tier B: Invoke-WebRequest with -UserAgent (NEVER -Headers @{ 'User-Agent' = ... }, which throws on older PS 5.1!)
+        try {
+            Invoke-WebRequest -Uri $Url -OutFile $OutPath -UseBasicParsing -TimeoutSec 22 -UserAgent $ua
+            if ((Test-Path -LiteralPath $OutPath) -and ((Get-Item -LiteralPath $OutPath).Length -ge $MinLen)) {
+                return [PSCustomObject]@{ Ok = $true; Method = 'iwr'; Err = '' }
+            }
+        } catch {
+            $errs.Add("iwr=$($_.Exception.Message)")
+        }
+        Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
+
+        # Tier C: System.Net.WebClient (respects Windows IE/WinINet proxy cleanly)
+        try {
+            $wc = New-Object System.Net.WebClient
+            $wc.Headers.Add('User-Agent', $ua)
+            $wc.DownloadFile($Url, $OutPath)
+            $wc.Dispose()
+            if ((Test-Path -LiteralPath $OutPath) -and ((Get-Item -LiteralPath $OutPath).Length -ge $MinLen)) {
+                return [PSCustomObject]@{ Ok = $true; Method = 'webclient'; Err = '' }
+            }
+        } catch {
+            $errs.Add("wc=$($_.Exception.Message)")
+        }
+        Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
+
+        # Tier D: Python urllib fallback (real temp .py script to avoid PS 5.1 native quoting issues)
+        if ($PythonExe -and (Test-Path -LiteralPath $PythonExe)) {
+            $tmpPy = Join-Path $env:TEMP 'wb-dl-one.py'
+            $pySrc = "import ssl,sys,urllib.request`nreq=urllib.request.Request(sys.argv[1],headers={'User-Agent':sys.argv[3]})`nctx=ssl._create_unverified_context()`nwith urllib.request.urlopen(req,timeout=22,context=ctx) as r, open(sys.argv[2],'wb') as f:`n    f.write(r.read())`n"
+            [IO.File]::WriteAllText($tmpPy, $pySrc, (New-Object System.Text.UTF8Encoding($false)))
+            $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            try {
+                & $PythonExe $tmpPy $Url $OutPath $ua 2>$null
+                $prc = $LASTEXITCODE
+            } catch { $prc = -1 }
+            $ErrorActionPreference = $prev
+            Remove-Item -LiteralPath $tmpPy -Force -ErrorAction SilentlyContinue
+            if ((Test-Path -LiteralPath $OutPath) -and ((Get-Item -LiteralPath $OutPath).Length -ge $MinLen)) {
+                return [PSCustomObject]@{ Ok = $true; Method = 'python'; Err = '' }
+            }
+            $errs.Add("py=$prc")
+        }
+
+        return [PSCustomObject]@{ Ok = $false; Method = ''; Err = ($errs -join '; ') }
+    }
+
+    # Step 1: Probe fastest working mirror using server/wb_server.py
+    $winningBase = $null
+    $winningMethod = ''
+    $probeErrs = New-Object System.Collections.Generic.List[string]
+    $probeDest = Join-Path $AppRoot 'server\wb_server.py'
+    $probeTmp = $probeDest + '.probe'
+    foreach ($base in $bases) {
+        $r = Invoke-SingleDownload -Url ($base + 'server/wb_server.py') -OutPath $probeTmp -MinLen 4096
+        if ($r.Ok) {
+            Move-Item -LiteralPath $probeTmp -Destination $probeDest -Force
+            $winningBase = $base
+            $winningMethod = $r.Method
+            break
+        }
+        $probeErrs.Add("$base => $($r.Err)")
+    }
+    Remove-Item -LiteralPath $probeTmp -Force -ErrorAction SilentlyContinue
+
+    if (-not $winningBase) {
+        $detail = ($probeErrs | Select-Object -First 4) -join ' | '
+        throw ('Failed to download server/wb_server.py from all mirrors. Diagnostics: ' + $detail)
+    }
+
+    # Step 2: Fast batch download remaining files from winning mirror
+    if ($winningMethod -eq 'curl' -and $curlCmd) {
+        $curlArgs = New-Object System.Collections.Generic.List[string]
+        $curlArgs.Add('-fsSL')
+        if ($curlNoRevoke) { $curlArgs.Add('--ssl-no-revoke') }
+        if ($curlParallel) {
+            $curlArgs.Add('--parallel')
+            $curlArgs.Add('--parallel-max'); $curlArgs.Add('6')
+        }
+        $curlArgs.Add('--connect-timeout'); $curlArgs.Add('8')
+        $curlArgs.Add('--max-time'); $curlArgs.Add('30')
+        $curlArgs.Add('-A'); $curlArgs.Add($ua)
+        foreach ($rel in $RelFiles) {
+            if ($rel -eq 'server/wb_server.py') { continue }
+            $dest = Join-Path $AppRoot ($rel -replace '/', '\')
+            $curlArgs.Add(($winningBase + $rel))
+            $curlArgs.Add('-o'); $curlArgs.Add($dest)
+        }
+        $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try { & curl.exe @curlArgs 2>$null } catch {}
+        $ErrorActionPreference = $prev
+    } elseif ($PythonExe -and (Test-Path -LiteralPath $PythonExe)) {
+        # Parallel Python batch download when curl.exe is absent or old (fast 6-thread pool!)
+        $pyManifest = Join-Path $env:TEMP 'wb-sync-batch.json'
+        $pyBatchFile = Join-Path $env:TEMP 'wb-sync-batch.py'
+        $pairs = @()
+        foreach ($rel in $RelFiles) {
+            if ($rel -eq 'server/wb_server.py') { continue }
+            $pairs += @{ u = ($winningBase + $rel); d = (Join-Path $AppRoot ($rel -replace '/', '\')) }
+        }
+        [IO.File]::WriteAllText($pyManifest, ($pairs | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
+        $pyBatchSrc = "import concurrent.futures,json,ssl,sys,urllib.request`n" +
+            "items=json.load(open(sys.argv[1],'r',encoding='utf-8'))`n" +
+            "ctx=ssl._create_unverified_context()`n" +
+            "ua=sys.argv[2]`n" +
+            "def dl(x):`n" +
+            "    try:`n" +
+            "        req=urllib.request.Request(x['u'],headers={'User-Agent':ua})`n" +
+            "        with urllib.request.urlopen(req,timeout=25,context=ctx) as r, open(x['d'],'wb') as f:`n" +
+            "            f.write(r.read())`n" +
+            "    except Exception:`n" +
+            "        pass`n" +
+            "with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:`n" +
+            "    list(pool.map(dl,items))`n"
+        [IO.File]::WriteAllText($pyBatchFile, $pyBatchSrc, (New-Object System.Text.UTF8Encoding($false)))
+        $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try { & $PythonExe $pyBatchFile $pyManifest $ua 2>$null } catch {}
+        $ErrorActionPreference = $prev
+        Remove-Item -LiteralPath $pyManifest,$pyBatchFile -Force -ErrorAction SilentlyContinue
+    }
+
+    # Step 3: Verify every file exists and > 64 bytes; repair any missing file across all mirrors
+    $orderedBases = @($winningBase)
     foreach ($b in $bases) { if ($orderedBases -notcontains $b) { $orderedBases += $b } }
 
     foreach ($rel in $RelFiles) {
@@ -160,31 +277,18 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
             continue
         }
         $ok = $false
+        $fileErrs = New-Object System.Collections.Generic.List[string]
         foreach ($b in $orderedBases) {
-            $u = $b + $rel
-            if ($curlCmd) {
-                $prev = $ErrorActionPreference
-                $ErrorActionPreference = 'Continue'
-                try {
-                    & curl.exe -fsSL --ssl-no-revoke --connect-timeout 6 --max-time 15 -A $ua $u -o $dest 2>$null
-                } catch {}
-                $ErrorActionPreference = $prev
-                if ((Test-Path -LiteralPath $dest) -and ((Get-Item -LiteralPath $dest).Length -gt 64)) {
-                    $ok = $true; break
-                }
-            }
-            try {
-                Invoke-WebRequest -Uri $u -OutFile $dest -UseBasicParsing -TimeoutSec 12 -Headers @{ 'User-Agent' = $ua }
-                if ((Test-Path -LiteralPath $dest) -and ((Get-Item -LiteralPath $dest).Length -gt 64)) {
-                    $ok = $true; break
-                }
-            } catch {}
+            $r = Invoke-SingleDownload -Url ($b + $rel) -OutPath $dest -MinLen 64
+            if ($r.Ok) { $ok = $true; break }
+            $fileErrs.Add("$b => $($r.Err)")
         }
         if (-not $ok) {
-            throw ('Failed to download ' + $rel + ' from all mirrors')
+            $detail = ($fileErrs | Select-Object -First 3) -join ' | '
+            throw ('Failed to download ' + $rel + ' from all mirrors. Diagnostics: ' + $detail)
         }
     }
-    return $(if ($winningBase) { $winningBase } else { $cleanPrimary })
+    return $winningBase
 }
 
 function Start-DetachedDaemon([string]$ExePath, [string]$ArgString, [string]$WorkDir) {
@@ -359,7 +463,7 @@ if (-not $SkipSync) {
         if (Test-Path -LiteralPath $stageDir) {
             Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
         }
-        $usedBase = Sync-AssetsFast -AppRoot $stageDir -RelFiles $filesToSync -PrimaryBase $BaseUrl
+        $usedBase = Sync-AssetsFast -AppRoot $stageDir -RelFiles $filesToSync -PrimaryBase $BaseUrl -PythonExe $py
         $syncSec = [math]::Round(((Get-Date) - $tStart).TotalSeconds, 1)
 
         # Pre-flight Python bytecode check BEFORE stopping the running server!

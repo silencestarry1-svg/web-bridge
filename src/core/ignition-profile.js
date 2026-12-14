@@ -210,8 +210,8 @@ export function buildUniversalMiniCommands({
   const tokArg = token && String(token).trim() ? ` -Token '${String(token).trim().replace(/'/g, "''")}'` : "";
   const ignArg = autoIgnite ? " -AutoIgnite" : "";
 
-  const psShort = `$f="$env:TEMP\\wb.ps1";curl.exe -fsSL --ssl-no-revoke ${scriptUrl} -o $f;& powershell -NoP -EP Bypass -File $f${portArg}${tokArg}${ignArg}`;
-  const cmdShort = `curl -fsSL --ssl-no-revoke ${scriptUrl} -o %TEMP%\\wb.ps1 && powershell -NoP -EP Bypass -File %TEMP%\\wb.ps1${portArg}${tokArg}${ignArg}`;
+  const psShort = `[Net.ServicePointManager]::SecurityProtocol=3072;$f="$env:TEMP\\wb.ps1";iwr ${scriptUrl} -OutFile $f -UseB;& powershell -NoP -EP Bypass -File $f${portArg}${tokArg}${ignArg}`;
+  const cmdShort = `curl -fsSL ${scriptUrl} -o %TEMP%\\wb.ps1 && powershell -NoP -EP Bypass -File %TEMP%\\wb.ps1${portArg}${tokArg}${ignArg}`;
 
   const pyArgs = ["'powershell'", "'-NoP'", "'-EP'", "'Bypass'", "'-File'", "p"];
   if (safePort !== 18999) pyArgs.push("'-Port'", `'${safePort}'`);

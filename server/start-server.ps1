@@ -1,11 +1,16 @@
 # Web Bridge v3 Server Launcher (ASCII only, no BOM)
-# Auto-discovers Python, downloads wb_server.py (and optional static UI archive) if missing,
-# stops any stale wb_server.py on the same port, starts it detached on 0.0.0.0:18999,
-# and verifies http://127.0.0.1:18999/api/health.
+# Fixes 59997 TaskManager hangs:
+# 1. Fast HTTP/2 keep-alive batch download via single curl.exe call (strict timeouts + mirror failover).
+# 2. Launches wb_server.py completely OUT of 59997's process tree & pipe handles via:
+#    Tier 1: WMI Win32_Process.Create (spawned by WmiPrvSE.exe -> zero inherited handles, never blocks 59997!)
+#    Tier 2: Win32 CreateProcessW (bInheritHandles=false, DETACHED_PROCESS | CREATE_NO_WINDOW | BREAKAWAY)
+#    Tier 3: Start-Process fallback (no redirected pipes; wb_server.py writes --log-file directly)
+# 3. Verifies http://127.0.0.1:<Port>/api/health and prints server.log on failure.
 param(
     [int]$Port = 18999,
     [string]$BaseUrl = 'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/',
-    [string]$Token = ''
+    [string]$Token = '',
+    [switch]$SkipSync
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,65 +22,245 @@ function Get-UserHome {
     return $HOME
 }
 
+function Test-PythonExe([string]$ExePath) {
+    if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return $false }
+    if ($ExePath -match 'WindowsApps\\python') { return $false }
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $ver = & $ExePath -c "import sys, http.server; print(sys.version.split()[0])" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $ver -and ($ver.Trim() -match '^3\.')) { return $true }
+    } catch {}
+    finally { $ErrorActionPreference = $prev }
+    return $false
+}
+
 function Find-PythonExe {
     $h = Get-UserHome
-    $candidates = @(
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $fixed = @(
         (Join-Path $h 'scoop\apps\python\current\python.exe'),
         (Join-Path $h 'scoop\shims\python.exe'),
-        (Join-Path $h 'AppData\Local\Programs\Python\Python313\python.exe'),
-        (Join-Path $h 'AppData\Local\Programs\Python\Python312\python.exe'),
-        (Join-Path $h 'AppData\Local\Programs\Python\Python311\python.exe'),
-        (Join-Path $h 'AppData\Local\Programs\Python\Python310\python.exe'),
         'D:\python37\python.exe',
+        'C:\Python313\python.exe',
         'C:\Python312\python.exe',
-        'C:\Python311\python.exe'
+        'C:\Python311\python.exe',
+        'C:\Python310\python.exe'
     )
-    foreach ($c in $candidates) {
-        if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { return $c }
-    }
-    $g = Get-Command python.exe -ErrorAction SilentlyContinue
-    if ($g -and $g.Source -and ($g.Source -notmatch 'WindowsApps\\python\.exe$')) { return $g.Source }
-    throw 'No Python 3 interpreter found. Install Python (e.g. Scoop Python) or specify python.exe.'
-}
+    foreach ($f in $fixed) { if ($f) { $candidates.Add($f) } }
 
-function Download-Asset([string]$RelPath, [string]$DestPath) {
-    $parent = Split-Path -Parent $DestPath
-    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
-        New-Item -ItemType Directory -Force -Path $parent | Out-Null
-    }
-    $cleanBase = $BaseUrl.TrimEnd('/') + '/'
-    $urls = @(
-        ($cleanBase + $RelPath),
-        ('https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/' + $RelPath),
-        ('https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/' + $RelPath),
-        ('https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/' + $RelPath)
-    )
-    $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0'
-    foreach ($u in $urls) {
-        $prevEap = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        try {
-            & curl.exe -fsSL --ssl-no-revoke --connect-timeout 12 -A $ua $u -o $DestPath 2>$null
-        } catch {}
-        $ErrorActionPreference = $prevEap
-        if ((Test-Path -LiteralPath $DestPath) -and ((Get-Item -LiteralPath $DestPath).Length -gt 64)) {
-            return $true
+    # Glob common per-user / system Python installs
+    foreach ($glob in @(
+        (Join-Path $h 'AppData\Local\Programs\Python\Python3*\python.exe'),
+        'C:\Program Files\Python3*\python.exe',
+        'D:\python*\python.exe'
+    )) {
+        Get-Item -Path $glob -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | ForEach-Object {
+            if (-not $candidates.Contains($_.FullName)) { $candidates.Add($_.FullName) }
         }
-        try {
-            Invoke-WebRequest -Uri $u -OutFile $DestPath -UseBasicParsing -TimeoutSec 15 -Headers @{ 'User-Agent' = $ua }
-            if ((Test-Path -LiteralPath $DestPath) -and ((Get-Item -LiteralPath $DestPath).Length -gt 64)) {
-                return $true
-            }
-        } catch {}
     }
-    throw ('Failed to download ' + $RelPath + ' from all mirrors')
+
+    $g = Get-Command python.exe -ErrorAction SilentlyContinue
+    if ($g -and $g.Source -and -not $candidates.Contains($g.Source)) { $candidates.Add($g.Source) }
+    $g3 = Get-Command python3.exe -ErrorAction SilentlyContinue
+    if ($g3 -and $g3.Source -and -not $candidates.Contains($g3.Source)) { $candidates.Add($g3.Source) }
+
+    foreach ($c in $candidates) {
+        if (Test-PythonExe $c) { return $c }
+    }
+    throw 'No working Python 3 interpreter found (checked Scoop, AppData, D:\python37, PATH).'
 }
 
+function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$PrimaryBase) {
+    $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0'
+    $cleanPrimary = $PrimaryBase.TrimEnd('/') + '/'
+    $bases = New-Object System.Collections.Generic.List[string]
+    foreach ($b in @(
+        $cleanPrimary,
+        'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/',
+        'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/',
+        'https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
+        'https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/'
+    )) {
+        if ($b -and -not $bases.Contains($b)) { $bases.Add($b) }
+    }
+
+    foreach ($rel in $RelFiles) {
+        $dest = Join-Path $AppRoot ($rel -replace '/', '\')
+        $parent = Split-Path -Parent $dest
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        }
+    }
+
+    $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
+    $winningBase = $null
+
+    # Pick fastest mirror via batch curl over one reused HTTP/2 keep-alive connection (~1-3s total!)
+    if ($curlCmd) {
+        $probeDest = Join-Path $AppRoot 'server\wb_server.py'
+        $probeTmp = $probeDest + '.probe'
+        foreach ($base in $bases) {
+            Remove-Item -LiteralPath $probeTmp -Force -ErrorAction SilentlyContinue
+            $prev = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & curl.exe -fsSL --ssl-no-revoke --connect-timeout 6 --max-time 12 -A $ua ($base + 'server/wb_server.py') -o $probeTmp 2>$null
+            } catch {}
+            $ErrorActionPreference = $prev
+            if ((Test-Path -LiteralPath $probeTmp) -and ((Get-Item -LiteralPath $probeTmp).Length -gt 4096)) {
+                Move-Item -LiteralPath $probeTmp -Destination $probeDest -Force
+                $winningBase = $base
+                break
+            }
+        }
+        Remove-Item -LiteralPath $probeTmp -Force -ErrorAction SilentlyContinue
+
+        if ($winningBase) {
+            $hasParallel = $false
+            try { $hasParallel = ((& curl.exe --help 2>$null) -join ' ') -match '--parallel' } catch {}
+            $curlArgs = New-Object System.Collections.Generic.List[string]
+            $curlArgs.Add('-fsSL')
+            $curlArgs.Add('--ssl-no-revoke')
+            if ($hasParallel) {
+                $curlArgs.Add('--parallel')
+                $curlArgs.Add('--parallel-max'); $curlArgs.Add('6')
+            }
+            $curlArgs.Add('--connect-timeout'); $curlArgs.Add('8')
+            $curlArgs.Add('--max-time'); $curlArgs.Add('25')
+            $curlArgs.Add('-A'); $curlArgs.Add($ua)
+            foreach ($rel in $RelFiles) {
+                if ($rel -eq 'server/wb_server.py') { continue }
+                $dest = Join-Path $AppRoot ($rel -replace '/', '\')
+                $curlArgs.Add(($winningBase + $rel))
+                $curlArgs.Add('-o'); $curlArgs.Add($dest)
+            }
+            $prev = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & curl.exe @curlArgs 2>$null
+            } catch {}
+            $ErrorActionPreference = $prev
+        }
+    }
+
+    # Verify every file exists and > 64 bytes; repair any missing file across all mirrors
+    $orderedBases = @()
+    if ($winningBase) { $orderedBases += $winningBase }
+    foreach ($b in $bases) { if ($orderedBases -notcontains $b) { $orderedBases += $b } }
+
+    foreach ($rel in $RelFiles) {
+        $dest = Join-Path $AppRoot ($rel -replace '/', '\')
+        if ((Test-Path -LiteralPath $dest) -and ((Get-Item -LiteralPath $dest).Length -gt 64)) {
+            continue
+        }
+        $ok = $false
+        foreach ($b in $orderedBases) {
+            $u = $b + $rel
+            if ($curlCmd) {
+                $prev = $ErrorActionPreference
+                $ErrorActionPreference = 'Continue'
+                try {
+                    & curl.exe -fsSL --ssl-no-revoke --connect-timeout 6 --max-time 15 -A $ua $u -o $dest 2>$null
+                } catch {}
+                $ErrorActionPreference = $prev
+                if ((Test-Path -LiteralPath $dest) -and ((Get-Item -LiteralPath $dest).Length -gt 64)) {
+                    $ok = $true; break
+                }
+            }
+            try {
+                Invoke-WebRequest -Uri $u -OutFile $dest -UseBasicParsing -TimeoutSec 12 -Headers @{ 'User-Agent' = $ua }
+                if ((Test-Path -LiteralPath $dest) -and ((Get-Item -LiteralPath $dest).Length -gt 64)) {
+                    $ok = $true; break
+                }
+            } catch {}
+        }
+        if (-not $ok) {
+            throw ('Failed to download ' + $rel + ' from all mirrors')
+        }
+    }
+    return $(if ($winningBase) { $winningBase } else { $cleanPrimary })
+}
+
+function Start-DetachedDaemon([string]$ExePath, [string]$ArgString, [string]$WorkDir) {
+    $fullCmdLine = '"' + $ExePath + '" ' + $ArgString
+
+    # Tier 1: WMI Win32_Process.Create (spawned by WmiPrvSE.exe, zero inherited pipes, outside 59997 Job!)
+    try {
+        $startupClass = [wmiclass]'Win32_ProcessStartup'
+        $startup = $startupClass.CreateInstance()
+        $startup.ShowWindow = 0
+        $procClass = [wmiclass]'Win32_Process'
+        $res = $procClass.Create($fullCmdLine, $WorkDir, $startup)
+        if ($res -and $res.ReturnValue -eq 0 -and $res.ProcessId) {
+            return [PSCustomObject]@{ Method = 'WMI'; Pid = [int]$res.ProcessId }
+        }
+    } catch {}
+
+    # Tier 2: Win32 CreateProcessW with bInheritHandles = false + DETACHED_PROCESS | CREATE_NO_WINDOW
+    try {
+        if (-not ('WbWin32Launcher' -as [type])) {
+            Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class WbWin32Launcher {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct STARTUPINFO {
+        public int cb; public string lpReserved; public string lpDesktop; public string lpTitle;
+        public int dwX; public int dwY; public int dwXSize; public int dwYSize;
+        public int dwXCountChars; public int dwYCountChars; public int dwFillAttribute;
+        public int dwFlags; public short wShowWindow; public short cbReserved2;
+        public IntPtr lpReserved2; public IntPtr hStdInput; public IntPtr hStdOutput; public IntPtr hStdError;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct PROCESS_INFORMATION {
+        public IntPtr hProcess; public IntPtr hThread; public int dwProcessId; public int dwThreadId;
+    }
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateProcessW(
+        string lpApplicationName, string lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes,
+        bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory,
+        ref STARTUPINFO lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr hObject);
+
+    public static int Spawn(string cmdLine, string workDir) {
+        uint[] flagSets = new uint[] {
+            0x00000008u | 0x00000200u | 0x08000000u | 0x01000000u,
+            0x00000008u | 0x00000200u | 0x08000000u
+        };
+        foreach (uint flags in flagSets) {
+            STARTUPINFO si = new STARTUPINFO();
+            si.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+            PROCESS_INFORMATION pi;
+            if (CreateProcessW(null, cmdLine, IntPtr.Zero, IntPtr.Zero, false, flags, IntPtr.Zero, workDir, ref si, out pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                return pi.dwProcessId;
+            }
+        }
+        return 0;
+    }
+}
+"@
+        }
+        $cpPid = [WbWin32Launcher]::Spawn($fullCmdLine, $WorkDir)
+        if ($cpPid -gt 0) {
+            return [PSCustomObject]@{ Method = 'CreateProcessW'; Pid = $cpPid }
+        }
+    } catch {}
+
+    # Tier 3: Last-resort Start-Process without pipe redirection (wb_server.py handles --log-file itself)
+    $p = Start-Process -FilePath $ExePath -ArgumentList $ArgString -WorkingDirectory $WorkDir -WindowStyle Hidden -PassThru
+    return [PSCustomObject]@{ Method = 'StartProcess'; Pid = $p.Id }
+}
+
+$tStart = Get-Date
 $uHome = Get-UserHome
 $appRoot = Join-Path $uHome 'Tools\web-bridge'
 $serverPy = Join-Path $appRoot 'server\wb_server.py'
+$logFile = Join-Path $appRoot 'server.log'
 
-# Always refresh server + lightweight static web assets so http://10.0.2.2:18999/ serves same-origin UI on MuMu!
 $filesToSync = @(
     'server/wb_server.py',
     'index.html',
@@ -104,10 +289,15 @@ $filesToSync = @(
     'scripts/wb.ps1'
 )
 
-Write-Output ('Syncing Web Bridge server + static UI into ' + $appRoot + ' ...')
-foreach ($rel in $filesToSync) {
-    $dest = Join-Path $appRoot ($rel -replace '/', '\')
-    Download-Asset -RelPath $rel -DestPath $dest | Out-Null
+$py = Find-PythonExe
+Write-Output ('[1/4] Python : ' + $py)
+
+if (-not $SkipSync) {
+    $usedBase = Sync-AssetsFast -AppRoot $appRoot -RelFiles $filesToSync -PrimaryBase $BaseUrl
+    $syncSec = [math]::Round(((Get-Date) - $tStart).TotalSeconds, 1)
+    Write-Output ('[2/4] Synced ' + $filesToSync.Count + ' files in ' + $syncSec + 's (' + $usedBase + ')')
+} else {
+    Write-Output '[2/4] SkipSync set, using existing files'
 }
 
 # Stop previous listener on $Port if present
@@ -118,24 +308,40 @@ try {
             Stop-Process -Id $conn.OwningProcess -Force -ErrorAction SilentlyContinue
         }
     }
+    Start-Sleep -Milliseconds 200
 } catch {}
 
-$py = Find-PythonExe
-$logOut = Join-Path $appRoot 'server.out.log'
-$logErr = Join-Path $appRoot 'server.err.log'
-$argList = @($serverPy, '--host', '0.0.0.0', '--port', [string]$Port, '--root', $appRoot)
-if ($Token) { $argList += @('--token', $Token) }
+if (Test-Path -LiteralPath $logFile) {
+    Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
+}
 
-$proc = Start-Process -FilePath $py -ArgumentList $argList -WorkingDirectory $appRoot -WindowStyle Hidden -RedirectStandardOutput $logOut -RedirectStandardError $logErr -PassThru
+$supportsLogFile = (Get-Content -LiteralPath $serverPy -Raw -ErrorAction SilentlyContinue) -match '--log-file'
+$argStr = ('"' + $serverPy + '" --host 0.0.0.0 --port ' + $Port + ' --root "' + $appRoot + '"')
+if ($supportsLogFile) {
+    $argStr += (' --log-file "' + $logFile + '"')
+}
+if ($Token) {
+    $safeTok = $Token.Replace('"', '\"')
+    $argStr += (' --token "' + $safeTok + '"')
+}
+
+$launched = Start-DetachedDaemon -ExePath $py -ArgString $argStr -WorkDir $appRoot
+Write-Output ('[3/4] Spawned PID=' + $launched.Pid + ' via ' + $launched.Method)
 
 $healthy = $false
-for ($i = 0; $i -lt 20; $i++) {
-    Start-Sleep -Milliseconds 300
+for ($i = 0; $i -lt 30; $i++) {
+    Start-Sleep -Milliseconds 250
+    if ($launched.Pid -gt 0 -and -not (Get-Process -Id $launched.Pid -ErrorAction SilentlyContinue)) {
+        break
+    }
+    $listening = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+    if (-not $listening) { continue }
     try {
         $resp = Invoke-RestMethod -Uri ("http://127.0.0.1:$Port/api/health") -TimeoutSec 2
         if ($resp.ok) {
             $healthy = $true
-            Write-Output ('OK: wb_server v' + $resp.version + ' running (PID=' + $resp.pid + ', Python=' + $resp.pythonVersion + ')')
+            $totalSec = [math]::Round(((Get-Date) - $tStart).TotalSeconds, 1)
+            Write-Output ('[4/4] OK: wb_server v' + $resp.version + ' running (PID=' + $resp.pid + ', Python=' + $resp.pythonVersion + ', total=' + $totalSec + 's)')
             Write-Output ('PC URL  : http://127.0.0.1:' + $Port + '/')
             Write-Output ('MuMu URL: http://10.0.2.2:' + $Port + '/')
             break
@@ -144,6 +350,6 @@ for ($i = 0; $i -lt 20; $i++) {
 }
 
 if (-not $healthy) {
-    $errText = if (Test-Path $logErr) { Get-Content -LiteralPath $logErr -Raw } else { '' }
-    throw ('wb_server failed to start on port ' + $Port + '. ' + $errText)
+    $logTail = if (Test-Path -LiteralPath $logFile) { Get-Content -LiteralPath $logFile -Raw -ErrorAction SilentlyContinue } else { '(no server.log created)' }
+    throw ('wb_server failed to pass health check on port ' + $Port + ' (PID=' + $launched.Pid + '). Log: ' + $logTail)
 }

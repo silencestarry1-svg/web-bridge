@@ -350,20 +350,24 @@ async function bootstrapApp() {
     });
 
     runPromise.then(async (res) => {
-      if (!res || !res.ok) {
-        showToast("59997 部署命令未成功返回，请查看右侧终端日志", 4000);
-        return;
-      }
       let host = "127.0.0.1";
       try {
         host = new URL(tmBaseUrl).hostname || "127.0.0.1";
       } catch (_) {}
       const newAgentUrl = `http://${host}:${port}`;
-      store.setState({ agentBaseUrl: newAgentUrl, backendMode: "agent" });
+
+      // Even if 59997 timed out or aborted, still probe :18999 in case the server actually started!
       const health = await probeAgent(newAgentUrl, { silent: true });
       if (health.online) {
+        store.setState({ agentBaseUrl: newAgentUrl, backendMode: "agent", agentHealth: health });
         showToast(`🎉 自有服务端已上线并自动接入 (${newAgentUrl})！`, 4000);
+        return;
+      }
+
+      if (!res || !res.ok) {
+        showToast("59997 部署命令未成功返回，且暂未探测到服务端，请查看右侧终端日志", 4500);
       } else {
+        store.setState({ agentBaseUrl: newAgentUrl, backendMode: "agent" });
         showToast(`部署脚本已执行，但浏览器暂无法直连 ${newAgentUrl}（若在 iframe 内，请直接打开该地址）`, 5000);
       }
     });

@@ -38,7 +38,7 @@ import urllib.parse
 import uuid
 from pathlib import Path
 
-SERVER_VERSION = "3.0.0"
+SERVER_VERSION = "3.0.1"
 STARTED_AT = time.time()
 
 # Active running processes keyed by task_id -> {proc, cwd, cmd, started_at}
@@ -419,8 +419,13 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format, *args):
-        # Compact console logging
-        sys.stderr.write(f"[wb-server] {self.address_string()} - {format % args}\n")
+        # Compact console logging (safe when detached with no console handle)
+        try:
+            if sys.stderr:
+                sys.stderr.write(f"[wb-server] {self.address_string()} - {format % args}\n")
+                sys.stderr.flush()
+        except Exception:
+            pass
 
     def _send_cors_headers(self):
         self.send_header("Access-Control-Allow-Origin", "*")
@@ -1005,6 +1010,33 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
+def configure_detached_stdio(log_file: str = ""):
+    """Ensure stdio streams are valid when launched detached (WMI / DETACHED_PROCESS)."""
+    try:
+        devnull = open(os.devnull, "r")
+        sys.stdin = devnull
+    except Exception:
+        pass
+    if log_file:
+        try:
+            lp = Path(log_file)
+            lp.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(str(lp), "a", encoding="utf-8", errors="replace", buffering=1)
+            sys.stdout = fh
+            sys.stderr = fh
+            return
+        except Exception:
+            pass
+    # If started headless without a console, guard None/invalid handles
+    for attr in ("stdout", "stderr"):
+        stream = getattr(sys, attr, None)
+        if stream is None:
+            try:
+                setattr(sys, attr, open(os.devnull, "w", encoding="utf-8"))
+            except Exception:
+                pass
+
+
 def main():
     global AUTH_TOKEN, STATIC_ROOT
     parser = argparse.ArgumentParser(description="Web Bridge v3 Standalone Local Agent Server")
@@ -1012,23 +1044,32 @@ def main():
     parser.add_argument("--port", type=int, default=18999, help="Listen port (default: 18999)")
     parser.add_argument("--root", default="", help="Static frontend directory containing index.html")
     parser.add_argument("--token", default="", help="Optional API token (header X-WB-Token)")
+    parser.add_argument("--log-file", default="", help="Write server logs to file (recommended for detached start)")
     args = parser.parse_args()
+
+    configure_detached_stdio(args.log_file)
 
     AUTH_TOKEN = args.token.strip()
     if args.root:
         STATIC_ROOT = Path(args.root).resolve()
 
     server = ThreadingHTTPServer((args.host, args.port), BridgeHandler)
-    print(
-        f"[wb-server v{SERVER_VERSION}] Listening on http://{args.host}:{args.port} "
-        f"(PC: http://127.0.0.1:{args.port} | MuMu: http://10.0.2.2:{args.port}) "
-        f"| staticRoot={STATIC_ROOT} | uiReady={(STATIC_ROOT / 'index.html').is_file()}",
-        flush=True,
-    )
+    try:
+        print(
+            f"[wb-server v{SERVER_VERSION}] Listening on http://{args.host}:{args.port} "
+            f"(PC: http://127.0.0.1:{args.port} | MuMu: http://10.0.2.2:{args.port}) "
+            f"| staticRoot={STATIC_ROOT} | uiReady={(STATIC_ROOT / 'index.html').is_file()}",
+            flush=True,
+        )
+    except Exception:
+        pass
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n[wb-server] Shutting down.", flush=True)
+        try:
+            print("\n[wb-server] Shutting down.", flush=True)
+        except Exception:
+            pass
     finally:
         server.server_close()
 

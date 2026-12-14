@@ -26,9 +26,9 @@ export function buildBootstrapCommand({ baseRoot, port = 18999, token = "" } = {
 
   return (
     "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;" +
-    "$f=Join-Path $env:TEMP 'wb-start-server.ps1';" +
+    "$f=Join-Path $env:TEMP 'wb-start-server.ps1';Remove-Item -LiteralPath $f -Force -EA SilentlyContinue;" +
     `$us=@('${scriptUrls[0]}','${scriptUrls[1]}','${scriptUrls[2]}');` +
-    "foreach($u in $us){try{iwr $u -OutFile $f -UseBasicParsing -TimeoutSec 15;if((Test-Path $f) -and ((gi $f).Length -gt 200)){break}}catch{}};" +
+    "foreach($u in $us){try{& curl.exe -fsSL --ssl-no-revoke --connect-timeout 6 --max-time 12 $u -o $f 2>$null}catch{};if((Test-Path $f) -and ((gi $f).Length -gt 200)){break};try{iwr $u -OutFile $f -UseBasicParsing -TimeoutSec 12;if((Test-Path $f) -and ((gi $f).Length -gt 200)){break}}catch{}};" +
     `& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Port ${safePort} -BaseUrl '${primaryRoot}'${tokenArg}`
   );
 }

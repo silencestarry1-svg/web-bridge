@@ -896,6 +896,21 @@ async function bootstrapApp() {
       if (decrypted && typeof decrypted.softwareAutoLaunch === "boolean") {
         patch.softwareAutoLaunch = decrypted.softwareAutoLaunch;
       }
+      if (decrypted && Number(decrypted.softwareConcurrency)) {
+        patch.softwareConcurrency = Number(decrypted.softwareConcurrency);
+      }
+      if (decrypted && decrypted.softwareMirror !== undefined) {
+        patch.softwareMirror = decrypted.softwareMirror;
+      }
+      if (decrypted && Array.isArray(decrypted.customSoftware)) {
+        patch.customSoftware = decrypted.customSoftware;
+      }
+      if (decrypted && decrypted.softwareOverrides && typeof decrypted.softwareOverrides === "object") {
+        patch.softwareOverrides = decrypted.softwareOverrides;
+      }
+      if (decrypted && Array.isArray(decrypted.hiddenSoftwareIds)) {
+        patch.hiddenSoftwareIds = decrypted.hiddenSoftwareIds;
+      }
       store.setState(patch);
       const after = store.getState();
       if (after.agentHealth && after.agentHealth.online) {
@@ -908,6 +923,9 @@ async function bootstrapApp() {
       if (igniteNow) {
         oneClickIgnite();
       }
+    },
+    onVaultUpdated: (newVaultObj) => {
+      vaultData = newVaultObj;
     },
     onIgnitionComplete: () => {
       refreshTailscaleStatus({ silent: true });
@@ -1001,6 +1019,15 @@ async function bootstrapApp() {
         store.setState({ mobilePane: "terminal" }, { persist: false, notify: true });
       }
       showToast("已填入右侧终端输入框");
+    },
+    onOpenDirInFiles: (dirPath) => {
+      store.setState({ activeNav: "files", fsPath: dirPath, mobilePane: "workspace" });
+      if (filesView) filesView.loadDir(dirPath);
+    },
+    onOpenVaultSync: () => {
+      if (webosView && typeof webosView.openVaultSyncModal === "function") {
+        webosView.openVaultSyncModal();
+      }
     }
   });
 

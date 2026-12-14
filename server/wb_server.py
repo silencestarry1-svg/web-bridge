@@ -36,19 +36,22 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "4.3.3"
+SERVER_VERSION = "4.4.0"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
 
 SECRET_PATTERNS = [
     (re.compile(r"tskey-(?:auth|api|client)-[A-Za-z0-9_-]{8,}", re.IGNORECASE), "tskey-***REDACTED***"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b"), "ghp_***REDACTED***"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "github_pat_***REDACTED***"),
     (re.compile(r"(-Token\s+['\"]?)([^'\"\s]+)(['\"]?)", re.IGNORECASE), r"\1***REDACTED***\3"),
     (re.compile(r"(X-WB-Token\s*[:=]\s*)([^\s\"']+)", re.IGNORECASE), r"\1***REDACTED***"),
     (re.compile(r"(Bearer\s+)([A-Za-z0-9._~+/=-]{8,})", re.IGNORECASE), r"\1***REDACTED***"),
@@ -67,6 +70,8 @@ def redact_secrets(text: str) -> str:
 ACTIVE_TASKS = {}
 ACTIVE_TASKS_LOCK = threading.Lock()
 MSI_INSTALL_LOCK = threading.Lock()
+SYSTEM_APPS_CACHE = {"ts": 0.0, "data": None}
+SYSTEM_APPS_LOCK = threading.Lock()
 
 # Optional bearer token (disabled by default for local loopback/emulator frictionless use)
 AUTH_TOKEN = ""
@@ -601,6 +606,11 @@ def scan_known_apps():
             os.path.join(pf86, r"Microsoft\Edge\Application\msedge.exe"),
             os.path.join(pf, r"Microsoft\Edge\Application\msedge.exe"),
         ]),
+        ("qqbrowser", "QQ 浏览器", "Browser", [
+            os.path.join(pf86, r"Tencent\QQBrowser\QQBrowser.exe"),
+            os.path.join(pf, r"Tencent\QQBrowser\QQBrowser.exe"),
+            os.path.join(local, r"Tencent\QQBrowser\QQBrowser.exe"),
+        ]),
         ("notepad", "Notepad", "Editor", [
             os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), r"System32\notepad.exe"),
         ]),
@@ -636,6 +646,385 @@ def scan_known_apps():
                     scoop_apps.append({"name": entry.name, "dir": str(cur)})
 
     return {"known": results, "scoop": scoop_apps}
+
+
+_SKIP_EXE_RE = re.compile(
+    r"(unins|uninst|uninstall|msiexec|setup|updater|update|crashpad|crashreport|helper|elevat|service|daemon|redist|vcredist)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_app_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", str(name or "").lower())
+
+
+def _extract_exe_from_icon(display_icon: str) -> str:
+    raw = str(display_icon or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith('"'):
+        end_q = raw.find('"', 1)
+        if end_q > 1:
+            raw = raw[1:end_q]
+    else:
+        raw = re.sub(r",\s*-?\d+\s*$", "", raw).strip()
+    raw = os.path.expandvars(raw).strip('"').strip()
+    if not raw or not raw.lower().endswith(".exe"):
+        return ""
+    if _SKIP_EXE_RE.search(os.path.basename(raw)):
+        return ""
+    if os.path.isfile(raw):
+        return raw
+    return ""
+
+
+def _pick_exe_in_dir(install_dir: str, app_name: str = "") -> str:
+    if not install_dir or not os.path.isdir(install_dir):
+        return ""
+    base_low = os.path.abspath(install_dir).lower()
+    if base_low in (r"c:\windows", r"c:\windows\system32", r"c:\program files", r"c:\program files (x86)"):
+        return ""
+    tokens = [t for t in re.findall(r"[a-z0-9\u4e00-\u9fff]{2,}", str(app_name or "").lower())]
+    candidates = []
+    search_dirs = [install_dir]
+    for sub in ("bin", "Application", "app"):
+        sp = os.path.join(install_dir, sub)
+        if os.path.isdir(sp):
+            search_dirs.append(sp)
+    seen = set()
+    for d in search_dirs:
+        try:
+            with os.scandir(d) as it:
+                count = 0
+                for entry in it:
+                    count += 1
+                    if count > 45:
+                        break
+                    if not entry.name.lower().endswith(".exe"):
+                        continue
+                    if not entry.is_file():
+                        continue
+                    full = entry.path
+                    if full.lower() in seen:
+                        continue
+                    seen.add(full.lower())
+                    stem = os.path.splitext(entry.name)[0].lower()
+                    if _SKIP_EXE_RE.search(stem):
+                        continue
+                    score = 0
+                    for tok in tokens:
+                        if tok == stem:
+                            score += 50
+                        elif tok in stem or stem in tok:
+                            score += 18
+                    if d == install_dir:
+                        score += 5
+                    try:
+                        sz = entry.stat().st_size
+                    except OSError:
+                        sz = 0
+                    candidates.append((score, sz, full))
+        except OSError:
+            continue
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return candidates[0][2]
+
+
+def _scan_registry_installed_apps():
+    if os.name != "nt":
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+
+    roots = [
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_CURRENT_USER, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ]
+    out = []
+    seen_keys = set()
+
+    def _reg_str(k, field):
+        try:
+            v, _ = winreg.QueryValueEx(k, field)
+            return str(v).strip() if v is not None else ""
+        except OSError:
+            return ""
+
+    def _reg_int(k, field):
+        try:
+            v, _ = winreg.QueryValueEx(k, field)
+            return int(v)
+        except Exception:
+            return 0
+
+    for hive, sub_path in roots:
+        try:
+            root_key = winreg.OpenKey(hive, sub_path)
+        except OSError:
+            continue
+        try:
+            num_sub, _, _ = winreg.QueryInfoKey(root_key)
+            for idx in range(num_sub):
+                try:
+                    sub_name = winreg.EnumKey(root_key, idx)
+                    sk = winreg.OpenKey(root_key, sub_name)
+                except OSError:
+                    continue
+                try:
+                    name = _reg_str(sk, "DisplayName")
+                    if not name:
+                        continue
+                    if _reg_int(sk, "SystemComponent") == 1:
+                        continue
+                    if _reg_str(sk, "ParentKeyName"):
+                        continue
+                    rel_type = _reg_str(sk, "ReleaseType").lower()
+                    if rel_type in ("security update", "update", "hotfix", "update rollup"):
+                        continue
+                    low_name = name.lower()
+                    if low_name.startswith(("kb", "security update for", "update for windows", "windows driver package")):
+                        continue
+
+                    version = _reg_str(sk, "DisplayVersion")
+                    publisher = _reg_str(sk, "Publisher")
+                    install_loc = os.path.expandvars(_reg_str(sk, "InstallLocation")).strip('"').rstrip("\\")
+                    display_icon = _reg_str(sk, "DisplayIcon")
+                    uninstall_str = _reg_str(sk, "UninstallString")
+
+                    exe_path = _extract_exe_from_icon(display_icon)
+                    if not install_loc and exe_path:
+                        install_loc = os.path.dirname(exe_path)
+                    if not install_loc and uninstall_str:
+                        u_clean = uninstall_str.strip()
+                        if u_clean.startswith('"') and u_clean.find('"', 1) > 1:
+                            u_path = os.path.expandvars(u_clean[1:u_clean.find('"', 1)])
+                        else:
+                            u_path = os.path.expandvars(u_clean.split(" ")[0])
+                        if u_path and os.path.isfile(u_path):
+                            cand_dir = os.path.dirname(u_path)
+                            if cand_dir.lower() not in (r"c:\windows", r"c:\windows\system32", r"c:\windows\syswow64"):
+                                install_loc = cand_dir
+                    if not exe_path and install_loc and os.path.isdir(install_loc):
+                        exe_path = _pick_exe_in_dir(install_loc, name)
+
+                    dedup = _normalize_app_key(name)
+                    if not dedup or dedup in seen_keys:
+                        continue
+                    seen_keys.add(dedup)
+                    out.append({
+                        "id": "reg_" + dedup[:32],
+                        "name": name,
+                        "version": version,
+                        "publisher": publisher,
+                        "source": "registry",
+                        "category": "系统软件",
+                        "path": exe_path or install_loc or "",
+                        "launchTarget": exe_path,
+                        "installDir": install_loc if (install_loc and os.path.isdir(install_loc)) else (os.path.dirname(exe_path) if exe_path else ""),
+                        "canLaunch": bool(exe_path),
+                    })
+                finally:
+                    winreg.CloseKey(sk)
+        finally:
+            winreg.CloseKey(root_key)
+    return out
+
+
+def _scan_start_apps():
+    """Enumerate Windows Start Menu & Microsoft Store / UWP apps via Get-StartApps."""
+    if os.name != "nt":
+        return []
+    ps_script = (
+        "$ErrorActionPreference='SilentlyContinue';"
+        "$list = Get-StartApps | Sort-Object Name | Select-Object Name, AppID;"
+        "$list | ConvertTo-Json -Compress"
+    )
+    args, tmp = build_shell_command(ps_script, "ps")
+    try:
+        out = subprocess.check_output(args, stderr=subprocess.DEVNULL, env=get_process_env(), timeout=10)
+        text = decode_console_line(out).strip()
+        if not text:
+            return []
+        raw_items = json.loads(text)
+        if isinstance(raw_items, dict):
+            raw_items = [raw_items]
+        results = []
+        for it in raw_items:
+            name = str(it.get("Name") or "").strip()
+            app_id = str(it.get("AppID") or "").strip()
+            if not name or not app_id:
+                continue
+            low_n = name.lower()
+            if any(skip in low_n for skip in ("uninstall ", "卸载", "readme", "release notes", "help", "manual", "website")):
+                continue
+            is_uwp = ("!" in app_id) and (not os.path.isfile(app_id))
+            launch_target = app_id if os.path.isfile(app_id) else f"shell:AppsFolder\\{app_id}"
+            install_dir = os.path.dirname(app_id) if os.path.isfile(app_id) else ""
+            results.append({
+                "id": ("uwp_" if is_uwp else "start_") + _normalize_app_key(name)[:32],
+                "name": name,
+                "version": "",
+                "publisher": "Microsoft Store / UWP" if is_uwp else "Windows 开始菜单",
+                "source": "store" if is_uwp else "start",
+                "category": "商店/UWP" if is_uwp else "开始菜单",
+                "path": app_id,
+                "launchTarget": launch_target,
+                "installDir": install_dir,
+                "canLaunch": True,
+            })
+        return results
+    except Exception:
+        return []
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def scan_system_apps(force_refresh: bool = False):
+    """Full WebOS installed software scanner (Known + Scoop + Registry + Store/UWP + Start Menu) with 60s TTL cache."""
+    now = time.time()
+    if not force_refresh:
+        with SYSTEM_APPS_LOCK:
+            if SYSTEM_APPS_CACHE["data"] is not None and (now - SYSTEM_APPS_CACHE["ts"]) < 60.0:
+                cached = dict(SYSTEM_APPS_CACHE["data"])
+                stats = dict(cached.get("stats") or {})
+                stats["cached"] = True
+                cached["stats"] = stats
+                return cached
+
+    known_bundle = scan_known_apps()
+    home = get_sandbox_user_home()
+    shims_dir = home / "scoop" / "shims"
+
+    # Run Registry scan (pure Python winreg) and Start/Store scan (PowerShell) in parallel
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_reg = pool.submit(_scan_registry_installed_apps)
+        f_start = pool.submit(_scan_start_apps)
+        reg_apps = f_reg.result()
+        start_apps = f_start.result()
+
+    merged = {}
+    path_to_key = {}
+
+    def _upsert(entry: dict, priority: int):
+        key = _normalize_app_key(entry.get("name") or "")
+        if not key:
+            return
+        lt_norm = str(entry.get("launchTarget") or "").strip().lower()
+        if lt_norm and not lt_norm.startswith("shell:") and lt_norm in path_to_key:
+            key = path_to_key[lt_norm]
+        cur = merged.get(key)
+        if cur is None:
+            item = dict(entry)
+            item["_prio"] = priority
+            merged[key] = item
+            if lt_norm and not lt_norm.startswith("shell:"):
+                path_to_key[lt_norm] = key
+            return
+        # Enrich existing item with missing metadata or launch capability
+        if not cur.get("version") and entry.get("version"):
+            cur["version"] = entry["version"]
+        if (not cur.get("publisher") or cur["publisher"].startswith(("Windows ", "常用"))) and entry.get("publisher"):
+            cur["publisher"] = entry["publisher"]
+        if not cur.get("installDir") and entry.get("installDir"):
+            cur["installDir"] = entry["installDir"]
+        # Prefer launchable target, or higher-priority source
+        if (not cur.get("canLaunch") and entry.get("canLaunch")) or (
+            priority < cur.get("_prio", 99) and entry.get("canLaunch")
+        ):
+            cur["launchTarget"] = entry.get("launchTarget") or cur.get("launchTarget") or ""
+            cur["canLaunch"] = bool(cur["launchTarget"])
+            if cur["launchTarget"] and not cur["launchTarget"].lower().startswith("shell:"):
+                path_to_key[cur["launchTarget"].lower()] = key
+            if not cur.get("path"):
+                cur["path"] = entry.get("path") or ""
+            if priority < cur.get("_prio", 99):
+                cur["source"] = entry["source"]
+                cur["category"] = entry.get("category") or cur.get("category") or ""
+                cur["_prio"] = priority
+
+    # 1. Known installed apps (highest priority)
+    for k in known_bundle.get("known") or []:
+        if not k.get("installed") or not k.get("path"):
+            continue
+        _upsert({
+            "id": "known_" + k["id"],
+            "name": k["name"],
+            "version": "",
+            "publisher": "常用工具",
+            "source": "known",
+            "category": k.get("category") or "常用",
+            "path": k["path"],
+            "launchTarget": k["path"],
+            "installDir": os.path.dirname(k["path"]),
+            "canLaunch": True,
+        }, priority=1)
+
+    # 2. Scoop apps
+    for sc in known_bundle.get("scoop") or []:
+        sname = sc["name"]
+        sdir = sc["dir"]
+        shim_exe = shims_dir / f"{sname}.exe"
+        exe = str(shim_exe) if shim_exe.is_file() else _pick_exe_in_dir(sdir, sname)
+        _upsert({
+            "id": "scoop_" + _normalize_app_key(sname)[:32],
+            "name": sname,
+            "version": "",
+            "publisher": "Scoop",
+            "source": "scoop",
+            "category": "Scoop",
+            "path": exe or sdir,
+            "launchTarget": exe,
+            "installDir": sdir,
+            "canLaunch": bool(exe),
+        }, priority=2)
+
+    # 3. Store / UWP & Start Menu apps
+    for sa in start_apps:
+        _upsert(sa, priority=3 if sa.get("source") == "store" else 5)
+
+    # 4. Registry installed Win32 software
+    for ra in reg_apps:
+        _upsert(ra, priority=4)
+
+    system_list = []
+    for item in merged.values():
+        item.pop("_prio", None)
+        system_list.append(item)
+
+    src_order = {"known": 0, "store": 1, "scoop": 2, "registry": 3, "start": 4}
+    system_list.sort(key=lambda x: (not x.get("canLaunch"), src_order.get(x.get("source"), 9), str(x.get("name") or "").lower()))
+
+    counts = {"known": 0, "store": 0, "scoop": 0, "registry": 0, "start": 0}
+    for it in system_list:
+        s_key = it.get("source")
+        if s_key in counts:
+            counts[s_key] += 1
+
+    result = {
+        "known": known_bundle.get("known") or [],
+        "scoop": known_bundle.get("scoop") or [],
+        "systemApps": system_list,
+        "stats": {
+            "total": len(system_list),
+            "launchable": sum(1 for x in system_list if x.get("canLaunch")),
+            **counts,
+            "scannedAt": int(time.time()),
+            "cached": False,
+        },
+    }
+    with SYSTEM_APPS_LOCK:
+        SYSTEM_APPS_CACHE["ts"] = time.time()
+        SYSTEM_APPS_CACHE["data"] = result
+    return result
 
 
 def build_shell_command(command: str, shell: str = "ps"):
@@ -714,7 +1103,7 @@ def launch_program(target: str, args=None, cwd: str = "", admin: bool = False):
     if not work_dir or not os.path.isdir(work_dir):
         work_dir = str(get_sandbox_user_home())
 
-    is_uri = "://" in target or target.lower().startswith("ms-")
+    is_uri = "://" in target or target.lower().startswith(("ms-", "shell:"))
     arg_str = ""
     if isinstance(args, list):
         arg_str = subprocess.list2cmdline([str(x) for x in args])
@@ -732,6 +1121,15 @@ def launch_program(target: str, args=None, cwd: str = "", admin: bool = False):
             1,  # SW_SHOWNORMAL
         )
         if rc <= 32:
+            if target.lower().startswith("shell:"):
+                proc = subprocess.Popen(
+                    ["explorer.exe", target],
+                    cwd=work_dir,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return {"launched": target, "method": "explorer", "cwd": work_dir, "pid": proc.pid}
             raise RuntimeError(f"ShellExecuteW failed with code {rc} for {target}")
         return {"launched": target, "method": "ShellExecuteW", "cwd": work_dir, "pid": None}
 
@@ -1216,6 +1614,207 @@ def write_host_clipboard(text: str):
             pass
 
 
+def _github_api_request(method: str, url: str, token: str, payload=None):
+    """Call GitHub REST API with urllib + curl.exe fallback (handles old Win10 TLS chains cleanly)."""
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {token}",
+        "User-Agent": "web-bridge-vault-sync/4.4",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    raw_body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    if raw_body is not None:
+        headers["Content-Type"] = "application/json; charset=utf-8"
+
+    try:
+        req = urllib.request.Request(url, data=raw_body, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            status = getattr(resp, "status", 200)
+            data = resp.read().decode("utf-8", errors="replace")
+            return status, (json.loads(data) if data.strip() else {})
+    except urllib.error.HTTPError as he:
+        err_body = ""
+        try:
+            err_body = he.read().decode("utf-8", errors="replace")
+            parsed = json.loads(err_body)
+        except Exception:
+            parsed = {"message": err_body or str(he)}
+        return he.code, parsed
+    except Exception:
+        # Fallback to curl.exe (handles old Python 3.7 OpenSSL/CA store issues)
+        curl = shutil.which("curl.exe") or shutil.which("curl")
+        if not curl:
+            raise
+        tmp_in = None
+        try:
+            cmd = [
+                curl, "-sS", "-X", method,
+                "--connect-timeout", "10", "--max-time", "25",
+                "-H", "Accept: application/vnd.github+json",
+                "-H", f"Authorization: Bearer {token}",
+                "-H", "User-Agent: web-bridge-vault-sync/4.4",
+                "-H", "X-GitHub-Api-Version: 2022-11-28",
+                "-w", "\n__WB_HTTP_CODE__%{http_code}",
+            ]
+            if raw_body is not None:
+                fd, tmp_in = tempfile.mkstemp(prefix="wb_gh_", suffix=".json")
+                os.close(fd)
+                Path(tmp_in).write_bytes(raw_body)
+                cmd.extend(["-H", "Content-Type: application/json; charset=utf-8", "--data-binary", f"@{tmp_in}"])
+            cmd.append(url)
+            out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, timeout=30)
+            text = decode_console_line(out)
+            marker = "\n__WB_HTTP_CODE__"
+            idx = text.rfind(marker)
+            if idx < 0:
+                raise RuntimeError(f"curl github api failed: {redact_secrets(text[:300])}")
+            body_part = text[:idx].strip()
+            code = int(text[idx + len(marker):].strip() or "0")
+            try:
+                parsed = json.loads(body_part) if body_part else {}
+            except Exception:
+                parsed = {"message": body_part}
+            return code, parsed
+        finally:
+            if tmp_in:
+                try:
+                    os.remove(tmp_in)
+                except OSError:
+                    pass
+
+
+def sync_vault_to_github(vault_obj, github_token: str = "", repo: str = "", branch: str = "main", commit_message: str = ""):
+    """Validate ciphertext-only vault.enc.json, save locally, and push to GitHub via API or local git."""
+    if not isinstance(vault_obj, dict) or vault_obj.get("format") != "web-bridge-vault-v1":
+        raise ValueError("拒绝同步：仅允许同步加密格式的 web-bridge-vault-v1 密文保险箱")
+    for req_key in ("salt", "iv", "ciphertext"):
+        if not str(vault_obj.get(req_key) or "").strip():
+            raise ValueError(f"密文保险箱缺少必要字段: {req_key}")
+
+    formatted = json.dumps(vault_obj, ensure_ascii=False, indent=2) + "\n"
+    if re.search(r"tskey-(?:auth|api|client)-|\bghp_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}", formatted):
+        raise ValueError("安全拦截：检测到疑似明文凭据，拒绝写入或推送到 GitHub")
+
+    # 1. Always update local STATIC_ROOT/config/vault.enc.json atomically
+    rel_path = "config/vault.enc.json"
+    local_target = STATIC_ROOT / "config" / "vault.enc.json"
+    local_target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_target = local_target.with_name(local_target.name + ".wbtmp")
+    tmp_target.write_bytes(formatted.encode("utf-8"))
+    os.replace(str(tmp_target), str(local_target))
+
+    eff_repo = str(repo or "silencestarry1-svg/web-bridge").strip().strip("/")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", eff_repo):
+        raise ValueError(f"无效 GitHub 仓库格式: {eff_repo}（应为 owner/repo）")
+    eff_branch = str(branch or "main").strip() or "main"
+    eff_msg = str(commit_message or "").strip() or f"vault: sync encrypted {rel_path}"
+    eff_token = str(github_token or os.environ.get("GITHUB_TOKEN") or "").strip()
+
+    # 2A. Preferred universal path: GitHub REST Contents API (works from any cloud sandbox without git!)
+    if eff_token:
+        api_base = f"https://api.github.com/repos/{eff_repo}/contents/{rel_path}"
+        get_code, get_data = _github_api_request("GET", f"{api_base}?ref={urllib.parse.quote(eff_branch)}", eff_token)
+        existing_sha = ""
+        if get_code == 200 and isinstance(get_data, dict):
+            existing_sha = str(get_data.get("sha") or "")
+        elif get_code != 404:
+            msg = (get_data.get("message") if isinstance(get_data, dict) else str(get_data)) or f"HTTP {get_code}"
+            return {
+                "ok": False,
+                "localSaved": True,
+                "method": "github-api",
+                "error": f"读取 GitHub 文件 SHA 失败 ({get_code}): {redact_secrets(msg)}",
+            }
+
+        put_body = {
+            "message": eff_msg,
+            "content": base64.b64encode(formatted.encode("utf-8")).decode("ascii"),
+            "branch": eff_branch,
+        }
+        if existing_sha:
+            put_body["sha"] = existing_sha
+        put_code, put_data = _github_api_request("PUT", api_base, eff_token, put_body)
+        if put_code in (200, 201) and isinstance(put_data, dict):
+            commit_info = put_data.get("commit") or {}
+            return {
+                "ok": True,
+                "localSaved": True,
+                "method": "github-api",
+                "repo": eff_repo,
+                "branch": eff_branch,
+                "path": rel_path,
+                "commitSha": str(commit_info.get("sha") or ""),
+                "htmlUrl": str(commit_info.get("html_url") or f"https://github.com/{eff_repo}/blob/{eff_branch}/{rel_path}"),
+                "message": "已加密并推送 config/vault.enc.json 到 GitHub",
+            }
+        msg = (put_data.get("message") if isinstance(put_data, dict) else str(put_data)) or f"HTTP {put_code}"
+        return {
+            "ok": False,
+            "localSaved": True,
+            "method": "github-api",
+            "error": f"GitHub API 推送失败 ({put_code}): {redact_secrets(msg)}",
+        }
+
+    # 2B. Local Git repo fallback (zero-PAT push when running directly in your local git clone!)
+    if (STATIC_ROOT / ".git").exists() and shutil.which("git"):
+        git_env = get_process_env()
+        git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+        git_env["GCM_INTERACTIVE"] = "never"
+        git_env["GIT_TERMINAL_PROMPT"] = "0"
+
+        def _git(*gargs, timeout=25):
+            return subprocess.run(
+                ["git", *gargs],
+                cwd=str(STATIC_ROOT),
+                env=git_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=timeout,
+            )
+
+        _git("add", "--", rel_path)
+        diff_res = _git("diff", "--cached", "--quiet", "--", rel_path)
+        if diff_res.returncode != 0:
+            c_res = _git("commit", "-m", eff_msg, "--", rel_path)
+            if c_res.returncode != 0:
+                return {
+                    "ok": False,
+                    "localSaved": True,
+                    "method": "git-push",
+                    "error": f"git commit 失败: {redact_secrets(decode_console_line(c_res.stdout).strip())}",
+                }
+        p_res = _git("push", "origin", eff_branch, timeout=45)
+        if p_res.returncode != 0:
+            return {
+                "ok": False,
+                "localSaved": True,
+                "method": "git-push",
+                "error": f"git push 失败: {redact_secrets(decode_console_line(p_res.stdout).strip())}",
+            }
+        sha_res = _git("rev-parse", "HEAD")
+        commit_sha = decode_console_line(sha_res.stdout).strip() if sha_res.returncode == 0 else ""
+        return {
+            "ok": True,
+            "localSaved": True,
+            "method": "git-push",
+            "repo": eff_repo,
+            "branch": eff_branch,
+            "path": rel_path,
+            "commitSha": commit_sha,
+            "htmlUrl": f"https://github.com/{eff_repo}/blob/{eff_branch}/{rel_path}",
+            "message": "已通过本地 Git 自动提交并推送 config/vault.enc.json 到 GitHub",
+        }
+
+    # 2C. Saved locally only; prompt user for PAT in remote sandbox
+    return {
+        "ok": False,
+        "localSaved": True,
+        "needsToken": True,
+        "method": "local-only",
+        "error": "已写入本机 config/vault.enc.json；当前环境非本地 Git 仓库，请填入 GitHub Token (PAT) 即可直接推送到 GitHub（Token 可一并加密存入保险箱，以后免填）",
+    }
+
+
 class BridgeHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -1359,7 +1958,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/health":
             home = get_sandbox_user_home()
             ign_snap = IGNITION_MANAGER.get_snapshot() if IGNITION_MANAGER else None
-            caps = ["fs", "terminal", "processes", "apps", "deploy", "clipboard", "tailscale", "upgrade"]
+            caps = ["fs", "terminal", "processes", "apps", "apps-system", "deploy", "clipboard", "tailscale", "upgrade", "vault-sync"]
             if STATE_STORE:
                 caps.append("state")
             if JOB_MANAGER:
@@ -1506,7 +2105,12 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/apps":
-            self._send_json(200, {"ok": True, **scan_known_apps()})
+            quick = (qs.get("quick") or [""])[0] in ("1", "true")
+            refresh = (qs.get("refresh") or [""])[0] in ("1", "true")
+            if quick:
+                self._send_json(200, {"ok": True, **scan_known_apps()})
+            else:
+                self._send_json(200, {"ok": True, **scan_system_apps(force_refresh=refresh)})
             return
 
         if path == "/api/processes":
@@ -2089,6 +2693,20 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/clipboard":
             write_host_clipboard(str(body.get("text") or ""))
             self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/vault/sync-github":
+            try:
+                res = sync_vault_to_github(
+                    vault_obj=body.get("vaultObj"),
+                    github_token=str(body.get("githubToken") or ""),
+                    repo=str(body.get("repo") or ""),
+                    branch=str(body.get("branch") or "main"),
+                    commit_message=str(body.get("commitMessage") or ""),
+                )
+                self._send_json(200 if res.get("ok") else (400 if res.get("needsToken") else 502), res)
+            except ValueError as ve:
+                self._send_json(400, {"ok": False, "error": str(ve)})
             return
 
         # ── Stage 2/3 WebOS Runtime POST Endpoints ──

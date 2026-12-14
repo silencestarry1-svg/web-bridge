@@ -41,7 +41,10 @@ export const DEFAULT_DEPLOY_PROFILE = {
     "    IdentitiesOnly yes\n",
   pipPackages: "requests httpx rich",
   envVars: "",
-  postScript: ""
+  postScript: "",
+  githubToken: "",
+  githubRepo: "silencestarry1-svg/web-bridge",
+  githubBranch: "main"
 };
 
 const DEFAULT_PERSISTED = {

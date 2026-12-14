@@ -15,7 +15,15 @@ import {
   buildPortableIgnitionUrl,
   buildUniversalMiniCommands
 } from "../core/ignition-profile.js";
-import { decryptVaultPayload, encryptVaultPayload, buildVaultDataFromState } from "../core/vault.js";
+import {
+  decryptVaultPayload,
+  encryptVaultPayload,
+  buildVaultDataFromState,
+  getSessionVaultPass,
+  setSessionVaultPass,
+  clearSessionVaultPass,
+  syncVaultDirectlyToGithubApi
+} from "../core/vault.js";
 
 function formatUptime(sec) {
   const s = Number(sec) || 0;
@@ -60,6 +68,7 @@ export function createWebOsView({
   onOneClickIgnite,
   onKeeperAction,
   onVaultUnlocked,
+  onVaultUpdated,
   onAttachJob,
   onShowOutputInTerminal,
   onOpenFileInEditor,
@@ -210,15 +219,216 @@ export function createWebOsView({
     }
   }
 
+  function openVaultSyncModal() {
+    const s = store.getState();
+    const dp = s.deployProfile || {};
+    const cachedPass = getSessionVaultPass();
+    const defaultRepo = dp.githubRepo || "silencestarry1-svg/web-bridge";
+    const defaultBranch = dp.githubBranch || "main";
+    const defaultToken = dp.githubToken || "";
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "wb-modal-backdrop";
+    backdrop.innerHTML = `
+      <div class="wb-modal" style="max-width:560px">
+        <h3 style="margin:0 0 6px">🔐 加密配置并同步到 GitHub (config/vault.enc.json)</h3>
+        <p style="margin:0 0 10px;font-size:12px;color:var(--text-secondary);line-height:1.5">
+          使用 <strong>PBKDF2-SHA256 (31万次) + AES-256-GCM</strong> 在本地加密 Tailscale AuthKey、SSH 公钥、装机表与蓝图。
+          GitHub 仓库仅保存密文，明文口令与密钥<strong>绝不落盘、绝不上传</strong>。
+        </p>
+
+        <div class="wb-form-row">
+          <label>加密主口令 * ${cachedPass ? `<span class="badge badge-green">已自动带入本次解锁口令</span>` : ""}</label>
+          <div style="display:flex;gap:6px">
+            <input type="password" id="vs-pass" value="${escapeHtml(cachedPass)}" autocomplete="off" placeholder="至少 4 位（解锁后会自动记住在本次会话内存中）" style="flex:1" />
+            <button type="button" class="btn btn-ghost btn-xs" id="vs-pass-eye">👁 显示</button>
+          </div>
+        </div>
+
+        <div style="display:grid;grid-template-columns:1fr 120px;gap:8px">
+          <div class="wb-form-row">
+            <label>GitHub 仓库 (owner/repo)</label>
+            <input type="text" id="vs-repo" value="${escapeHtml(defaultRepo)}" spellcheck="false" placeholder="silencestarry1-svg/web-bridge" />
+          </div>
+          <div class="wb-form-row">
+            <label>分支</label>
+            <input type="text" id="vs-branch" value="${escapeHtml(defaultBranch)}" spellcheck="false" placeholder="main" />
+          </div>
+        </div>
+
+        <div class="wb-form-row">
+          <label>GitHub Token / PAT（远程云沙箱直推必填；本机 Git 仓库可留空自动 git push）</label>
+          <div style="display:flex;gap:6px">
+            <input type="password" id="vs-gh-token" value="${escapeHtml(defaultToken)}" autocomplete="off" spellcheck="false" placeholder="github_pat_... 或 ghp_...（Fine-grained PAT 仅需本仓库 Contents 读写）" style="flex:1" />
+            <button type="button" class="btn btn-ghost btn-xs" id="vs-tok-eye">👁 显示</button>
+          </div>
+          <label style="display:inline-flex;align-items:center;gap:6px;margin-top:6px;font-size:11.5px;color:var(--text-secondary);cursor:pointer">
+            <input type="checkbox" id="vs-save-tok" checked />
+            将此 GitHub Token 一并加密存入 vault.enc.json（下次新沙箱输入主口令解锁即自动带出，1 键同步免重填）
+          </label>
+        </div>
+
+        <div id="vs-status" style="font-size:12px;margin:8px 0;min-height:18px;line-height:1.5"></div>
+
+        <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:10px">
+          <button type="button" class="btn btn-secondary btn-sm" id="vs-copy-btn">📋 仅加密并复制 JSON</button>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn btn-ghost btn-sm" id="vs-close">关闭</button>
+            <button type="button" class="btn btn-primary btn-sm" id="vs-sync-btn">☁️ 加密并一键同步到 GitHub</button>
+          </div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(backdrop);
+
+    const close = () => backdrop.remove();
+    backdrop.querySelector("#vs-close").onclick = close;
+    backdrop.onclick = (e) => {
+      if (e.target === backdrop) close();
+    };
+
+    const passEl = backdrop.querySelector("#vs-pass");
+    const tokEl = backdrop.querySelector("#vs-gh-token");
+    const repoEl = backdrop.querySelector("#vs-repo");
+    const branchEl = backdrop.querySelector("#vs-branch");
+    const saveTokEl = backdrop.querySelector("#vs-save-tok");
+    const statusEl = backdrop.querySelector("#vs-status");
+    const syncBtn = backdrop.querySelector("#vs-sync-btn");
+    const copyBtn = backdrop.querySelector("#vs-copy-btn");
+
+    backdrop.querySelector("#vs-pass-eye").onclick = (e) => {
+      passEl.type = passEl.type === "password" ? "text" : "password";
+      e.currentTarget.textContent = passEl.type === "password" ? "👁 显示" : "🙈 隐藏";
+    };
+    backdrop.querySelector("#vs-tok-eye").onclick = (e) => {
+      tokEl.type = tokEl.type === "password" ? "text" : "password";
+      e.currentTarget.textContent = tokEl.type === "password" ? "👁 显示" : "🙈 隐藏";
+    };
+
+    const setBusy = (busy, msg = "", color = "var(--text-secondary)") => {
+      syncBtn.disabled = busy;
+      copyBtn.disabled = busy;
+      if (msg) {
+        statusEl.style.color = color;
+        statusEl.innerHTML = msg;
+      }
+    };
+
+    const buildAndEncrypt = async () => {
+      const pass = passEl.value;
+      if (!pass || pass.length < 4) {
+        throw new Error("请输入至少 4 位的加密主口令");
+      }
+      const repo = repoEl.value.trim() || "silencestarry1-svg/web-bridge";
+      const branch = branchEl.value.trim() || "main";
+      const ghToken = tokEl.value.trim();
+      const includeTok = Boolean(saveTokEl.checked);
+
+      store.updateDeployProfile(
+        {
+          githubRepo: repo,
+          githubBranch: branch,
+          ...(includeTok && ghToken ? { githubToken: ghToken } : {})
+        },
+        false
+      );
+      setSessionVaultPass(pass);
+
+      const cur = store.getState();
+      const plainData = buildVaultDataFromState(cur, {
+        includeGithubToken: includeTok,
+        githubToken: ghToken,
+        githubRepo: repo,
+        githubBranch: branch
+      });
+      const encObj = await encryptVaultPayload(plainData, pass);
+      return { encObj, repo, branch, ghToken };
+    };
+
+    copyBtn.onclick = async () => {
+      setBusy(true, "⏳ 正在本地执行 PBKDF2 + AES-256-GCM 加密...");
+      await new Promise((r) => setTimeout(r, 20));
+      try {
+        const { encObj } = await buildAndEncrypt();
+        const txt = JSON.stringify(encObj, null, 2) + "\n";
+        const ok = await copyTextSafe(txt);
+        if (typeof onVaultUpdated === "function") onVaultUpdated(encObj);
+        if (onShowOutputInTerminal) {
+          onShowOutputInTerminal("已生成 AES-256-GCM 密文 config/vault.enc.json", txt);
+        }
+        setBusy(false, ok ? "✅ 密文 JSON 已复制到剪贴板，并同步输出在右侧终端" : "✅ 密文已输出到右侧终端，请手动复制", "#047857");
+      } catch (err) {
+        setBusy(false, "❌ " + escapeHtml(err.message), "#b91c1c");
+      }
+    };
+
+    syncBtn.onclick = async () => {
+      setBusy(true, "⏳ 正在本地 AES-256-GCM 加密并推送 config/vault.enc.json 到 GitHub...");
+      await new Promise((r) => setTimeout(r, 20));
+      try {
+        const { encObj, repo, branch, ghToken } = await buildAndEncrypt();
+        let res;
+        const cur = store.getState();
+        if (cur.agentHealth && cur.agentHealth.online) {
+          res = await agentPost(cur.agentBaseUrl, cur.agentToken, "/api/vault/sync-github", {
+            vaultObj: encObj,
+            githubToken: ghToken,
+            repo,
+            branch
+          });
+        } else {
+          res = await syncVaultDirectlyToGithubApi({
+            vaultObj: encObj,
+            githubToken: ghToken,
+            repo,
+            branch
+          });
+        }
+        if (typeof onVaultUpdated === "function") onVaultUpdated(encObj);
+        vaultUnlocked = true;
+        const shaShort = res && res.commitSha ? String(res.commitSha).slice(0, 8) : "";
+        const linkHtml =
+          res && res.htmlUrl
+            ? ` · <a href="${escapeHtml(res.htmlUrl)}" target="_blank" rel="noopener" style="color:#1d4ed8;text-decoration:underline">查看提交 ${escapeHtml(shaShort || "GitHub")} ↗</a>`
+            : "";
+        const via = res && res.method === "git-push" ? "本地 Git Push" : "GitHub API";
+        setBusy(false, `✅ 同步成功（${via}）！密文已写入本机与 GitHub 仓库${linkHtml}`, "#047857");
+        showToast(`☁️ 密文 vault.enc.json 已同步到 GitHub (${shaShort || via})`, 4200);
+        render();
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        setBusy(false, "❌ " + escapeHtml(msg), "#b91c1c");
+        if (msg.includes("Token") || msg.includes("PAT")) {
+          tokEl.focus();
+        }
+      }
+    };
+
+    if (!cachedPass) passEl.focus();
+  }
+
   function renderVaultBarHtml(state) {
     const vaultObj = typeof getVaultObject === "function" ? getVaultObject() : null;
-    if (!vaultObj || vaultObj.format !== "web-bridge-vault-v1") return "";
+    const hasVault = Boolean(vaultObj && vaultObj.format === "web-bridge-vault-v1");
     const hasKey = Boolean(state.deployProfile && String(state.deployProfile.tsAuthKey || "").trim());
+    const hasSessPass = Boolean(getSessionVaultPass());
+
     if (vaultUnlocked || hasKey) {
       return `
         <div class="ign-watch-bar" style="background:#ecfdf5;border-color:#6ee7b7;color:#065f46;margin-bottom:10px">
-          <span>🔓 <strong>密文保险箱已解锁</strong>（Tailscale AuthKey、SSH 公钥与装机蓝图已载入并同步至本机）</span>
-          <button type="button" class="btn btn-ghost btn-xs" id="wos-vault-relock">🔐 重新输入口令解锁</button>
+          <span>🔓 <strong>密文保险箱已解锁</strong>（Tailscale AuthKey、SSH 公钥与装机蓝图已载入${hasSessPass ? " · 本次会话口令已就绪" : ""}）</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn btn-success btn-xs" id="wos-vault-sync-gh">☁️ 加密并同步到 GitHub</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="wos-vault-relock">🔐 锁定 / 换口令</button>
+          </div>
+        </div>
+      `;
+    }
+    if (!hasVault) {
+      return `
+        <div class="ign-watch-bar" style="background:#eef2ff;border-color:#a5b4fc;color:#312e81;margin-bottom:10px">
+          <span>🔐 <strong>密文保险箱 (AES-256-GCM)</strong>：可将 Tailscale Key、SSH 公钥与装机配置加密同步至 GitHub</span>
+          <button type="button" class="btn btn-primary btn-xs" id="wos-vault-sync-gh">☁️ 创建并同步到 GitHub</button>
         </div>
       `;
     }
@@ -229,7 +439,7 @@ export function createWebOsView({
           <input
             type="password"
             id="wos-vault-pass"
-            placeholder="输入主口令自动填入 Tailscale AuthKey 与蓝图..."
+            placeholder="输入主口令自动填入 Tailscale AuthKey 与蓝图（支持 Tailscale/MuMu HTTP）..."
             autocomplete="off"
             style="flex:1;min-width:190px;height:30px;padding:0 10px;border:1px solid #818cf8;border-radius:6px;background:#fff;font-size:12.5px"
           />
@@ -239,17 +449,23 @@ export function createWebOsView({
           <button type="button" class="btn btn-primary btn-xs" id="wos-vault-unlock-ignite" ${vaultBusy ? "disabled" : ""}>
             🚀 解锁并立即点火
           </button>
+          <button type="button" class="btn btn-ghost btn-xs" id="wos-vault-sync-gh" title="用主口令加密当前配置并推送到 GitHub">☁️ 加密同步</button>
         </div>
       </div>
     `;
   }
 
   function bindVaultEvents() {
+    const syncGhBtn = container.querySelector("#wos-vault-sync-gh");
+    if (syncGhBtn) {
+      syncGhBtn.onclick = () => openVaultSyncModal();
+    }
     const relockBtn = container.querySelector("#wos-vault-relock");
     if (relockBtn) {
       relockBtn.onclick = () => {
         vaultUnlocked = false;
-        store.updateDeployProfile({ tsAuthKey: "" }, true);
+        clearSessionVaultPass();
+        store.updateDeployProfile({ tsAuthKey: "", githubToken: "" }, true);
         render();
       };
     }
@@ -268,8 +484,10 @@ export function createWebOsView({
       }
       vaultBusy = true;
       render();
+      await new Promise((r) => setTimeout(r, 20));
       try {
         const decrypted = await decryptVaultPayload(vaultObj, pass);
+        setSessionVaultPass(pass);
         vaultUnlocked = true;
         vaultBusy = false;
         showToast("🔓 解密成功！Tailscale AuthKey 与点火蓝图已自动载入", 3600);
@@ -391,7 +609,7 @@ export function createWebOsView({
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button type="button" class="btn btn-primary btn-xs" id="bp-copy-mini">📋 复制当前 Mini 命令 (${miniCmd.length} 字符)</button>
             <button type="button" class="btn btn-secondary btn-xs" id="bp-copy-link">🔗 复制专属点火链接 (#ignite=...)</button>
-            <button type="button" class="btn btn-ghost btn-xs" id="bp-encrypt-vault" title="用自定义口令将当前蓝图与 Tailscale AuthKey 加密为 AES-256-GCM 密文 JSON">🔒 生成加密 vault.enc.json</button>
+            <button type="button" class="btn btn-success btn-xs" id="bp-encrypt-vault" title="用主口令将当前蓝图、软件表与 Tailscale AuthKey 加密并直接同步到 GitHub">☁️ 加密并同步到 GitHub (vault.enc.json)</button>
             <span style="font-size:11px;color:var(--text-muted);align-self:center">启动后同时拉起 :18998 守护端口与 :${deployPort} WebOS</span>
           </div>
         </div>
@@ -485,26 +703,7 @@ export function createWebOsView({
 
     const encVaultBtn = box.querySelector("#bp-encrypt-vault");
     if (encVaultBtn) {
-      encVaultBtn.onclick = async () => {
-        const pass = prompt("请输入用于加密 config/vault.enc.json 的主口令（仅本地浏览器 WebCrypto 加密，不上传服务器）:");
-        if (!pass || pass.length < 4) {
-          if (pass !== null) showToast("主口令长度至少 4 位");
-          return;
-        }
-        try {
-          const cur = store.getState();
-          const data = buildVaultDataFromState(cur);
-          const enc = await encryptVaultPayload(data, pass);
-          const txt = JSON.stringify(enc, null, 2) + "\n";
-          const ok = await copyTextSafe(txt);
-          if (onShowOutputInTerminal) {
-            onShowOutputInTerminal("已生成 AES-256-GCM 密文 vault.enc.json（可替换仓库 config/vault.enc.json）", txt);
-          }
-          showToast(ok ? "🔒 已用 AES-256-GCM 加密并复制密文 JSON（同步输出在右侧终端）" : "🔒 已生成密文 JSON，请从右侧终端复制", 4500);
-        } catch (err) {
-          showToast("加密失败: " + err.message, 3800);
-        }
-      };
+      encVaultBtn.onclick = () => openVaultSyncModal();
     }
   }
 
@@ -1313,6 +1512,7 @@ export function createWebOsView({
     render,
     refreshAll,
     triggerBackendIgnition,
+    openVaultSyncModal,
     resetLoaded: () => {
       loadedOnce = false;
       closeIgnitionStream();

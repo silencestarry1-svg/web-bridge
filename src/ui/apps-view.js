@@ -8,7 +8,9 @@ export function createAppsView({
   getSoftwareCatalog,
   onRunCommand,
   onRunMultiThreadDeploy,
-  onSendToTerminal
+  onSendToTerminal,
+  onOpenDirInFiles,
+  onOpenVaultSync
 }) {
   let appsData = null;
   let procsData = [];
@@ -19,14 +21,33 @@ export function createAppsView({
   let swCategoryFilter = "all";
   let dropdownOpen = false;
   let dropdownQuery = "";
+  let appSearchQuery = "";
+  let appSourceFilter = "all"; // "all" | "known" | "store" | "registry" | "start" | "scoop"
+  let appOnlyLaunchable = true;
+  let appShowAll = false;
+  let selectedStoreApp = "9N8G5RFZ9XK3";
 
-  async function refreshApps() {
+  const STORE_QUICK_APPS = [
+    { label: "🪟 Windows Terminal Preview（默认）", value: "9N8G5RFZ9XK3" },
+    { label: "🌐 QQ 浏览器（官方商店版）", value: "XP8LZ1TLKPX6DH" },
+    { label: "💻 Windows Terminal 稳定版", value: "9N0DX20HK701" },
+    { label: "🧰 Microsoft PowerToys", value: "XP89DCGQ3K6VLD" },
+    { label: "⚡ PowerShell 7", value: "9MZ1SNWT0N5D" },
+    { label: "💬 微信 WeChat", value: "XPFCKBRNFZQ62G" },
+    { label: "📧 Outlook for Windows", value: "9NRX63209R7B" },
+    { label: "🏠 Microsoft Store 商店首页", value: "home" }
+  ];
+
+  async function refreshApps({ force = false } = {}) {
     const s = store.getState();
     if (!s.agentHealth || !s.agentHealth.online) return;
     loading = true;
     render();
     try {
-      appsData = await agentGet(s.agentBaseUrl, s.agentToken, "/api/apps");
+      appsData = await agentGet(s.agentBaseUrl, s.agentToken, "/api/apps", force ? { refresh: "1" } : {});
+      if (force && appsData && appsData.stats) {
+        showToast(`✅ 系统软件扫描完成：共 ${appsData.stats.total} 款（可启动 ${appsData.stats.launchable} 款）`);
+      }
     } catch (err) {
       showToast("扫描应用失败: " + err.message);
     } finally {
@@ -443,6 +464,7 @@ export function createAppsView({
             <div style="display:flex;gap:5px;flex-wrap:wrap">
               <button type="button" class="btn btn-primary btn-xs" id="dp-add-sw">＋ 新增软件行</button>
               <button type="button" class="btn btn-secondary btn-xs" id="dp-io-btn">⇄ 导入/导出表</button>
+              ${typeof onOpenVaultSync === "function" ? `<button type="button" class="btn btn-success btn-xs" id="dp-vault-sync" title="用主口令加密当前装机表与凭据并同步到 GitHub">🔒 加密同步 GitHub</button>` : ""}
               ${hiddenOrEdited > 0 ? `<button type="button" class="btn btn-ghost btn-xs" id="dp-restore-hidden">↺ 重置默认表</button>` : ""}
             </div>
           </div>
@@ -700,51 +722,160 @@ export function createAppsView({
       `;
     } else if (subTab === "apps") {
       const known = (appsData && appsData.known) || [];
-      const installed = known.filter((a) => a.installed);
-      const missing = known.filter((a) => !a.installed);
+      const rawSystemApps =
+        (appsData && Array.isArray(appsData.systemApps) && appsData.systemApps) ||
+        known
+          .filter((a) => a.installed)
+          .map((a) => ({
+            id: "known_" + a.id,
+            name: a.name,
+            version: "",
+            publisher: "常用工具",
+            source: "known",
+            category: a.category || "常用",
+            path: a.path,
+            launchTarget: a.path,
+            installDir: "",
+            canLaunch: true
+          }));
+      const stats = (appsData && appsData.stats) || {
+        total: rawSystemApps.length,
+        launchable: rawSystemApps.filter((x) => x.canLaunch).length,
+        known: rawSystemApps.filter((x) => x.source === "known").length,
+        store: rawSystemApps.filter((x) => x.source === "store").length,
+        registry: rawSystemApps.filter((x) => x.source === "registry").length,
+        start: rawSystemApps.filter((x) => x.source === "start").length,
+        scoop: rawSystemApps.filter((x) => x.source === "scoop").length
+      };
+      const aq = appSearchQuery.trim().toLowerCase();
+      const filteredApps = rawSystemApps.filter((a) => {
+        if (appOnlyLaunchable && !a.canLaunch) return false;
+        if (appSourceFilter !== "all" && a.source !== appSourceFilter) return false;
+        if (aq) {
+          const hay = `${a.name} ${a.publisher || ""} ${a.category || ""} ${a.path || ""} ${a.version || ""}`.toLowerCase();
+          if (!hay.includes(aq)) return false;
+        }
+        return true;
+      });
+      const limit = appShowAll || aq ? filteredApps.length : 60;
+      const shownApps = filteredApps.slice(0, limit);
+      const srcBadge = (src) => {
+        if (src === "known") return { cls: "badge-green", label: "常用" };
+        if (src === "store") return { cls: "badge-blue", label: "商店/UWP" };
+        if (src === "scoop") return { cls: "badge-blue", label: "Scoop" };
+        if (src === "registry") return { cls: "", label: "系统已装" };
+        return { cls: "", label: "开始菜单" };
+      };
+      const missingKnown = known.filter((a) => !a.installed);
 
       bodyHtml = `
-        <div class="surface-card" style="margin-bottom:14px">
-          <div style="font-weight:700;margin-bottom:8px">⚡ 快速运行任意程序 / 商店页面 / 网址（无需 Explorer）</div>
+        <div class="surface-card" style="margin-bottom:12px">
+          <div style="font-weight:700;margin-bottom:8px">⚡ 快速运行任意程序 / 微软商店 / 网址（无需 Explorer）</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <input type="text" id="quick-launch-path" class="fs-path-input" placeholder="输入 exe 路径、ms-windows-store://... 或 https://..." />
-            <input type="text" id="quick-launch-args" class="fs-path-input" style="max-width:180px" placeholder="启动参数（可选）" />
+            <input type="text" id="quick-launch-path" class="fs-path-input" placeholder="输入 exe 路径、shell:AppsFolder\\...、ms-windows-store://... 或 https://..." />
+            <input type="text" id="quick-launch-args" class="fs-path-input" style="max-width:170px" placeholder="启动参数（可选）" />
             <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px">
               <input type="checkbox" id="quick-launch-admin" /> 管理员
             </label>
             <button type="button" class="btn btn-primary btn-sm" id="quick-launch-btn">▶ 立即启动</button>
           </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">
-            <button type="button" class="btn btn-ghost btn-xs" data-preset-launch="ms-windows-store://pdp/?ProductId=9N0DX20HK701">🛒 Store · Windows Terminal</button>
-            <button type="button" class="btn btn-ghost btn-xs" data-preset-launch="https://outlook.live.com/mail/">📧 Outlook 网页版</button>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px">
+            <select id="apps-store-select" style="height:28px;padding:0 8px;border:1px solid var(--border-strong);border-radius:6px;font-size:12px;max-width:260px">
+              ${STORE_QUICK_APPS.map(
+                (o) => `<option value="${escapeHtml(o.value)}" ${selectedStoreApp === o.value ? "selected" : ""}>${escapeHtml(o.label)}</option>`
+              ).join("")}
+            </select>
+            <button type="button" class="btn btn-secondary btn-xs" id="apps-store-open">🛒 打开所选商店页</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-preset-launch="https://outlook.live.com/mail/">📧 Outlook 网页</button>
             <button type="button" class="btn btn-ghost btn-xs" data-preset-launch="ms-outlook:">📨 Outlook 客户端</button>
-            <button type="button" class="btn btn-ghost btn-xs" data-preset-launch="powershell.exe">💻 PowerShell 窗口</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-preset-launch="powershell.exe">💻 PowerShell</button>
           </div>
         </div>
 
-        <div style="font-weight:700;margin-bottom:8px">✅ 已安装应用 (${installed.length})</div>
-        <div class="apps-grid" style="margin-bottom:16px">
-          ${installed
-            .map(
-              (a) => `
-            <div class="app-tile">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-                <strong>${escapeHtml(a.name)}</strong>
-                <span class="badge badge-green">${escapeHtml(a.category)}</span>
-              </div>
-              <div class="app-tile-path" title="${escapeHtml(a.path)}">${escapeHtml(a.path)}</div>
-              <button type="button" class="btn btn-primary btn-sm" data-launch-path="${escapeHtml(a.path)}">▶ 启动</button>
+        <div class="surface-card" style="margin-bottom:12px;padding:10px 12px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <strong>🖥️ 系统已安装软件全量扫描 (${stats.total} 款 · 可启动 ${stats.launchable} 款)</strong>
+              ${loading ? `<span class="badge badge-blue">⏳ 扫描中...</span>` : ""}
             </div>
-          `
-            )
-            .join("")}
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <label style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;cursor:pointer">
+                <input type="checkbox" id="apps-only-launch" ${appOnlyLaunchable ? "checked" : ""} /> 仅显示可直接启动
+              </label>
+              <button type="button" class="btn btn-primary btn-xs" id="apps-force-rescan" ${loading ? "disabled" : ""}>🔄 重新全盘扫描</button>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+            <input type="search" id="apps-sys-search" class="fs-path-input" style="height:30px;font-size:12.5px" value="${escapeHtml(appSearchQuery)}" placeholder="搜索已装软件名、厂商、UWP 应用或安装路径..." />
+          </div>
+
+          <div style="display:flex;gap:5px;flex-wrap:wrap">
+            <button type="button" class="cmd-pill ${appSourceFilter === "all" ? "active" : ""}" style="height:24px;font-size:11.5px" data-app-src="all">全部 (${stats.total})</button>
+            <button type="button" class="cmd-pill ${appSourceFilter === "known" ? "active" : ""}" style="height:24px;font-size:11.5px" data-app-src="known">⭐ 常用工具 (${stats.known || 0})</button>
+            <button type="button" class="cmd-pill ${appSourceFilter === "store" ? "active" : ""}" style="height:24px;font-size:11.5px" data-app-src="store">🛒 商店/UWP (${stats.store || 0})</button>
+            <button type="button" class="cmd-pill ${appSourceFilter === "registry" ? "active" : ""}" style="height:24px;font-size:11.5px" data-app-src="registry">💿 系统软件 (${stats.registry || 0})</button>
+            <button type="button" class="cmd-pill ${appSourceFilter === "start" ? "active" : ""}" style="height:24px;font-size:11.5px" data-app-src="start">🪟 开始菜单 (${stats.start || 0})</button>
+            <button type="button" class="cmd-pill ${appSourceFilter === "scoop" ? "active" : ""}" style="height:24px;font-size:11.5px" data-app-src="scoop">🪣 Scoop (${stats.scoop || 0})</button>
+          </div>
         </div>
 
         ${
-          missing.length
-            ? `<div style="font-weight:600;color:var(--text-muted);margin-bottom:8px">未检测到 (${missing.length})</div>
-               <div style="display:flex;gap:6px;flex-wrap:wrap">
-                 ${missing.map((a) => `<span class="badge">${escapeHtml(a.name)}</span>`).join("")}
+          shownApps.length === 0
+            ? `<div class="surface-card" style="text-align:center;color:var(--text-muted);padding:24px">${loading ? "正在扫描系统注册表、开始菜单与微软商店应用..." : "没有匹配当前筛选条件的已安装软件"}</div>`
+            : `<div class="apps-grid" style="margin-bottom:12px">
+                ${shownApps
+                  .map((a) => {
+                    const sb = srcBadge(a.source);
+                    const isExe = a.launchTarget && !String(a.launchTarget).toLowerCase().startsWith("shell:");
+                    return `
+                  <div class="app-tile">
+                    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px">
+                      <strong style="word-break:break-word;line-height:1.3">${escapeHtml(a.name)}</strong>
+                      <span class="badge ${sb.cls}" style="flex-shrink:0">${escapeHtml(sb.label)}</span>
+                    </div>
+                    <div style="font-size:11px;color:var(--text-secondary);display:flex;gap:6px;flex-wrap:wrap">
+                      ${a.version ? `<span style="font-family:var(--font-mono)">v${escapeHtml(a.version)}</span>` : ""}
+                      ${a.publisher ? `<span>${escapeHtml(a.publisher)}</span>` : ""}
+                    </div>
+                    <div class="app-tile-path" title="${escapeHtml(a.path || a.launchTarget || "")}">${escapeHtml(a.path || a.launchTarget || "-")}</div>
+                    <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:auto">
+                      ${
+                        a.canLaunch
+                          ? `<button type="button" class="btn btn-primary btn-xs" data-launch-path="${escapeHtml(a.launchTarget)}">▶ 启动</button>`
+                          : `<span class="badge" title="注册表未提供可执行入口，可点击目录查看">仅记录</span>`
+                      }
+                      ${
+                        a.canLaunch && isExe
+                          ? `<button type="button" class="btn btn-ghost btn-xs" data-launch-admin="${escapeHtml(a.launchTarget)}" title="以管理员身份启动">🛡️</button>`
+                          : ""
+                      }
+                      ${
+                        a.installDir && typeof onOpenDirInFiles === "function"
+                          ? `<button type="button" class="btn btn-ghost btn-xs" data-open-dir="${escapeHtml(a.installDir)}" title="在 WebOS 文件管理器中打开安装目录">📁 目录</button>`
+                          : ""
+                      }
+                    </div>
+                  </div>
+                `;
+                  })
+                  .join("")}
+              </div>`
+        }
+
+        ${
+          filteredApps.length > shownApps.length
+            ? `<div style="text-align:center;margin-bottom:14px">
+                 <button type="button" class="btn btn-secondary btn-sm" id="apps-show-all">展开全部 ${filteredApps.length} 款软件（当前显示 ${shownApps.length}）</button>
+               </div>`
+            : ""
+        }
+
+        ${
+          missingKnown.length && appSourceFilter === "all" && !aq
+            ? `<div style="font-weight:600;color:var(--text-muted);margin-bottom:6px;font-size:12px">常用推荐软件尚未检测到 (${missingKnown.length}) — 可前往「📥 装机配置表」一键安装</div>
+               <div style="display:flex;gap:5px;flex-wrap:wrap">
+                 ${missingKnown.map((a) => `<span class="badge">${escapeHtml(a.name)}</span>`).join("")}
                </div>`
             : ""
         }
@@ -830,7 +961,7 @@ export function createAppsView({
     });
 
     const rescan = container.querySelector("#apps-rescan");
-    if (rescan) rescan.onclick = () => refreshApps();
+    if (rescan) rescan.onclick = () => refreshApps({ force: true });
     const gotoTm = container.querySelector("#apps-goto-tm");
     if (gotoTm) gotoTm.onclick = () => store.setState({ activeNav: "tm" });
 
@@ -845,6 +976,8 @@ export function createAppsView({
       container.querySelector("#dp-mirror").onchange = (e) => store.setState({ softwareMirror: e.target.value });
       container.querySelector("#dp-add-sw").onclick = () => openSoftwareRowModal(null);
       container.querySelector("#dp-io-btn").onclick = () => openDeployIoModal();
+      const dpVaultBtn = container.querySelector("#dp-vault-sync");
+      if (dpVaultBtn && typeof onOpenVaultSync === "function") dpVaultBtn.onclick = () => onOpenVaultSync();
       const restoreBtn = container.querySelector("#dp-restore-hidden");
       if (restoreBtn) restoreBtn.onclick = () => store.restoreHiddenSoftware();
 
@@ -992,8 +1125,66 @@ export function createAppsView({
     container.querySelectorAll("[data-preset-launch]").forEach((btn) => {
       btn.onclick = () => launchTarget({ path: btn.getAttribute("data-preset-launch") });
     });
+    const storeSel = container.querySelector("#apps-store-select");
+    if (storeSel) {
+      storeSel.onchange = () => {
+        selectedStoreApp = storeSel.value;
+      };
+    }
+    const storeOpenBtn = container.querySelector("#apps-store-open");
+    if (storeOpenBtn) {
+      storeOpenBtn.onclick = () => {
+        const val = storeSel ? storeSel.value : selectedStoreApp;
+        const uri = val === "home" ? "ms-windows-store://home" : `ms-windows-store://pdp/?ProductId=${val}`;
+        launchTarget({ path: uri });
+      };
+    }
+    const forceRescan = container.querySelector("#apps-force-rescan");
+    if (forceRescan) forceRescan.onclick = () => refreshApps({ force: true });
+    const onlyLaunchCb = container.querySelector("#apps-only-launch");
+    if (onlyLaunchCb) {
+      onlyLaunchCb.onchange = () => {
+        appOnlyLaunchable = onlyLaunchCb.checked;
+        render();
+      };
+    }
+    const sysSearch = container.querySelector("#apps-sys-search");
+    if (sysSearch) {
+      sysSearch.addEventListener("input", () => {
+        appSearchQuery = sysSearch.value;
+        appShowAll = false;
+        render();
+        const ni = container.querySelector("#apps-sys-search");
+        if (ni) {
+          ni.focus();
+          ni.setSelectionRange(ni.value.length, ni.value.length);
+        }
+      });
+    }
+    container.querySelectorAll("[data-app-src]").forEach((btn) => {
+      btn.onclick = () => {
+        appSourceFilter = btn.getAttribute("data-app-src");
+        appShowAll = false;
+        render();
+      };
+    });
+    const showAllBtn = container.querySelector("#apps-show-all");
+    if (showAllBtn) {
+      showAllBtn.onclick = () => {
+        appShowAll = true;
+        render();
+      };
+    }
     container.querySelectorAll("[data-launch-path]").forEach((btn) => {
       btn.onclick = () => launchTarget({ path: btn.getAttribute("data-launch-path") });
+    });
+    container.querySelectorAll("[data-launch-admin]").forEach((btn) => {
+      btn.onclick = () => launchTarget({ path: btn.getAttribute("data-launch-admin"), admin: true });
+    });
+    container.querySelectorAll("[data-open-dir]").forEach((btn) => {
+      btn.onclick = () => {
+        if (typeof onOpenDirInFiles === "function") onOpenDirInFiles(btn.getAttribute("data-open-dir"));
+      };
     });
 
     const pRef = container.querySelector("#proc-refresh");

@@ -208,14 +208,20 @@
       "id": "openssh",
       "name": "OpenSSH (sshd)",
       "category": "网络与远程",
-      "description": "SSH 服务端与客户端（内置优先，Scoop 兜底）",
+      "description": "官方 Win32-OpenSSH 便携直链版（5MB 免 Scoop，自动绕过沙箱损坏内置版）",
       "defaultChecked": false,
       "autoLaunch": false,
       "launchExe": "",
       "launchArgs": "",
-      "configHint": "开 22 端口 + 设 Shell + 双写公钥与 ~/.ssh/config",
+      "configHint": "直链解压 OpenSSH-Win64.zip + 注册/守护 :22 + 双写公钥与 ~/.ssh/config",
       "postScript": "",
-      "direct": null,
+      "direct": {
+        "url": "https://github.com/PowerShell/Win32-OpenSSH/releases/download/v9.8.3.0p2-Preview/OpenSSH-Win64.zip",
+        "type": "ZIP",
+        "destFile": "OpenSSH-Win64.zip",
+        "extractDir": "Tools\\openssh",
+        "minBytes": 2000000
+      },
       "scoop": {
         "bucket": "main",
         "pkg": "openssh"

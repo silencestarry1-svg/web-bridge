@@ -26,6 +26,7 @@ import threading
 import time
 import urllib.request
 import uuid
+import zipfile
 from pathlib import Path
 
 DEFAULT_IGNITION_CONFIG = {
@@ -809,86 +810,230 @@ class IgnitionOrchestrator:
         t0 = int(time.time() * 1000)
         self._update_stage(sid, status="running", startedAt=t0, finishedAt=None, detail="正在检测 OpenSSH 服务状态...")
         try:
-            listen_port = int(self.hooks["get_listen_port"]())
             force = bool(cfg.get("force", False))
-            wb_url = f"http://127.0.0.1:{listen_port}/scripts/wb.ps1"
-
-            # Fast check: is sshd service Running & port 22 listening?
-            check_ps = (
-                "$s = Get-Service sshd -ErrorAction SilentlyContinue; "
-                "$l = Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue; "
-                "Write-Output ('SSHD_STATE=' + $(if($s){$s.Status}else{'Missing'}) + ';PORT22=' + $(if($l){'1'}else{'0'}))"
-            )
-            chk_out = self._run_ps_prelude(check_ps, "SSHD", timeout_sec=30)
-            already_up = ("SSHD_STATE=Running;PORT22=1" in chk_out) and not force
-
+            home = self.hooks["get_sandbox_user_home"]()
+            dl_dir = self.hooks["get_downloads_dir"]()
+            dl_fn = self.hooks["download_file_robust"]
+            has_admin = bool(self.hooks.get("is_admin", lambda: True)())
             pub_keys = str(deploy_profile.get("sshPubKeys") or "").strip()
             ssh_cfg = str(deploy_profile.get("sshConfig") or "").strip()
-            has_admin = bool(self.hooks.get("is_admin", lambda: True)())
+            def_shell = str(deploy_profile.get("defaultShell") or "powershell.exe").strip() or "powershell.exe"
+            mirror = str(cfg.get("softwareMirror") if cfg.get("softwareMirror") is not None else "https://ghfast.top/")
 
-            if not already_up and not has_admin:
-                # Non-admin graceful degradation: still write user-level ~/.ssh/config & ~/.ssh/authorized_keys!
-                home = self.hooks["get_sandbox_user_home"]()
+            def _is_port22_listening() -> bool:
+                ps = (
+                    "$l = Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue; "
+                    "Write-Output ('PORT22=' + $(if($l){'1'}else{'0'}))"
+                )
+                try:
+                    out = self._run_ps_prelude(ps, "SSHD", timeout_sec=15)
+                    return "PORT22=1" in out
+                except Exception:
+                    return False
+
+            def _probe_sshd_binary(exe: Path):
+                if not exe or not exe.is_file():
+                    return False, "missing"
+                try:
+                    p = subprocess.run(
+                        [str(exe), "-V"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        timeout=6,
+                        creationflags=0x08000000 if os.name == "nt" else 0,
+                    )
+                    out = self.hooks["decode_console_line"](p.stdout or b"").strip()
+                    # OpenSSH `sshd -V` prints version to stderr and exits 0 (or 1 on older builds when printing usage)
+                    # Corrupted DLLs on sandboxes exit with NTSTATUS like -1073741511 (0xC0000139) and empty output!
+                    if p.returncode == 0 or ("openssh" in out.lower()):
+                        return True, out.splitlines()[0] if out else "ok"
+                    return False, f"exit={p.returncode}"
+                except Exception as exc:
+                    return False, str(exc)
+
+            def _sync_keys_and_config(sshd_bin_dir: Path = None):
                 ssh_dir = home / ".ssh"
                 ssh_dir.mkdir(parents=True, exist_ok=True)
                 if ssh_cfg:
                     (ssh_dir / "config").write_text(ssh_cfg.rstrip() + "\r\n", encoding="utf-8")
+                    self._log("SSHD", f"✅ 已写入 ~/.ssh/config -> {ssh_dir / 'config'}")
                 if pub_keys:
-                    (ssh_dir / "authorized_keys").write_text(pub_keys.rstrip() + "\r\n", encoding="utf-8")
-                self._log("SSHD", "🔒 当前非管理员权限，无法注册 Windows sshd 系统服务；已降级保留 WebOS 内置终端并写入 ~/.ssh/config")
+                    lines = [ln.strip() for ln in pub_keys.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+                    if lines:
+                        ak_user = ssh_dir / "authorized_keys"
+                        existing = [ln.strip() for ln in ak_user.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()] if ak_user.is_file() else []
+                        merged = list(existing)
+                        for k in lines:
+                            if k not in merged:
+                                merged.append(k)
+                        ak_user.write_text("\r\n".join(merged) + "\r\n", encoding="utf-8")
+                        self._log("SSHD", f"✅ 已写入 {len(merged)} 条公钥 -> {ak_user}")
+                        if has_admin:
+                            prog_ssh = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "ssh"
+                            prog_ssh.mkdir(parents=True, exist_ok=True)
+                            ak_admin = prog_ssh / "administrators_authorized_keys"
+                            ex_a = [ln.strip() for ln in ak_admin.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()] if ak_admin.is_file() else []
+                            merged_a = list(ex_a)
+                            for k in lines:
+                                if k not in merged_a:
+                                    merged_a.append(k)
+                            ak_admin.write_text("\r\n".join(merged_a) + "\r\n", encoding="utf-8")
+                            subprocess.call(
+                                ["icacls.exe", str(ak_admin), "/inheritance:r", "/grant", "Administrators:F", "/grant", "SYSTEM:F"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                creationflags=0x08000000 if os.name == "nt" else 0,
+                            )
+                            self._log("SSHD", f"✅ 已同步管理员公钥 ACL -> {ak_admin}")
+                if sshd_bin_dir and sshd_bin_dir.is_dir():
+                    b_str = str(sshd_bin_dir)
+                    if b_str.lower() not in os.environ.get("PATH", "").lower():
+                        os.environ["PATH"] = b_str + ";" + os.environ.get("PATH", "")
+
+            already_up = _is_port22_listening() and not force
+            if already_up:
+                self._log("SSHD", "✅ 检测到端口 22 已在监听，执行快速公钥与 ~/.ssh/config 同步...")
+                self._update_stage(sid, detail="端口 22 已在线，正在同步授权公钥与 ~/.ssh/config...")
+                _sync_keys_and_config()
+                username = os.environ.get("USERNAME") or "cloudgame0"
+                key_cnt = len([ln for ln in pub_keys.splitlines() if ln.strip() and not ln.strip().startswith("#")])
                 self._update_stage(
                     sid,
-                    status="blocked",
+                    status="done",
                     finishedAt=int(time.time() * 1000),
-                    detail="非管理员权限已优雅降级（WebOS 内置终端不受影响，已写入 ~/.ssh/config）",
-                    meta={"port": 22, "listening": False, "reason": "ADMIN_REQUIRED"},
+                    detail=f"端口 22 监听中 · 已同步 {key_cnt} 条公钥",
+                    meta={"port": 22, "mode": "existing", "username": username, "keysCount": key_cnt, "listening": True},
                 )
                 return
 
-            if already_up:
-                self._log("SSHD", "✅ 检测到 sshd 已在端口 22 运行，执行快速公钥与 ~/.ssh/config 同步...")
-                self._update_stage(sid, detail="sshd 已在线，正在同步授权公钥与 ~/.ssh/config...")
-                if pub_keys:
-                    b64 = base64.b64encode(pub_keys.encode("utf-8")).decode("ascii")
-                    sync_keys_ps = (
-                        f"$wb = Install-WbScript -PrimaryUrl '{wb_url}'; "
-                        f"& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $wb -Action ssh-keys -PubKeyB64 '{b64}' 2>&1 | Out-String | Write-Output"
-                    )
-                    self._run_ps_prelude(sync_keys_ps, "SSHD", timeout_sec=90)
-                if ssh_cfg:
-                    home = self.hooks["get_sandbox_user_home"]()
-                    ssh_dir = home / ".ssh"
-                    ssh_dir.mkdir(parents=True, exist_ok=True)
-                    (ssh_dir / "config").write_text(ssh_cfg.rstrip() + "\r\n", encoding="utf-8")
-                    self._log("SSHD", f"✅ 已同步 ~/.ssh/config -> {ssh_dir / 'config'}")
-            else:
-                self._update_stage(sid, detail="正在启用 sshd、开 22 端口并写入授权公钥...")
-                prof_payload = {**deploy_profile, "wbUrl": wb_url}
-                prof_b64 = base64.b64encode(json.dumps(prof_payload, ensure_ascii=False).encode("utf-8")).decode("ascii")
-                ps_code = (
-                    f"$prof = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{prof_b64}')) | ConvertFrom-Json)\n"
-                    f"Apply-SoftwarePostConfig -Id 'openssh' -Profile $prof -AutoLaunch:$false\n"
-                )
-                self._run_ps_prelude(ps_code, "SSHD", timeout_sec=600)
+            # 1. Locate a healthy sshd.exe (fast 50ms probe; immediately detects broken System32 0xC0000139!)
+            tools_openssh_dir = home / "Tools" / "openssh"
+            candidate_paths = []
+            if tools_openssh_dir.is_dir():
+                for found in sorted(tools_openssh_dir.rglob("sshd.exe")):
+                    candidate_paths.append(("portable", found))
+            scoop_sshd = home / "scoop" / "apps" / "openssh" / "current" / "sshd.exe"
+            if scoop_sshd.is_file():
+                candidate_paths.append(("scoop", scoop_sshd))
+            sys32_sshd = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "sshd.exe"
+            if sys32_sshd.is_file():
+                candidate_paths.append(("system32", sys32_sshd))
 
-            # Final port 22 verify
-            chk2 = self._run_ps_prelude(check_ps, "SSHD", timeout_sec=20)
-            listening = "PORT22=1" in chk2
+            sshd_exe = None
+            sshd_origin = ""
+            for origin, cand in candidate_paths:
+                ok_bin, info = _probe_sshd_binary(cand)
+                if ok_bin:
+                    sshd_exe = cand
+                    sshd_origin = origin
+                    self._log("SSHD", f"✅ 检测到可用 sshd ({origin}): {cand} ({info})")
+                    break
+                else:
+                    self._log("SSHD", f"⚠️ 跳过不可用 sshd ({origin}: {cand}) -> {info}")
+
+            # 2. Direct download official portable Win32-OpenSSH ZIP (5.1 MB, zero Scoop dependency!)
+            if sshd_exe is None:
+                self._update_stage(sid, detail="正在直链下载官方 Win32-OpenSSH 便携包 (~5 MB，免 Scoop)...")
+                raw_url = "https://github.com/PowerShell/Win32-OpenSSH/releases/download/v9.8.3.0p2-Preview/OpenSSH-Win64.zip"
+                mirror_urls = []
+                if mirror:
+                    mirror_urls.append(mirror.rstrip("/") + "/" + raw_url)
+                for m in ("https://ghfast.top/", "https://gh-proxy.com/", "https://ghproxy.net/"):
+                    u = m.rstrip("/") + "/" + raw_url
+                    if u not in mirror_urls:
+                        mirror_urls.append(u)
+                mirror_urls.append(raw_url)
+
+                zip_dest = dl_dir / "OpenSSH-Win64.zip"
+                dl_fn(
+                    mirror_urls,
+                    zip_dest,
+                    expected_type="ZIP",
+                    min_bytes=2000000,
+                    log_cb=lambda m: self._log("SSHD", m),
+                )
+                tools_openssh_dir.mkdir(parents=True, exist_ok=True)
+                self._log("SSHD", f"📦 正在解压 Win32-OpenSSH -> {tools_openssh_dir} ...")
+                with zipfile.ZipFile(str(zip_dest), "r") as zf:
+                    zf.extractall(str(tools_openssh_dir))
+                found_bins = sorted(tools_openssh_dir.rglob("sshd.exe"))
+                if not found_bins:
+                    raise RuntimeError("解压 OpenSSH-Win64.zip 后未找到 sshd.exe")
+                sshd_exe = found_bins[0]
+                sshd_origin = "portable"
+                ok_bin, info = _probe_sshd_binary(sshd_exe)
+                if not ok_bin:
+                    raise RuntimeError(f"便携版 sshd.exe 自检失败: {info}")
+                self._log("SSHD", f"✅ 官方 Win32-OpenSSH 便携版就绪: {sshd_exe} ({info})")
+
+            # 3. Sync keys, ~/.ssh/config, firewall TCP 22, DefaultShell, and User PATH
+            _sync_keys_and_config(sshd_exe.parent)
+
+            if has_admin:
+                try:
+                    self.hooks["open_firewall_port"](22)
+                    self._log("SSHD", "🛡️ 防火墙 TCP 22 规则已就绪")
+                except Exception as exc:
+                    self._log("SSHD", f"⚠️ 防火墙 TCP 22 跳过: {exc}")
+
+            listening = False
             sshd_mode = "service"
 
-            # Fallback: if Windows Service Control Manager blocked `Start-Service sshd` in the sandbox,
-            # launch `sshd.exe -D` directly as a WebOS Managed Service with strict ACL host key & StrictModes no!
+            # 4A. Admin mode: try registering & starting official Windows sshd service pointing to healthy sshd_exe
+            if has_admin and not self.cancel_ev.is_set():
+                self._update_stage(sid, detail="正在注册并启动 OpenSSH 系统服务 (:22)...")
+                install_ps1 = sshd_exe.parent / "install-sshd.ps1"
+                shell_resolved = def_shell
+                if def_shell.lower() == "powershell.exe":
+                    shell_resolved = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+                elif def_shell.lower() == "cmd.exe":
+                    shell_resolved = r"C:\Windows\System32\cmd.exe"
+                esc_dir = str(sshd_exe.parent).replace("'", "''")
+                esc_inst = str(install_ps1).replace("'", "''")
+                esc_shell = shell_resolved.replace("'", "''")
+                svc_setup_ps = (
+                    f"Add-PathIfMissing '{esc_dir}' | Out-Null\n"
+                    f"New-Item -Path 'HKLM:\\SOFTWARE\\OpenSSH' -Force | Out-Null\n"
+                    f"New-ItemProperty -Path 'HKLM:\\SOFTWARE\\OpenSSH' -Name DefaultShell -Value '{esc_shell}' -PropertyType String -Force | Out-Null\n"
+                    f"$ErrorActionPreference = 'Continue'\n"
+                    f"Stop-Service sshd -Force -ErrorAction SilentlyContinue\n"
+                    f"if (Test-Path -LiteralPath '{esc_inst}') {{\n"
+                    f"  $curSvc = Get-CimInstance Win32_Service -Filter \"Name='sshd'\" -ErrorAction SilentlyContinue\n"
+                    f"  if ($curSvc -and ($curSvc.PathName -notlike '*{esc_dir}*')) {{\n"
+                    f"    sc.exe delete sshd 2>&1 | Out-Null; Start-Sleep -Milliseconds 500\n"
+                    f"  }}\n"
+                    f"  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File '{esc_inst}' 2>&1 | Out-String | Write-Output\n"
+                    f"}}\n"
+                    f"$cfg = 'C:\\ProgramData\\ssh\\sshd_config'\n"
+                    f"if (Test-Path $cfg) {{\n"
+                    f"  $txt = Get-Content $cfg -Raw\n"
+                    f"  $txt = $txt -replace '(?m)^#?PubkeyAuthentication\\s+.*','PubkeyAuthentication yes'\n"
+                    f"  Set-Content -Path $cfg -Value $txt -Encoding UTF8\n"
+                    f"}}\n"
+                    f"Set-Service -Name sshd -StartupType Automatic -ErrorAction SilentlyContinue\n"
+                    f"try {{ Start-Service -Name sshd -ErrorAction Stop; Write-Output 'SVC_STARTED=1' }} catch {{ Write-Output ('SVC_START_ERR=' + $_.Exception.Message) }}\n"
+                )
+                try:
+                    self._run_ps_prelude(svc_setup_ps, "SSHD", timeout_sec=60)
+                except Exception as exc:
+                    self._log("SSHD", f"⚠️ 系统服务注册/启动返回异常: {exc}")
+
+                for _ in range(6):
+                    if _is_port22_listening():
+                        listening = True
+                        sshd_mode = "service"
+                        self._log("SSHD", "✅ OpenSSH 系统服务 (sshd) 已在端口 22 启动监听！")
+                        break
+                    time.sleep(0.5)
+
+            # 4B. Universal fallback (works when SCM blocks Start-Service OR Non-Admin!):
+            # Launch portable sshd.exe -D directly as a WebOS Managed Service on port 22 (or 2222 if non-admin)!
             if not listening and not self.cancel_ev.is_set():
                 svc_mgr = self.hooks.get("service_manager")
-                home = self.hooks["get_sandbox_user_home"]()
-                sshd_candidates = [
-                    home / "scoop" / "apps" / "openssh" / "current" / "sshd.exe",
-                    Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "sshd.exe",
-                ]
-                sshd_exe = next((p for p in sshd_candidates if p.is_file()), None)
-                if sshd_exe and svc_mgr:
-                    self._log("SSHD", f"⚡ 系统服务启动受限，自动切换为独立守护模式启动 {sshd_exe} -D (:22) ...")
-                    self._update_stage(sid, detail="系统服务受限 · 自动切换为 sshd.exe 独立守护模式...")
+                ssh_port = 22 if has_admin else 2222
+                if svc_mgr:
+                    self._log("SSHD", f"⚡ 自动切换为便携独立守护模式启动 {sshd_exe} -D (:{ssh_port}) ...")
+                    self._update_stage(sid, detail=f"正在以独立守护模式启动 {sshd_exe.name} (:{ssh_port})...")
                     ssh_run_dir = home / ".web-bridge" / "ssh"
                     ssh_run_dir.mkdir(parents=True, exist_ok=True)
                     host_key = ssh_run_dir / "ssh_host_ed25519_key"
@@ -901,7 +1046,6 @@ class IgnitionOrchestrator:
                                 stderr=subprocess.DEVNULL,
                                 creationflags=0x08000000 if os.name == "nt" else 0,
                             )
-                    # Win32-OpenSSH ALWAYS validates HostKey ACL even when StrictModes is no!
                     if host_key.is_file() and os.name == "nt":
                         cur_user = os.environ.get("USERNAME") or "cloudgame0"
                         subprocess.call(
@@ -922,8 +1066,6 @@ class IgnitionOrchestrator:
                         )
                     user_auth_keys = home / ".ssh" / "authorized_keys"
                     user_auth_keys.parent.mkdir(parents=True, exist_ok=True)
-                    if pub_keys:
-                        user_auth_keys.write_text(pub_keys.rstrip() + "\r\n", encoding="utf-8")
 
                     def _fwd(p: Path) -> str:
                         return str(p).replace("\\", "/")
@@ -933,7 +1075,7 @@ class IgnitionOrchestrator:
                     sftp_bin = sshd_exe.parent / "sftp-server.exe"
                     sftp_line = f"Subsystem sftp {_fwd(sftp_bin)}\n" if sftp_bin.is_file() else "Subsystem sftp internal-sftp\n"
                     cfg_body = (
-                        "Port 22\n"
+                        f"Port {ssh_port}\n"
                         "ListenAddress 0.0.0.0\n"
                         f"HostKey {_fwd(host_key)}\n"
                         f"AuthorizedKeysFile {_fwd(user_auth_keys)}\n"
@@ -944,7 +1086,6 @@ class IgnitionOrchestrator:
                     )
                     standalone_cfg.write_text(cfg_body, encoding="utf-8")
 
-                    # Use -e so Win32-OpenSSH writes diagnostics to stderr instead of Event Log!
                     test_p = subprocess.run(
                         [str(sshd_exe), "-t", "-e", "-f", str(standalone_cfg)],
                         stdout=subprocess.PIPE,
@@ -953,7 +1094,7 @@ class IgnitionOrchestrator:
                     )
                     test_out = self.hooks["decode_console_line"](test_p.stdout or b"").strip()
                     if test_p.returncode != 0:
-                        self._log("SSHD", f"sshd -t -e 失败 (rc={test_p.returncode}): {test_out or '(无输出，可能被系统安全策略拦截)'}")
+                        self._log("SSHD", f"sshd -t -e 失败 (rc={test_p.returncode}): {test_out or '(无输出)'}")
                     else:
                         run_cmd = (
                             f"& '{str(sshd_exe).replace(chr(39), chr(39)*2)}' -D -e "
@@ -961,16 +1102,20 @@ class IgnitionOrchestrator:
                             f"-E '{str(standalone_log).replace(chr(39), chr(39)*2)}'"
                         )
                         svc_mgr.start_service(
-                            {"id": "sshd-standalone", "name": "OpenSSH Server (独立守护 :22)", "command": run_cmd, "port": 22},
+                            {"id": "sshd-standalone", "name": f"OpenSSH Server (直链便携守护 :{ssh_port})", "command": run_cmd, "port": ssh_port},
                             str(home),
                         )
+                        port_chk_ps = (
+                            f"$l = Get-NetTCPConnection -LocalPort {ssh_port} -State Listen -ErrorAction SilentlyContinue; "
+                            "Write-Output ('PORT_OK=' + $(if($l){'1'}else{'0'}))"
+                        )
                         for _ in range(10):
-                            time.sleep(0.35)
-                            chk3 = self._run_ps_prelude(check_ps, "SSHD", timeout_sec=15)
-                            if "PORT22=1" in chk3:
+                            time.sleep(0.4)
+                            chk3 = self._run_ps_prelude(port_chk_ps, "SSHD", timeout_sec=15)
+                            if "PORT_OK=1" in chk3:
                                 listening = True
-                                sshd_mode = "standalone"
-                                self._log("SSHD", "✅ sshd 独立守护模式已在端口 22 启动监听！")
+                                sshd_mode = f"standalone:{ssh_port}"
+                                self._log("SSHD", f"✅ 直链 Win32-OpenSSH 独立守护已在端口 {ssh_port} 启动监听！")
                                 break
                         if not listening and standalone_log.is_file():
                             tail = standalone_log.read_text(encoding="utf-8", errors="replace")[-600:].strip()
@@ -981,20 +1126,21 @@ class IgnitionOrchestrator:
             key_cnt = len([ln for ln in pub_keys.splitlines() if ln.strip() and not ln.strip().startswith("#")])
 
             if listening:
-                mode_lbl = "独立守护模式" if sshd_mode == "standalone" else "系统服务"
+                listen_p = 2222 if sshd_mode == "standalone:2222" else 22
+                mode_lbl = "系统服务" if sshd_mode == "service" else f"便携独立守护 (:{listen_p})"
                 self._update_stage(
                     sid,
                     status="done",
                     finishedAt=int(time.time() * 1000),
-                    detail=f"端口 22 监听中 ({mode_lbl}) · 已同步 {key_cnt} 条公钥",
-                    meta={"port": 22, "mode": sshd_mode, "username": username, "keysCount": key_cnt, "listening": True},
+                    detail=f"端口 {listen_p} 监听中 ({mode_lbl} · {sshd_origin}) · 已同步 {key_cnt} 条公钥",
+                    meta={"port": listen_p, "mode": sshd_mode, "origin": sshd_origin, "username": username, "keysCount": key_cnt, "listening": True},
                 )
             else:
                 self._update_stage(
                     sid,
                     status="failed",
                     finishedAt=int(time.time() * 1000),
-                    detail="sshd 系统服务与独立守护模式均未能在端口 22 启动（请查看日志）",
+                    detail="直链 Win32-OpenSSH 服务与独立守护均未监听（请查看日志）",
                     meta={"port": 22, "username": username, "keysCount": key_cnt, "listening": False},
                 )
         except Exception as exc:

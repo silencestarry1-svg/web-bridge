@@ -43,7 +43,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "4.5.0"
+SERVER_VERSION = "4.5.1"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -192,8 +192,12 @@ def deploy_software_items(
         if not exe:
             return
         try:
-            res = launch_program(exe, args=item.get("launchArgs") or "")
-            log(tag, f"🚀 已启动: {exe}" + (f" (PID {res['pid']})" if res.get("pid") else ""))
+            launch_args = item.get("launchArgs") or ""
+            if not launch_args and str(item.get("id") or "").lower() == "qutebrowser":
+                q_url = str((profile or {}).get("quteStartUrl") or "").strip() or f"http://127.0.0.1:{int(listen_port)}/"
+                launch_args = [q_url]
+            res = launch_program(exe, args=launch_args)
+            log(tag, f"🚀 已启动: {exe}" + (f" ({launch_args[0]})" if isinstance(launch_args, list) and launch_args else "") + (f" (PID {res['pid']})" if res.get("pid") else ""))
         except Exception as exc:
             log(tag, f"⚠️ 自动启动跳过: {exc}")
 

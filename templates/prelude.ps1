@@ -390,16 +390,22 @@ function Apply-SoftwarePostConfig([string]$Id, [object]$Profile, [string]$Instal
         'qutebrowser' {
             $qb = if ($InstalledPath) { $InstalledPath } else { Resolve-KnownApp 'qutebrowser' }
             if ($qb) { Add-SandboxUserPath @((Split-Path -Parent $qb)) }
-            $qbCfgDir = Join-Path $env:APPDATA 'qutebrowser\config'
-            $qbCfg = Join-Path $qbCfgDir 'config.py'
-            if (-not (Test-Path -LiteralPath $qbCfg)) {
-                New-Item -ItemType Directory -Force -Path $qbCfgDir | Out-Null
-                $startUrl = if ($Profile -and $Profile.quteStartUrl) { [string]$Profile.quteStartUrl } else { 'http://127.0.0.1:18999/' }
-                $cfgBody = "config.load_autoconfig(False)`nc.url.start_pages = ['$startUrl']`nc.url.default_page = '$startUrl'`nc.auto_save.session = True`n"
-                [IO.File]::WriteAllText($qbCfg, $cfgBody, (New-Object System.Text.UTF8Encoding($false)))
-                Write-Output "[config] qutebrowser -> wrote $qbCfg (start=$startUrl)"
+            $startUrl = if ($Profile -and $Profile.quteStartUrl) { [string]$Profile.quteStartUrl } else { 'http://127.0.0.1:18999/' }
+            $cfgDirs = @((Join-Path $h 'AppData\Roaming\qutebrowser\config'))
+            if ($env:APPDATA) {
+                $envDir = Join-Path $env:APPDATA 'qutebrowser\config'
+                if ($cfgDirs -notcontains $envDir) { $cfgDirs += $envDir }
             }
-            if ($AutoLaunch -and $qb) { Start-GuiOrLauncher -FilePath $qb | Out-Null }
+            foreach ($qbCfgDir in $cfgDirs) {
+                $qbCfg = Join-Path $qbCfgDir 'config.py'
+                if (-not (Test-Path -LiteralPath $qbCfg)) {
+                    New-Item -ItemType Directory -Force -Path $qbCfgDir | Out-Null
+                    $cfgBody = "config.load_autoconfig(False)`nc.url.start_pages = ['$startUrl']`nc.url.default_page = '$startUrl'`nc.auto_save.session = True`n"
+                    [IO.File]::WriteAllText($qbCfg, $cfgBody, (New-Object System.Text.UTF8Encoding($false)))
+                    Write-Output "[config] qutebrowser -> wrote $qbCfg (start=$startUrl)"
+                }
+            }
+            if ($AutoLaunch -and $qb) { Start-GuiOrLauncher -FilePath $qb -ArgumentList @($startUrl) | Out-Null }
         }
         'lightwan' {
             $lw = if ($InstalledPath) { $InstalledPath } else { Resolve-KnownApp 'lightwan' }

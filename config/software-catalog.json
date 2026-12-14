@@ -51,8 +51,8 @@
       "defaultChecked": true,
       "autoLaunch": true,
       "launchExe": "",
-      "launchArgs": "",
-      "configHint": "绿色免装解压至 Tools\\qutebrowser + 加入 PATH + 写入 config.py 主页",
+      "launchArgs": "http://127.0.0.1:18999/",
+      "configHint": "绿色免装解压至 Tools\\qutebrowser + 写入 config.py + 装完直开 http://127.0.0.1:18999/",
       "postScript": "",
       "direct": {
         "url": "https://github.com/qutebrowser/qutebrowser/releases/download/v3.7.0/qutebrowser-3.7.0-windows-standalone.zip",

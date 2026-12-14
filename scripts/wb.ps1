@@ -430,9 +430,14 @@ try { Start-Service sshd -ErrorAction Stop } catch {
     Write-Output ('start failed: ' + $_.Exception.Message)
     $sshdExe = Join-Path $env:SystemRoot 'System32\OpenSSH\sshd.exe'
     if (Test-Path -LiteralPath $sshdExe) {
-        $tOut = (& $sshdExe -t 2>&1 | Out-String).Trim()
-        if ($tOut) { Write-Output ('sshd -t: ' + $tOut) }
+        $tOut = (& $sshdExe -t -e 2>&1 | Out-String).Trim()
+        if ($tOut) { Write-Output ('sshd -t -e (rc=' + $LASTEXITCODE + '): ' + $tOut) }
+        else { Write-Output ('sshd -t -e exited rc=' + $LASTEXITCODE + ' (no stderr)') }
     }
+    try {
+        $ev = Get-WinEvent -LogName 'OpenSSH/Operational' -MaxEvents 3 -ErrorAction SilentlyContinue
+        foreach ($e in $ev) { Write-Output ('[OpenSSH Event] ' + $e.Message) }
+    } catch {}
 }
 try {
     if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) {

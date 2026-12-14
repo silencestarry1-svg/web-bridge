@@ -808,7 +808,7 @@ class IgnitionOrchestrator:
             sshd_mode = "service"
 
             # Fallback: if Windows Service Control Manager blocked `Start-Service sshd` in the sandbox,
-            # launch `sshd.exe -D` directly as a WebOS Managed Service with user-owned host keys & StrictModes no!
+            # launch `sshd.exe -D` directly as a WebOS Managed Service with strict ACL host key & StrictModes no!
             if not listening and not self.cancel_ev.is_set():
                 svc_mgr = self.hooks.get("service_manager")
                 home = self.hooks["get_sandbox_user_home"]()
@@ -832,9 +832,28 @@ class IgnitionOrchestrator:
                                 stderr=subprocess.DEVNULL,
                                 creationflags=0x08000000 if os.name == "nt" else 0,
                             )
+                    # Win32-OpenSSH ALWAYS validates HostKey ACL even when StrictModes is no!
+                    if host_key.is_file() and os.name == "nt":
+                        cur_user = os.environ.get("USERNAME") or "cloudgame0"
+                        subprocess.call(
+                            [
+                                "icacls.exe",
+                                str(host_key),
+                                "/inheritance:r",
+                                "/grant:r",
+                                f"{cur_user}:F",
+                                "/grant:r",
+                                "Administrators:F",
+                                "/grant:r",
+                                "SYSTEM:F",
+                            ],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            creationflags=0x08000000,
+                        )
                     user_auth_keys = home / ".ssh" / "authorized_keys"
                     user_auth_keys.parent.mkdir(parents=True, exist_ok=True)
-                    if pub_keys and not user_auth_keys.is_file():
+                    if pub_keys:
                         user_auth_keys.write_text(pub_keys.rstrip() + "\r\n", encoding="utf-8")
 
                     def _fwd(p: Path) -> str:
@@ -842,7 +861,8 @@ class IgnitionOrchestrator:
 
                     standalone_cfg = ssh_run_dir / "sshd_config"
                     standalone_log = ssh_run_dir / "sshd.log"
-                    standalone_pid = ssh_run_dir / "sshd.pid"
+                    sftp_bin = sshd_exe.parent / "sftp-server.exe"
+                    sftp_line = f"Subsystem sftp {_fwd(sftp_bin)}\n" if sftp_bin.is_file() else "Subsystem sftp internal-sftp\n"
                     cfg_body = (
                         "Port 22\n"
                         "ListenAddress 0.0.0.0\n"
@@ -851,22 +871,23 @@ class IgnitionOrchestrator:
                         "PubkeyAuthentication yes\n"
                         "PasswordAuthentication no\n"
                         "StrictModes no\n"
-                        f"PidFile {_fwd(standalone_pid)}\n"
-                        "Subsystem sftp internal-sftp\n"
+                        + sftp_line
                     )
                     standalone_cfg.write_text(cfg_body, encoding="utf-8")
-                    # Pre-check config syntax
+
+                    # Use -e so Win32-OpenSSH writes diagnostics to stderr instead of Event Log!
                     test_p = subprocess.run(
-                        [str(sshd_exe), "-t", "-f", str(standalone_cfg)],
+                        [str(sshd_exe), "-t", "-e", "-f", str(standalone_cfg)],
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         creationflags=0x08000000 if os.name == "nt" else 0,
                     )
+                    test_out = self.hooks["decode_console_line"](test_p.stdout or b"").strip()
                     if test_p.returncode != 0:
-                        self._log("SSHD", "sshd -t 输出: " + self.hooks["decode_console_line"](test_p.stdout or b""))
+                        self._log("SSHD", f"sshd -t -e 失败 (rc={test_p.returncode}): {test_out or '(无输出，可能被系统安全策略拦截)'}")
                     else:
                         run_cmd = (
-                            f"& '{str(sshd_exe).replace(chr(39), chr(39)*2)}' -D "
+                            f"& '{str(sshd_exe).replace(chr(39), chr(39)*2)}' -D -e "
                             f"-f '{str(standalone_cfg).replace(chr(39), chr(39)*2)}' "
                             f"-E '{str(standalone_log).replace(chr(39), chr(39)*2)}'"
                         )

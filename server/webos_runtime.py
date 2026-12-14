@@ -72,7 +72,7 @@ class WorkspaceStateStore:
                 self._state = dict(patch)
             else:
                 for k, v in patch.items():
-                    if isinstance(v, dict) and isinstance(self._state.get(k), dict) and k in ("deployProfile", "softwareOverrides"):
+                    if isinstance(v, dict) and isinstance(self._state.get(k), dict) and k in ("deployProfile", "softwareOverrides", "ignitionConfig"):
                         merged = dict(self._state[k])
                         merged.update(v)
                         self._state[k] = merged

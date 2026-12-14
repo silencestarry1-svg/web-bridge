@@ -358,6 +358,105 @@ export async function killAgentTask(baseUrl, token, taskId) {
   }
 }
 
+export async function fetchIgnitionStatus(baseUrl, token) {
+  return agentGet(baseUrl, token, "/api/ignition/status");
+}
+
+export async function startIgnition(baseUrl, token, payload = {}) {
+  return agentPost(baseUrl, token, "/api/ignition/start", payload);
+}
+
+export async function retryIgnition(baseUrl, token, stageId = "") {
+  return agentPost(baseUrl, token, "/api/ignition/retry", { stageId });
+}
+
+export async function stopIgnition(baseUrl, token) {
+  return agentPost(baseUrl, token, "/api/ignition/stop", {});
+}
+
+/**
+ * Subscribe to the persistent backend Multi-Stage Ignition SSE stream (/api/ignition/stream).
+ * Returns a handle with `close()` so the view can safely detach and re-attach across refreshes.
+ */
+export function subscribeIgnitionStream({
+  baseUrl,
+  token = "",
+  onSnapshot,
+  onStage,
+  onLog,
+  onDone,
+  onError
+}) {
+  const base = normalizeBaseUrl(baseUrl);
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  let closed = false;
+
+  (async () => {
+    try {
+      const res = await fetch(base + "/api/ignition/stream", {
+        method: "GET",
+        mode: "cors",
+        cache: "no-store",
+        headers: buildAgentHeaders(token),
+        signal: controller ? controller.signal : undefined
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.body || typeof res.body.getReader !== "function") {
+        const snap = await fetchIgnitionStatus(base, token);
+        if (typeof onSnapshot === "function") onSnapshot(snap);
+        if (typeof onDone === "function") onDone(snap);
+        return;
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buffer.indexOf("\n\n")) !== -1) {
+          const raw = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          if (!raw.trim() || raw.trim().startsWith(":")) continue;
+          let evt = "message";
+          let dataStr = "";
+          for (const line of raw.split(/\r?\n/)) {
+            if (line.startsWith("event:")) evt = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+          }
+          if (!dataStr) continue;
+          let payload;
+          try {
+            payload = JSON.parse(dataStr);
+          } catch (_) {
+            continue;
+          }
+          if (evt === "snapshot" && typeof onSnapshot === "function") onSnapshot(payload);
+          else if (evt === "stage" && typeof onStage === "function") onStage(payload);
+          else if (evt === "log" && typeof onLog === "function") onLog(payload);
+          else if (evt === "done" && typeof onDone === "function") onDone(payload);
+        }
+      }
+    } catch (err) {
+      if (!closed && err && err.name !== "AbortError" && typeof onError === "function") {
+        onError(err);
+      }
+    }
+  })();
+
+  return {
+    close() {
+      closed = true;
+      if (controller) {
+        try {
+          controller.abort();
+        } catch (_) {}
+      }
+    }
+  };
+}
+
 /**
  * Streaming SSE execution via own wb_server.py (/api/exec/stream).
  * Starts fetch synchronously on the user click stack.

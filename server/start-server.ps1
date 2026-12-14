@@ -11,7 +11,9 @@ param(
     [string]$BaseUrl = 'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/',
     [string]$Token = '',
     [string]$AppRoot = '',
-    [switch]$SkipSync
+    [switch]$SkipSync,
+    [switch]$AutoIgnite,
+    [string]$IgnitionProfileB64 = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -265,7 +267,9 @@ $logFile = Join-Path $appRoot 'server.log'
 $filesToSync = @(
     'server/wb_server.py',
     'server/webos_runtime.py',
+    'server/ignition_engine.py',
     'server/plugins/sys_tools.py',
+    'server/plugins/sandbox_doctor.py',
     'index.html',
     'styles/workbench.css',
     'config/endpoints.json',
@@ -276,6 +280,7 @@ $filesToSync = @(
     'src/core/state.js',
     'src/core/transport.js',
     'src/core/template-engine.js',
+    'src/core/ignition-profile.js',
     'src/ui/dom.js',
     'src/ui/topbar.js',
     'src/ui/webos-view.js',
@@ -320,10 +325,30 @@ if (Test-Path -LiteralPath $logFile) {
     Remove-Item -LiteralPath $logFile -Force -ErrorAction SilentlyContinue
 }
 
-$supportsLogFile = (Get-Content -LiteralPath $serverPy -Raw -ErrorAction SilentlyContinue) -match '--log-file'
+$serverSrc = Get-Content -LiteralPath $serverPy -Raw -ErrorAction SilentlyContinue
+$supportsLogFile = $serverSrc -match '--log-file'
+$supportsAutoIgnite = $serverSrc -match '--auto-ignite'
+
+if ($IgnitionProfileB64 -and $IgnitionProfileB64.Trim()) {
+    try {
+        $wbDataDir = Join-Path $uHome '.web-bridge'
+        New-Item -ItemType Directory -Force -Path $wbDataDir | Out-Null
+        $b64 = $IgnitionProfileB64.Trim().Replace('-', '+').Replace('_', '/')
+        while ($b64.Length % 4 -ne 0) { $b64 += '=' }
+        $jsonText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
+        [IO.File]::WriteAllText((Join-Path $wbDataDir 'ignition-profile.json'), $jsonText, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Output '[2.5/4] Saved custom ignition-profile.json'
+    } catch {
+        Write-Output ('[warn] Failed to decode IgnitionProfileB64: ' + $_.Exception.Message)
+    }
+}
+
 $argStr = ('"' + $serverPy + '" --host 0.0.0.0 --port ' + $Port + ' --root "' + $appRoot + '"')
 if ($supportsLogFile) {
     $argStr += (' --log-file "' + $logFile + '"')
+}
+if ($AutoIgnite -and $supportsAutoIgnite) {
+    $argStr += ' --auto-ignite'
 }
 if ($Token) {
     $safeTok = $Token.Replace('"', '\"')

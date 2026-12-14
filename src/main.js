@@ -1,4 +1,5 @@
 import { createStore } from "./core/state.js";
+import { parseIgnitionHash, buildMiniIgnitionCommand } from "./core/ignition-profile.js";
 import {
   detectDefaultUrls,
   checkAgentHealth,
@@ -49,6 +50,7 @@ const SYNCABLE_STATE_KEYS = [
   "softwareOverrides",
   "hiddenSoftwareIds",
   "deployProfile",
+  "ignitionConfig",
   "tailscaleNodes"
 ];
 
@@ -81,6 +83,20 @@ async function bootstrapApp() {
   } catch (_) {}
 
   const store = createStore(runtime);
+  const hashPatch = parseIgnitionHash(window.location.hash || "");
+  if (hashPatch) {
+    const patch = {};
+    if (hashPatch.ignitionConfig) patch.ignitionConfig = hashPatch.ignitionConfig;
+    if (hashPatch.selectedSoftwareIds) patch.selectedSoftwareIds = hashPatch.selectedSoftwareIds;
+    if (hashPatch.softwareInstallMode) patch.softwareInstallMode = hashPatch.softwareInstallMode;
+    if (hashPatch.softwareMirror !== undefined) patch.softwareMirror = hashPatch.softwareMirror;
+    if (hashPatch.softwareAutoLaunch !== undefined) patch.softwareAutoLaunch = hashPatch.softwareAutoLaunch;
+    if (hashPatch.deployProfilePatch) {
+      patch.deployProfile = { ...store.getState().deployProfile, ...hashPatch.deployProfilePatch };
+    }
+    patch.activeNav = "webos";
+    store.setState(patch, { persist: true, notify: false });
+  }
   const detected = detectDefaultUrls(endpointsConfig);
   const initPatch = {};
 
@@ -212,6 +228,8 @@ async function bootstrapApp() {
             patch[k] =
               k === "deployProfile"
                 ? { ...s.deployProfile, ...res.state[k] }
+                : k === "ignitionConfig"
+                ? { ...s.ignitionConfig, ...res.state[k] }
                 : res.state[k];
           }
         }
@@ -579,14 +597,76 @@ async function bootstrapApp() {
     });
   }
 
-  function bootstrapViaTm({ tmBaseUrl, port, token }) {
-    const cmd = buildBootstrapCommand({
-      baseRoot: runtime.baseRoot,
-      port,
-      token
-    });
+  let autoWatchTimer = null;
+  let autoWatchAttempts = 0;
+
+  function stopAutoWatch() {
+    if (autoWatchTimer) {
+      clearInterval(autoWatchTimer);
+      autoWatchTimer = null;
+      autoWatchAttempts = 0;
+      if (webosView) webosView.render();
+    }
+  }
+
+  function startAutoWatch({ port = 18999 } = {}) {
+    stopAutoWatch();
+    autoWatchAttempts = 0;
+    const candidates = [`http://127.0.0.1:${port}`, `http://10.0.2.2:${port}`];
+    const tick = async () => {
+      autoWatchAttempts += 1;
+      if (autoWatchAttempts > 90) {
+        stopAutoWatch();
+        showToast("自动接管等待超时，可手动点击顶部「连接」", 3500);
+        return;
+      }
+      if (webosView && store.getState().activeNav === "webos") webosView.render();
+      const curTok = store.getState().agentToken;
+      for (const u of candidates) {
+        const h = await checkAgentHealth(u, curTok, 1400);
+        if (h.online) {
+          stopAutoWatch();
+          const patch = {
+            agentBaseUrl: u,
+            backendMode: "agent",
+            agentHealth: h,
+            activeNav: "webos"
+          };
+          if (h.info && h.info.downloads) {
+            if (!store.getState().terminalCwd) patch.terminalCwd = h.info.downloads;
+            if (!store.getState().fsPath) patch.fsPath = h.info.downloads;
+          }
+          store.setState(patch);
+          showToast(`🎉 检测到本地 WebOS 内核上线并自动接管 (${u})！`, 4200);
+          await pullOrSeedServerState({ toast: false });
+          refreshTailscaleStatus({ silent: true });
+          if (webosView) {
+            webosView.resetLoaded();
+            await webosView.refreshAll({ silent: true });
+          }
+          return;
+        }
+      }
+    };
+    autoWatchTimer = setInterval(tick, 2000);
+    tick();
+  }
+
+  function bootstrapViaTm({ tmBaseUrl, port = 18999, token = "", autoIgnite = false }) {
+    const cmd = autoIgnite
+      ? buildMiniIgnitionCommand({
+          baseRoot: runtime.baseRoot,
+          port,
+          token,
+          autoIgnite: false
+        })
+      : buildBootstrapCommand({
+          baseRoot: runtime.baseRoot,
+          port,
+          token
+        });
     const runPromise = runCommand({
-      title: `通过 59997 启动自有服务端 (:${port})`,
+      title: autoIgnite ? `🚀 多级火箭 Stage 1 点火 (:${port})` : `通过 59997 启动自有服务端 (:${port})`,
       command: cmd,
       shell: "ps",
       timeoutMs: 120000,
@@ -601,20 +681,53 @@ async function bootstrapApp() {
       } catch (_) {}
       const newAgentUrl = `http://${host}:${port}`;
 
-      // Even if 59997 timed out or aborted, still probe :18999 in case the server actually started!
-      const health = await probeAgent(newAgentUrl, { silent: true });
+      // Poll up to 8 times (~12s) in case WMI daemon is still finishing initialization
+      let health = { online: false };
+      for (let i = 0; i < 8; i++) {
+        health = await probeAgent(newAgentUrl, { silent: true });
+        if (health.online) break;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+
       if (health.online) {
-        store.setState({ agentBaseUrl: newAgentUrl, backendMode: "agent", agentHealth: health });
-        showToast(`🎉 自有服务端已上线并自动接入 (${newAgentUrl})！`, 4000);
+        store.setState({
+          agentBaseUrl: newAgentUrl,
+          backendMode: "agent",
+          agentHealth: health,
+          activeNav: autoIgnite ? "webos" : store.getState().activeNav
+        });
+        if (autoIgnite && webosView) {
+          showToast("🚀 Stage 1 内核上线，正在自动触发 Stage 2/3 全栈点火 (Tailscale + SSHD + 装机)...", 4500);
+          webosView.resetLoaded();
+          await webosView.refreshAll({ silent: true });
+          await webosView.triggerBackendIgnition({ force: false });
+        } else {
+          showToast(`🎉 自有服务端已上线并自动接入 (${newAgentUrl})！`, 4000);
+        }
         return;
       }
 
       if (!res || !res.ok) {
-        showToast("59997 部署命令未成功返回，且暂未探测到服务端，请查看右侧终端日志", 4500);
+        showToast("59997 部署命令未成功返回，且暂未探测到服务端；请查看右侧终端或改用 Mini 命令", 4800);
       } else {
         store.setState({ agentBaseUrl: newAgentUrl, backendMode: "agent" });
         showToast(`部署脚本已执行，但浏览器暂无法直连 ${newAgentUrl}（若在 iframe 内，请直接打开该地址）`, 5000);
       }
+    });
+  }
+
+  function oneClickIgnite({ tmBaseUrl, port = 18999, token = "" } = {}) {
+    const s = store.getState();
+    if (s.agentHealth && s.agentHealth.online && webosView) {
+      store.setState({ activeNav: "webos" });
+      webosView.triggerBackendIgnition({ force: false });
+      return;
+    }
+    bootstrapViaTm({
+      tmBaseUrl: tmBaseUrl || s.tmBaseUrl,
+      port,
+      token: token !== undefined ? token : s.agentToken,
+      autoIgnite: true
     });
   }
 
@@ -701,6 +814,15 @@ async function bootstrapApp() {
   webosView = createWebOsView({
     container: paneMap.webos,
     store,
+    getSoftwareCatalog: () => softwareCatalog,
+    getAutoWatchState: () => ({ watching: Boolean(autoWatchTimer), attempts: autoWatchAttempts }),
+    onStartAutoWatch: (opts) => startAutoWatch(opts),
+    onStopAutoWatch: () => stopAutoWatch(),
+    onOneClickIgnite: (opts) => oneClickIgnite(opts),
+    onIgnitionComplete: () => {
+      refreshTailscaleStatus({ silent: true });
+      if (appsView) appsView.refreshApps();
+    },
     onAttachJob: (jobId, title) => attachJobToTerminal(jobId, title),
     onShowOutputInTerminal: (title, text) => {
       store.setState(
@@ -913,19 +1035,51 @@ async function bootstrapApp() {
   renderAll();
 
   // Initial background probe for own backend server (:18999)
+  let initialOnline = false;
   const firstHealth = await probeAgent(store.getState().agentBaseUrl, { silent: true });
-  if (!firstHealth.online && !runtime.isSelfHosted) {
+  initialOnline = Boolean(firstHealth && firstHealth.online);
+  if (!initialOnline && !runtime.isSelfHosted) {
     const altUrl = store.getState().agentBaseUrl.includes("10.0.2.2")
       ? "http://127.0.0.1:18999"
       : "http://10.0.2.2:18999";
     const altHealth = await checkAgentHealth(altUrl, store.getState().agentToken, 1600);
     if (altHealth.online) {
+      initialOnline = true;
       const patch = { agentBaseUrl: altUrl, agentHealth: altHealth };
       if (altHealth.info && altHealth.info.downloads) {
         if (!store.getState().terminalCwd) patch.terminalCwd = altHealth.info.downloads;
         if (!store.getState().fsPath) patch.fsPath = altHealth.info.downloads;
       }
       store.setState(patch);
+      await pullOrSeedServerState({ toast: false });
+      refreshTailscaleStatus({ silent: true });
+    }
+  }
+
+  if (hashPatch) {
+    showToast("🚀 已从专属链接加载多级火箭点火蓝图", 3600);
+    if (hashPatch.autoStartOnHash) {
+      if (initialOnline && webosView) {
+        const curH = store.getState().agentHealth;
+        const ignSt = curH && curH.info && curH.info.ignition && curH.info.ignition.status;
+        if (!ignSt || ignSt === "idle") {
+          webosView.triggerBackendIgnition({ force: false });
+        }
+      } else if (!initialOnline) {
+        // Probe 59997 quickly; if reachable, auto-ignite!
+        const tmCheck = executeTaskManagerSyncStart({
+          baseUrl: store.getState().tmBaseUrl,
+          shell: "ps",
+          command: "echo OK",
+          title: "自动点火探测 59997",
+          timeoutMs: 4000
+        });
+        tmCheck.promise.then((r) => {
+          if (r && r.ok) {
+            oneClickIgnite();
+          }
+        });
+      }
     }
   }
 }

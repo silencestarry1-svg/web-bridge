@@ -4,14 +4,14 @@
 
 ---
 
-## 一、v4.0.0 多级火箭架构 (Stage 0 → Stage 3)
+## 一、v4.1.0 多级火箭全自动点火架构 (Stage 0 → Stage 3)
 
 | 阶段 | 定位 | 职责与能力 |
 | --- | --- | --- |
-| **Stage 0 · 浏览器助推壳** | 单浏览器零安装入口 | 保留完整前端 UI、命令模板与 `59997` 救援通道；无需本地部署即可点火启动 Stage 1 |
-| **Stage 1 · 迷你引导器** | `server/start-server.ps1` | 纯 ASCII、零依赖；发现 Python 3、并行拉取内核文件、通过 WMI 彻底脱离 59997 进程树启动并放行防火墙 |
-| **Stage 2 · 本地 WebOS 内核** | `server/wb_server.py` + `server/webos_runtime.py` | 后端接管核心职责：同源静态托管、**三端配置自动同步** (`~/.web-bridge/workspace-state.json`)、**关网页不中断的后台任务引擎** (`/api/jobs`)、**多线程装机引擎** (`/api/deploy/run`)、实时系统监控、免 Explorer 文件管理/代码编辑器、`:18999` 自更新 (`/api/server/upgrade`) |
-| **Stage 3 · 可扩展本地运行时** | `server/plugins/*.py` + `/api/services` | 托管任意本地常驻服务（Python/Node/静态文件服）与**热插拔 Python 后端插件**（浏览器内置编辑器写插件、点热重载即生效，内置 `/api/ext/ports` 端口巡检） |
+| **Stage 0 · 固定浏览器入口** | 短链 / CDN / 专属 `#ignite=` 链接 | 打开固定网址即可点击一次「一键全自动点火」或复制 Mini 点火命令并自动等待接管；`#ignite=` 蓝图片段仅在浏览器本地解析，不经过服务器 |
+| **Stage 1 · 迷你助推器** | `server/start-server.ps1` (`-AutoIgnite`) | 纯 ASCII、零依赖；发现 Python 3、并行拉取内核文件、通过 WMI 脱离进程树启动 `:18999`，支持 `-AutoIgnite` 与 `-IgnitionProfileB64` 开机即点火 |
+| **Stage 2 · 后端自主点火内核** | `server/wb_server.py` + `server/ignition_engine.py` + `server/webos_runtime.py` | 后端持久化多级点火编排（刷新/换同源地址/切 MuMu 不中断）：**Wave 1** 同步 `wb.ps1` CLI 与防火墙 → **Wave 2 并行**自动安装配置 **Tailscale（MSI 锁防冲突 + 自动抓取网页授权链接）**、**SSHD（22 端口 + 双写公钥 + `~/.ssh/config`）**、**常用软件多线程装机与环境配置** → **Wave 3** 加载插件与全项体检；另含三端状态同步、后台任务引擎、`:18999` 自更新 |
+| **Stage 3 · 稳态可扩展 WebOS** | `server/plugins/*.py` + `/api/services` | 完全脱离外网本地同源运行；托管常驻服务 + 热插拔 Python 后端插件（内置 `sys_tools` 端口/环境与 `sandbox_doctor` `/api/ext/doctor` 沙箱全项稳态体检） |
 
 ---
 
@@ -48,9 +48,9 @@
    # 如需通过 Tailscale 远程访问，建议加令牌：
    python server/wb_server.py --host 0.0.0.0 --port 18999 --token your-secret
    ```
-2. **或在任意 Windows PowerShell 零配置一键拉取并后台启动**（无需 git、无需 59997）：
+2. **或在任意 Windows PowerShell 粘贴一次 Mini 全自动点火命令**（无需 git、无需 59997，拉起 `:18999` 后自动并行完成 Tailscale + SSHD + 常用软件 + 插件体检）：
    ```powershell
-   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;$f=Join-Path $env:TEMP 'wb-start-server.ps1';iwr 'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1' -OutFile $f -UseBasicParsing;& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Port 18999
+   [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;$f=Join-Path $env:TEMP 'wb-start-server.ps1';iwr 'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1' -OutFile $f -UseBasicParsing;& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Port 18999 -AutoIgnite
    ```
 3. **浏览器直接打开（零跨域、零拦截）**：
    - 云机 / 本机桌面：`http://127.0.0.1:18999/`

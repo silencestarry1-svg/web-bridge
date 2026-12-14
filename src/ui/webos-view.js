@@ -1,5 +1,19 @@
-import { escapeHtml, showToast } from "./dom.js";
-import { agentGet, agentPost } from "../core/transport.js";
+import { escapeHtml, copyTextSafe, showToast } from "./dom.js";
+import {
+  agentGet,
+  agentPost,
+  fetchIgnitionStatus,
+  startIgnition,
+  retryIgnition,
+  stopIgnition,
+  subscribeIgnitionStream
+} from "../core/transport.js";
+import {
+  DEFAULT_IGNITION_CONFIG,
+  buildIgnitionPayload,
+  buildPortableIgnitionUrl,
+  buildMiniIgnitionCommand
+} from "../core/ignition-profile.js";
 
 function formatUptime(sec) {
   const s = Number(sec) || 0;
@@ -9,16 +23,44 @@ function formatUptime(sec) {
   return `${h}小时 ${m}分钟`;
 }
 
+function stageBadge(status) {
+  switch (status) {
+    case "running":
+      return { cls: "badge-blue", text: "⏳ 执行中" };
+    case "done":
+      return { cls: "badge-green", text: "✅ 就绪" };
+    case "action_required":
+      return { cls: "badge-amber", text: "⚠️ 需授权" };
+    case "partial":
+      return { cls: "badge-amber", text: "🟡 部分完成" };
+    case "skipped":
+      return { cls: "", text: "⏭ 已跳过" };
+    case "cancelled":
+      return { cls: "badge-red", text: "⏹ 已中止" };
+    case "failed":
+      return { cls: "badge-red", text: "❌ 失败" };
+    default:
+      return { cls: "", text: "⚪ 待命" };
+  }
+}
+
 export function createWebOsView({
   container,
   store,
+  getSoftwareCatalog,
+  getAutoWatchState,
+  onStartAutoWatch,
+  onStopAutoWatch,
+  onOneClickIgnite,
   onAttachJob,
   onShowOutputInTerminal,
   onOpenFileInEditor,
   onSyncStateNow,
-  onUpgradeOwnServer
+  onUpgradeOwnServer,
+  onIgnitionComplete
 }) {
   let metrics = null;
+  let ignition = null;
   let jobs = [];
   let services = [];
   let plugins = [];
@@ -27,10 +69,76 @@ export function createWebOsView({
   let loadedOnce = false;
   let bgJobTitle = "";
   let bgJobCmd = "";
+  let showBlueprint = false;
+  let showIgnLog = false;
+  let embedProfileInMini = false;
+  let ignLogText = "";
+  let ignStream = null;
+  let deployPort = 18999;
+
+  function closeIgnitionStream() {
+    if (ignStream) {
+      try {
+        ignStream.close();
+      } catch (_) {}
+      ignStream = null;
+    }
+  }
+
+  function ensureIgnitionStream() {
+    const s = store.getState();
+    if (!s.agentHealth || !s.agentHealth.online) {
+      closeIgnitionStream();
+      return;
+    }
+    if (ignStream) return;
+    ignStream = subscribeIgnitionStream({
+      baseUrl: s.agentBaseUrl,
+      token: s.agentToken,
+      onSnapshot: (snap) => {
+        if (snap && snap.ok) {
+          ignition = snap;
+          ignLogText = snap.logTail || ignLogText;
+          render();
+        }
+      },
+      onStage: (evt) => {
+        if (evt && evt.snapshot) {
+          ignition = evt.snapshot;
+          render();
+        }
+      },
+      onLog: (evt) => {
+        if (!evt || !evt.text) return;
+        ignLogText += evt.text;
+        if (ignLogText.length > 60000) {
+          ignLogText = ignLogText.slice(-50000);
+        }
+        const pre = container.querySelector("#wos-ign-log-pre");
+        if (pre) {
+          pre.textContent = ignLogText;
+          pre.scrollTop = pre.scrollHeight;
+        }
+      },
+      onDone: (snap) => {
+        ignStream = null;
+        if (snap && snap.ok) {
+          ignition = snap;
+          ignLogText = snap.logTail || ignLogText;
+        }
+        refreshAll({ silent: true });
+        if (typeof onIgnitionComplete === "function") onIgnitionComplete(ignition);
+      },
+      onError: () => {
+        closeIgnitionStream();
+      }
+    });
+  }
 
   async function refreshAll({ silent = false } = {}) {
     const s = store.getState();
     if (!s.agentHealth || !s.agentHealth.online) {
+      closeIgnitionStream();
       render();
       return;
     }
@@ -39,13 +147,22 @@ export function createWebOsView({
       render();
     }
     try {
-      const [mRes, jRes, sRes, pRes] = await Promise.all([
+      const [mRes, iRes, jRes, sRes, pRes] = await Promise.all([
         agentGet(s.agentBaseUrl, s.agentToken, "/api/system/metrics").catch(() => null),
+        fetchIgnitionStatus(s.agentBaseUrl, s.agentToken).catch(() => null),
         agentGet(s.agentBaseUrl, s.agentToken, "/api/jobs").catch(() => ({ jobs: [] })),
         agentGet(s.agentBaseUrl, s.agentToken, "/api/services").catch(() => ({ services: [] })),
         agentGet(s.agentBaseUrl, s.agentToken, "/api/plugins").catch(() => ({ plugins: [] }))
       ]);
       metrics = mRes;
+      if (iRes && iRes.ok) {
+        ignition = iRes;
+        if (iRes.logTail) ignLogText = iRes.logTail;
+        if (iRes.running) {
+          showIgnLog = true;
+          ensureIgnitionStream();
+        }
+      }
       jobs = (jRes && jRes.jobs) || [];
       services = (sRes && sRes.services) || [];
       plugins = (pRes && pRes.plugins) || [];
@@ -54,6 +171,202 @@ export function createWebOsView({
     } finally {
       loading = false;
       render();
+    }
+  }
+
+  async function triggerBackendIgnition({ force = false } = {}) {
+    const s = store.getState();
+    if (!s.agentHealth || !s.agentHealth.online) {
+      if (typeof onOneClickIgnite === "function") {
+        onOneClickIgnite({ port: deployPort, token: s.agentToken, tmBaseUrl: s.tmBaseUrl });
+      }
+      return;
+    }
+    try {
+      const payload = buildIgnitionPayload(s, { force });
+      const res = await startIgnition(s.agentBaseUrl, s.agentToken, payload);
+      if (res && res.state) {
+        ignition = res.state;
+        ignLogText = res.state.logTail || "";
+      }
+      showIgnLog = true;
+      closeIgnitionStream();
+      ensureIgnitionStream();
+      showToast(res && res.alreadyRunning ? "⏳ 点火流水线已在运行，已接管实时日志" : "🚀 全自动多级点火已启动（Tailscale + SSHD + 装机并行）");
+      render();
+    } catch (err) {
+      showToast("启动点火失败: " + err.message, 3800);
+    }
+  }
+
+  function renderBlueprintHtml(state) {
+    const ic = { ...DEFAULT_IGNITION_CONFIG, ...(state.ignitionConfig || {}) };
+    const dp = state.deployProfile || {};
+    const catalog = (typeof getSoftwareCatalog === "function" ? getSoftwareCatalog() : null) || { items: [] };
+    const swItems = (catalog.items || []).filter((it) => it.id !== "tailscale" && it.id !== "openssh");
+    const selSet = new Set(state.selectedSoftwareIds || []);
+    const miniCmd = buildMiniIgnitionCommand({
+      baseRoot: state.runtime && state.runtime.baseRoot,
+      port: deployPort,
+      token: state.agentToken,
+      autoIgnite: true,
+      embedProfile: embedProfileInMini,
+      state
+    });
+
+    return `
+      <div class="ign-blueprint" id="wos-blueprint-box">
+        <div style="font-size:12px;font-weight:700;color:var(--text-primary);margin-bottom:8px">
+          ⚙️ 多级自动点火蓝图（配置一次，支持同步三端 / 编码进专属链接 / 嵌入 Mini 命令）
+        </div>
+
+        <div class="ign-toggle-grid">
+          <label class="ign-chk"><input type="checkbox" data-ic="enableKernel" ${ic.enableKernel ? "checked" : ""} /> Stage 1 · 内核 & wb CLI & 防火墙</label>
+          <label class="ign-chk"><input type="checkbox" data-ic="enableTailscale" ${ic.enableTailscale ? "checked" : ""} /> Stage 2A · Tailscale 自动安装与组网</label>
+          <label class="ign-chk"><input type="checkbox" data-ic="enableSshd" ${ic.enableSshd ? "checked" : ""} /> Stage 2B · SSHD + 双写公钥 + config</label>
+          <label class="ign-chk"><input type="checkbox" data-ic="enableSoftware" ${ic.enableSoftware ? "checked" : ""} /> Stage 2C · 常用软件并发装机</label>
+          <label class="ign-chk"><input type="checkbox" data-ic="enableWebos" ${ic.enableWebos ? "checked" : ""} /> Stage 3 · 插件热加载 & 沙箱体检</label>
+          <label class="ign-chk"><input type="checkbox" data-ic="exposeTailscaleServe" ${ic.exposeTailscaleServe ? "checked" : ""} /> 可选 · Tailscale Serve 暴露 :${deployPort}</label>
+          <label class="ign-chk"><input type="checkbox" data-ic="runSandboxCheck" ${ic.runSandboxCheck ? "checked" : ""} /> 可选 · 自动跑沙箱 Check (uninstall→install→check)</label>
+        </div>
+
+        <div style="margin-top:10px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:5px">
+            <span style="font-size:12px;font-weight:600;color:var(--text-secondary)">自动装机软件清单（已选 ${swItems.filter((x) => selSet.has(x.id)).length} 项 · 装完自动写环境配置）</span>
+            <div style="display:flex;gap:6px;align-items:center">
+              <select id="bp-sw-mode" style="height:26px;font-size:11.5px;border:1px solid var(--border-strong);border-radius:6px;padding:0 6px">
+                <option value="direct" ${state.softwareInstallMode !== "scoop" ? "selected" : ""}>直链优先 (免 Scoop)</option>
+                <option value="scoop" ${state.softwareInstallMode === "scoop" ? "selected" : ""}>Scoop 优先 (南大源)</option>
+              </select>
+              <label style="font-size:11.5px;display:flex;align-items:center;gap:4px;cursor:pointer">
+                <input type="checkbox" id="bp-sw-autolaunch" ${state.softwareAutoLaunch !== false ? "checked" : ""} /> 装完启动
+              </label>
+            </div>
+          </div>
+          <div class="ign-sw-chips">
+            ${swItems
+              .map(
+                (it) => `
+              <button type="button" class="ign-sw-chip ${selSet.has(it.id) ? "selected" : ""}" data-bp-sw="${escapeHtml(it.id)}" title="${escapeHtml(it.configHint || it.description || "")}">
+                ${selSet.has(it.id) ? "✓ " : ""}${escapeHtml(it.name)}
+              </button>
+            `
+              )
+              .join("")}
+          </div>
+        </div>
+
+        <div style="display:grid;grid-template-columns:1fr 180px;gap:8px;margin-top:10px">
+          <div class="param-field">
+            <label for="bp-ts-key">Tailscale AuthKey（可选：填好全自动静默入网；留空自动给出 1 秒点击授权链接）</label>
+            <input type="text" id="bp-ts-key" value="${escapeHtml(dp.tsAuthKey || "")}" placeholder="tskey-auth-..." spellcheck="false" />
+          </div>
+          <div class="param-field">
+            <label for="bp-ts-host">Tailscale 节点名（可选）</label>
+            <input type="text" id="bp-ts-host" value="${escapeHtml(dp.tsHostname || "")}" placeholder="sandbox-01" spellcheck="false" />
+          </div>
+        </div>
+
+        <div class="param-field" style="margin-top:8px">
+          <label for="bp-ssh-keys">SSHD 自动授权公钥（每行一条，同步写入管理员与用户 authorized_keys）</label>
+          <textarea id="bp-ssh-keys" rows="2" spellcheck="false" style="font-family:var(--font-mono);font-size:11.5px">${escapeHtml(dp.sshPubKeys || "")}</textarea>
+        </div>
+
+        <div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border-subtle)">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+            <span style="font-size:12px;font-weight:600;color:var(--text-secondary)">📦 便携 Mini 点火命令 & 专属固定链接（换新沙箱零重配）</span>
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+              <label style="font-size:11.5px;display:flex;align-items:center;gap:4px;cursor:pointer">
+                <input type="checkbox" id="bp-embed-mini" ${embedProfileInMini ? "checked" : ""} /> 嵌入自定义配置到 Mini 命令
+              </label>
+              <label style="font-size:11.5px;display:flex;align-items:center;gap:4px;cursor:pointer">
+                <input type="checkbox" data-ic="autoStartOnHash" ${ic.autoStartOnHash ? "checked" : ""} /> 打开专属链接时自动点火
+              </label>
+            </div>
+          </div>
+          <pre class="cmd-preview-code" style="max-height:76px;margin-bottom:8px">${escapeHtml(miniCmd)}</pre>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn btn-primary btn-xs" id="bp-copy-mini">📋 复制 Mini 点火命令 (${miniCmd.length} 字符)</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="bp-copy-link">🔗 复制专属点火链接 (#ignite=...)</button>
+            <span style="font-size:11px;color:var(--text-muted);align-self:center">提示：#hash 片段仅在浏览器本地解析，绝不会发送到任何公网服务器</span>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindBlueprintEvents(state) {
+    const box = container.querySelector("#wos-blueprint-box");
+    if (!box) return;
+
+    box.querySelectorAll("[data-ic]").forEach((el) => {
+      el.onchange = () => {
+        store.updateIgnitionConfig({ [el.getAttribute("data-ic")]: el.checked });
+      };
+    });
+
+    const swMode = box.querySelector("#bp-sw-mode");
+    if (swMode) {
+      swMode.onchange = () => store.setState({ softwareInstallMode: swMode.value });
+    }
+    const swAuto = box.querySelector("#bp-sw-autolaunch");
+    if (swAuto) {
+      swAuto.onchange = () => store.setState({ softwareAutoLaunch: swAuto.checked });
+    }
+
+    box.querySelectorAll("[data-bp-sw]").forEach((btn) => {
+      btn.onclick = () => store.toggleSoftwareSelected(btn.getAttribute("data-bp-sw"));
+    });
+
+    const tsKey = box.querySelector("#bp-ts-key");
+    if (tsKey) tsKey.oninput = () => store.updateDeployProfile({ tsAuthKey: tsKey.value.trim() }, false);
+
+    const tsHost = box.querySelector("#bp-ts-host");
+    if (tsHost) tsHost.oninput = () => store.updateDeployProfile({ tsHostname: tsHost.value.trim() }, false);
+
+    const sshKeys = box.querySelector("#bp-ssh-keys");
+    if (sshKeys) sshKeys.oninput = () => store.updateDeployProfile({ sshPubKeys: sshKeys.value }, false);
+
+    const embedChk = box.querySelector("#bp-embed-mini");
+    if (embedChk) {
+      embedChk.onchange = () => {
+        embedProfileInMini = embedChk.checked;
+        render();
+      };
+    }
+
+    const copyMiniBtn = box.querySelector("#bp-copy-mini");
+    if (copyMiniBtn) {
+      copyMiniBtn.onclick = async () => {
+        const cur = store.getState();
+        const cmd = buildMiniIgnitionCommand({
+          baseRoot: cur.runtime && cur.runtime.baseRoot,
+          port: deployPort,
+          token: cur.agentToken,
+          autoIgnite: true,
+          embedProfile: embedProfileInMini,
+          state: cur
+        });
+        const ok = await copyTextSafe(cmd);
+        if (ok) {
+          showToast("📋 已复制 Mini 点火命令！在沙箱 PowerShell 粘贴运行一次即可全自动部署 WebOS", 4200);
+          if (!cur.agentHealth || !cur.agentHealth.online) {
+            if (typeof onStartAutoWatch === "function") onStartAutoWatch({ port: deployPort });
+          }
+        } else {
+          showToast("复制失败，请手动选中命令复制");
+        }
+      };
+    }
+
+    const copyLinkBtn = box.querySelector("#bp-copy-link");
+    if (copyLinkBtn) {
+      copyLinkBtn.onclick = async () => {
+        const cur = store.getState();
+        const url = buildPortableIgnitionUrl(cur);
+        const ok = await copyTextSafe(url);
+        showToast(ok ? "🔗 已复制带蓝图的专属点火链接（#ignite=... 仅客户端本地解析）" : "复制失败", 4000);
+      };
     }
   }
 
@@ -96,7 +409,9 @@ export function createWebOsView({
     document.body.appendChild(backdrop);
     const close = () => backdrop.remove();
     backdrop.querySelector("#svcm-cancel").onclick = close;
-    backdrop.onclick = (e) => { if (e.target === backdrop) close(); };
+    backdrop.onclick = (e) => {
+      if (e.target === backdrop) close();
+    };
 
     backdrop.querySelector("#svcm-tpl-http").onclick = () => {
       backdrop.querySelector("#svcm-name").value = "Downloads 文件服务";
@@ -126,29 +441,115 @@ export function createWebOsView({
     };
   }
 
+  function renderOfflineLaunchpad(s) {
+    const watch = (typeof getAutoWatchState === "function" ? getAutoWatchState() : null) || { watching: false, attempts: 0 };
+    const isBusy = Boolean(s.runningTask);
+    const ic = { ...DEFAULT_IGNITION_CONFIG, ...(s.ignitionConfig || {}) };
+    const enabledList = [
+      ic.enableKernel ? "内核 + wb CLI" : null,
+      ic.enableTailscale ? "Tailscale 自动组网" : null,
+      ic.enableSshd ? "SSHD + 公钥" : null,
+      ic.enableSoftware ? `常用软件 (${(s.selectedSoftwareIds || []).filter((x) => x !== "tailscale" && x !== "openssh").length} 项)` : null,
+      ic.enableWebos ? "Stage 3 插件 & 体检" : null
+    ].filter(Boolean);
+
+    container.innerHTML = `
+      <div class="tm-layout">
+        <div class="surface-card ign-hero-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <div>
+              <h3 style="margin:0">🚀 多级火箭全自动点火发射台（Stage 0 → 稳态 WebOS）</h3>
+              <div style="font-size:12px;color:var(--text-secondary);margin-top:3px">
+                在新沙箱中只需<strong>点击一次</strong>或<strong>粘贴一次 Mini 指令</strong>，后续自动拉起本地内核并并行完成：<strong>${escapeHtml(enabledList.join(" → "))}</strong>
+              </div>
+            </div>
+            <span class="badge badge-blue">Stage 0 · 待点火</span>
+          </div>
+
+          <div class="rocket-stages" style="margin-bottom:12px">
+            <div class="rocket-stage active">
+              <strong>Stage 0 · 固定入口</strong>
+              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">当前浏览器已就绪</div>
+            </div>
+            <div class="rocket-stage standby">
+              <strong>Stage 1 · Mini 引导</strong>
+              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">59997 一键或粘贴指令拉起 :${deployPort}</div>
+            </div>
+            <div class="rocket-stage standby">
+              <strong>Stage 2 · 并行自动装配</strong>
+              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">Tailscale + SSHD + 常用软件自动就位</div>
+            </div>
+            <div class="rocket-stage standby">
+              <strong>Stage 3 · 稳态 WebOS</strong>
+              <div style="font-size:11px;color:var(--text-secondary);margin-top:3px">脱离外网同源运行 · 插件 · 后台任务</div>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+            <button type="button" class="btn btn-primary" id="wos-ign-oneclick" ${isBusy ? "disabled" : ""}>
+              ${isBusy ? "⏳ 正在发射 Stage 1 引导器..." : "🚀 一键全自动点火部署 WebOS（通过 59997）"}
+            </button>
+            <button type="button" class="btn btn-success" id="wos-ign-copy-watch">
+              📋 复制 Mini 点火命令并自动等待接管（免 59997）
+            </button>
+            <button type="button" class="btn btn-ghost btn-sm" id="wos-goto-tm-raw">🔧 59997 高级救援</button>
+          </div>
+
+          ${
+            watch.watching
+              ? `<div class="ign-watch-bar">
+                   <span>📡 <strong>自动接管监听中</strong>（第 ${watch.attempts} 次探测 127.0.0.1:${deployPort} / 10.0.2.2:${deployPort}）— 在沙箱 PowerShell 粘贴运行刚才复制的 Mini 命令，启动后页面将自动接入并直播进度！</span>
+                   <button type="button" class="btn btn-ghost btn-xs" id="wos-stop-watch">停止监听</button>
+                 </div>`
+              : ""
+          }
+
+          ${renderBlueprintHtml(s)}
+        </div>
+      </div>
+    `;
+
+    container.querySelector("#wos-ign-oneclick").onclick = () => {
+      if (typeof onOneClickIgnite === "function") {
+        onOneClickIgnite({ port: deployPort, token: s.agentToken, tmBaseUrl: s.tmBaseUrl });
+      }
+    };
+
+    container.querySelector("#wos-ign-copy-watch").onclick = async () => {
+      const cur = store.getState();
+      const cmd = buildMiniIgnitionCommand({
+        baseRoot: cur.runtime && cur.runtime.baseRoot,
+        port: deployPort,
+        token: cur.agentToken,
+        autoIgnite: true,
+        embedProfile: embedProfileInMini,
+        state: cur
+      });
+      const ok = await copyTextSafe(cmd);
+      if (ok) {
+        showToast("📋 Mini 点火命令已复制！正在自动等待本机 :18999 上线接管...", 4200);
+      } else {
+        showToast("自动复制受限，请直接复制下方框内命令；已开启自动等待接管", 4200);
+      }
+      if (typeof onStartAutoWatch === "function") onStartAutoWatch({ port: deployPort });
+    };
+
+    const stopWatchBtn = container.querySelector("#wos-stop-watch");
+    if (stopWatchBtn) {
+      stopWatchBtn.onclick = () => onStopAutoWatch && onStopAutoWatch();
+    }
+    container.querySelector("#wos-goto-tm-raw").onclick = () => store.setState({ activeNav: "tm" });
+
+    bindBlueprintEvents(s);
+  }
+
   function render() {
     const s = store.getState();
     const online = Boolean(s.agentHealth && s.agentHealth.online);
 
     if (!online) {
-      container.innerHTML = `
-        <div class="tm-layout">
-          <div class="surface-card">
-            <h3>🚀 WebOS 多级火箭控制台（当前处于 Stage 0：浏览器助推外壳）</h3>
-            <p style="color:var(--text-secondary)">
-              当前仅在浏览器运行，尚未接入本地 WebOS 内核。点击下方按钮发射 Stage 1 引导器，自动拉起本地 <strong>Stage 2 WebOS 内核 (:18999)</strong> 后，即可解锁：
-            </p>
-            <ul style="font-size:12.5px;color:var(--text-secondary);margin:8px 0 14px 18px;padding:0;line-height:1.8">
-              <li><strong>三端状态自动同步</strong>（PC / MuMu / Tailscale 手机共享装机表、账户/Key 与自定义模板）</li>
-              <li><strong>后端持久化后台任务引擎</strong>（关网页、刷新、切设备不断线，随时重连查看实时日志）</li>
-              <li><strong>宿主机实时资源监控</strong>（内存 / 磁盘 / 运行时长 / 端口扫描）</li>
-              <li><strong>Stage 3 热插拔后端插件 & 常驻服务托管</strong>（浏览器内写 Python 插件，热重载即生效）</li>
-            </ul>
-            <button type="button" class="btn btn-primary" id="wos-goto-boot">🚀 发射 Stage 1 · 一键部署本地 WebOS 内核</button>
-          </div>
-        </div>
-      `;
-      container.querySelector("#wos-goto-boot").onclick = () => store.setState({ activeNav: "tm" });
+      closeIgnitionStream();
+      renderOfflineLaunchpad(s);
       return;
     }
 
@@ -160,22 +561,156 @@ export function createWebOsView({
     const stages = (metrics && metrics.rocketStages) || [
       { stage: 0, name: "浏览器助推壳", status: "ready", detail: "单浏览器入口" },
       { stage: 1, name: "迷你引导器", status: "ready", detail: "WMI 脱离拉起" },
-      { stage: 2, name: "本地 WebOS 内核", status: "active", detail: `v${(s.agentHealth.info && s.agentHealth.info.version) || "4.0"}` },
+      { stage: 2, name: "本地 WebOS 内核", status: "active", detail: `v${(s.agentHealth.info && s.agentHealth.info.version) || "4.1"}` },
       { stage: 3, name: "可扩展运行时", status: "standby", detail: "插件与托管服务" }
     ];
     const mem = (metrics && metrics.memory) || { usedGb: 0, totalGb: 0, percent: 0 };
     const drives = (metrics && metrics.drives) || [];
     const counts = (metrics && metrics.counts) || { jobsRunning: 0, servicesRunning: 0, pluginsLoaded: 0 };
 
+    const ign = ignition || {
+      status: "idle",
+      running: false,
+      progressPct: 0,
+      durationMs: 0,
+      stages: [
+        { id: "kernel", title: "Stage 1 · 内核与 CLI 就绪", status: "pending", detail: "待命", durationMs: 0, meta: {} },
+        { id: "tailscale", title: "Stage 2A · Tailscale 组网", status: "pending", detail: "待命", durationMs: 0, meta: {} },
+        { id: "sshd", title: "Stage 2B · SSHD 与公钥授权", status: "pending", detail: "待命", durationMs: 0, meta: {} },
+        { id: "software", title: "Stage 2C · 常用软件并发装机", status: "pending", detail: "待命", durationMs: 0, meta: {} },
+        { id: "webos", title: "Stage 3 · 扩展插件与稳态体检", status: "pending", detail: "待命", durationMs: 0, meta: {} }
+      ],
+      summary: {}
+    };
+    const ignBadge = stageBadge(ign.status === "idle" ? "pending" : ign.status);
+    const hasRetryable = (ign.stages || []).some((st) => ["failed", "action_required", "partial", "cancelled"].includes(st.status));
+    const sum = ign.summary || {};
+    const listenPort = (metrics && metrics.listenPort) || deployPort;
+    const pcUrl = sum.pcUrl || `http://127.0.0.1:${listenPort}/`;
+    const mumuUrl = sum.mumuUrl || `http://10.0.2.2:${listenPort}/`;
+
     container.innerHTML = `
       <div class="tm-layout">
-        <!-- Rocket Stages Card -->
+        ${
+          !(s.runtime && s.runtime.isSelfHosted)
+            ? `<div class="ign-handoff-banner">
+                 <div>
+                   <strong>🏠 本地 WebOS 内核 (:${listenPort}) 已在线！</strong>
+                   <span style="margin-left:6px">建议切换至本地同源地址运行，彻底脱离外网 CDN/短链，断网也能稳态使用。</span>
+                 </div>
+                 <div style="display:flex;gap:6px;flex-wrap:wrap">
+                   <a class="btn btn-success btn-xs" href="${escapeHtml(pcUrl)}">💻 切至本地 ${escapeHtml(pcUrl)}</a>
+                   <a class="btn btn-primary btn-xs" href="${escapeHtml(mumuUrl)}" target="_blank" rel="noopener">📱 MuMu ${escapeHtml(mumuUrl)}</a>
+                 </div>
+               </div>`
+            : ""
+        }
+
+        <!-- Auto-Ignition Pipeline Card (Hero) -->
+        <div class="surface-card ign-hero-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <h3 style="margin:0">🔥 多级火箭全自动点火流水线</h3>
+                <span class="badge ${ignBadge.cls}">${ign.status === "idle" ? "⚪ 待点火" : ignBadge.text}</span>
+                ${ign.durationMs ? `<span style="font-size:11.5px;color:var(--text-muted);font-family:var(--font-mono)">${(ign.durationMs / 1000).toFixed(1)}s · ${ign.progressPct || 0}%</span>` : ""}
+              </div>
+              <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
+                后端自主编排执行（刷新页面 / 切换同源地址 / 换 MuMu 或 Tailscale 不中断），自动完成 Tailscale、SSHD、常用软件与插件加载
+              </div>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              ${
+                ign.running
+                  ? `<button type="button" class="btn btn-danger btn-xs" id="wos-ign-stop">⏹ 中止点火</button>`
+                  : `<button type="button" class="btn btn-primary btn-xs" id="wos-ign-start">🚀 一键全自动点火</button>`
+              }
+              ${
+                !ign.running && hasRetryable
+                  ? `<button type="button" class="btn btn-secondary btn-xs" id="wos-ign-retry-all">🔄 仅重试未完成项</button>`
+                  : ""
+              }
+              <button type="button" class="btn btn-secondary btn-xs" id="wos-run-doctor">🩺 沙箱体检</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="wos-toggle-bp">${showBlueprint ? "▲ 收起蓝图" : "⚙️ 点火蓝图 & Mini 命令"}</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="wos-toggle-ign-log">${showIgnLog ? "▲ 隐藏日志" : "📜 实时日志"}</button>
+            </div>
+          </div>
+
+          <div class="metric-bar" style="height:8px;margin-bottom:10px">
+            <div class="metric-fill" style="width:${ign.running ? Math.max(8, ign.progressPct || 0) : ign.progressPct || 0}%;background:${
+              ign.status === "failed" ? "#ef4444" : ign.status === "done" ? "#10b981" : ign.status === "action_required" || ign.status === "partial" ? "#f59e0b" : "#2563eb"
+            }"></div>
+          </div>
+
+          <!-- 5 Stage Pipeline Cards -->
+          <div class="ign-stage-grid">
+            ${(ign.stages || [])
+              .map((st) => {
+                const b = stageBadge(st.status);
+                const meta = st.meta || {};
+                return `
+                <div class="ign-stage-card st-${escapeHtml(st.status)}">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:4px">
+                    <strong style="font-size:12px">${escapeHtml(st.title)}</strong>
+                    <span class="badge ${b.cls}">${b.text}</span>
+                  </div>
+                  <div style="font-size:11.5px;color:var(--text-secondary);margin-top:4px;line-height:1.45">${escapeHtml(st.detail || "待命")}</div>
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;margin-top:6px;flex-wrap:wrap">
+                    <span style="font-size:10.5px;color:var(--text-muted);font-family:var(--font-mono)">${st.durationMs ? `${(st.durationMs / 1000).toFixed(1)}s` : ""}</span>
+                    <div style="display:flex;gap:4px;flex-wrap:wrap">
+                      ${
+                        meta.authUrl
+                          ? `<a class="btn btn-primary btn-xs" href="${escapeHtml(meta.authUrl)}" target="_blank" rel="noopener">🔗 网页授权</a>`
+                          : ""
+                      }
+                      ${
+                        !ign.running
+                          ? `<button type="button" class="btn btn-ghost btn-xs" data-ign-retry-stage="${escapeHtml(st.id)}" title="单独运行/重试此阶段">↻</button>`
+                          : ""
+                      }
+                    </div>
+                  </div>
+                </div>
+              `;
+              })
+              .join("")}
+          </div>
+
+          ${
+            sum.pcUrl || sum.tsUrl || sum.authUrl || sum.doctorScore
+              ? `<div class="ign-summary-strip">
+                   <a class="btn btn-ghost btn-xs" href="${escapeHtml(pcUrl)}" target="_blank" rel="noopener">💻 本机 ${escapeHtml(pcUrl)}</a>
+                   <button type="button" class="btn btn-ghost btn-xs" data-copy-val="${escapeHtml(mumuUrl)}">📱 复制 MuMu 地址</button>
+                   ${sum.tsUrl ? `<button type="button" class="btn btn-success btn-xs" data-copy-val="${escapeHtml(sum.tsUrl)}">🌐 Tailscale ${escapeHtml(sum.tsUrl)}</button>` : ""}
+                   ${sum.sshCmd ? `<button type="button" class="btn btn-secondary btn-xs" data-copy-val="${escapeHtml(sum.sshCmd)}">🔐 复制 ${escapeHtml(sum.sshCmd)}</button>` : ""}
+                   ${sum.authUrl ? `<a class="btn btn-primary btn-xs" href="${escapeHtml(sum.authUrl)}" target="_blank" rel="noopener">🔗 完成 Tailscale 登录授权</a>` : ""}
+                   ${sum.doctorScore ? `<span class="badge badge-green">🩺 体检 ${escapeHtml(sum.doctorScore)}</span>` : ""}
+                 </div>`
+              : ""
+          }
+
+          ${showBlueprint ? renderBlueprintHtml(s) : ""}
+
+          ${
+            showIgnLog
+              ? `<div style="margin-top:10px">
+                   <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
+                     <span style="font-size:11.5px;font-weight:600;color:var(--text-secondary)">📜 后端点火实时日志（自动持久化至 ~/.web-bridge/ignition.log）</span>
+                     <button type="button" class="btn btn-ghost btn-xs" id="wos-ign-log-to-term">📟 发到右侧终端</button>
+                   </div>
+                   <pre id="wos-ign-log-pre" class="ign-log-pre">${escapeHtml(ignLogText || "(等待点火输出...)")}</pre>
+                 </div>`
+              : ""
+          }
+        </div>
+
+        <!-- Rocket Stages + Host Telemetry Card -->
         <div class="surface-card" style="border-color:#93c5fd">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px">
             <div>
-              <h3 style="margin:0">🚀 WebOS 多级火箭控制台 · ${(metrics && escapeHtml(metrics.hostname)) || "Local Host"}</h3>
+              <h3 style="margin:0">🖥️ 本地 WebOS 内核遥测 · ${(metrics && escapeHtml(metrics.hostname)) || "Local Host"}</h3>
               <div style="font-size:12px;color:var(--text-muted);margin-top:2px">
-                内核 v${escapeHtml((metrics && metrics.serverVersion) || (s.agentHealth.info && s.agentHealth.info.version) || "4.0")}
+                内核 v${escapeHtml((metrics && metrics.serverVersion) || (s.agentHealth.info && s.agentHealth.info.version) || "4.1")}
                 · ${escapeHtml((metrics && metrics.os) || "Windows")}
                 · ${escapeHtml((metrics && metrics.cpuCount) || "-")} 核
                 · 已运行 ${escapeHtml(formatUptime(metrics && metrics.uptimeSec))}
@@ -204,7 +739,6 @@ export function createWebOsView({
               .join("")}
           </div>
 
-          <!-- Resource Telemetry Strip -->
           <div class="metrics-grid" style="margin-top:10px">
             <div class="metric-box">
               <div style="display:flex;justify-content:space-between;font-size:12px">
@@ -245,7 +779,7 @@ export function createWebOsView({
           </div>
           ${
             jobs.length === 0
-              ? `<div style="font-size:12px;color:var(--text-muted);padding:10px;background:var(--bg-subtle);border-radius:6px">暂无后台任务。提交长耗时脚本或构建任务后，即使关闭浏览器或切换到 MuMu/手机，也可随时点击「👁 接入实时日志」继续观看！</div>`
+              ? `<div style="font-size:12px;color:var(--text-muted);padding:10px;background:var(--bg-subtle);border-radius:6px">暂无后台任务。提交长耗时脚本或构建任务后，即使关闭浏览器或切换到 MuMu/手机，也可随时点击「👁 日志」继续观看！</div>`
               : `<table class="fs-table">
                    <thead><tr><th>状态</th><th>任务名</th><th style="width:76px">耗时</th><th style="width:140px;text-align:right">操作</th></tr></thead>
                    <tbody>
@@ -356,7 +890,105 @@ export function createWebOsView({
       </div>
     `;
 
-    // Bind events
+    // Bind Ignition Pipeline events
+    const startBtn = container.querySelector("#wos-ign-start");
+    if (startBtn) startBtn.onclick = () => triggerBackendIgnition({ force: false });
+
+    const stopBtn = container.querySelector("#wos-ign-stop");
+    if (stopBtn) {
+      stopBtn.onclick = async () => {
+        try {
+          const res = await stopIgnition(s.agentBaseUrl, s.agentToken);
+          if (res && res.state) ignition = res.state;
+          showToast("⏹ 已发送点火中止指令");
+          render();
+        } catch (err) {
+          showToast("中止失败: " + err.message);
+        }
+      };
+    }
+
+    const retryAllBtn = container.querySelector("#wos-ign-retry-all");
+    if (retryAllBtn) {
+      retryAllBtn.onclick = async () => {
+        try {
+          const res = await retryIgnition(s.agentBaseUrl, s.agentToken, "");
+          if (res && res.state) ignition = res.state;
+          showIgnLog = true;
+          closeIgnitionStream();
+          ensureIgnitionStream();
+          showToast("🔄 正在仅重试未完成阶段...");
+          render();
+        } catch (err) {
+          showToast("重试失败: " + err.message);
+        }
+      };
+    }
+
+    container.querySelectorAll("[data-ign-retry-stage]").forEach((btn) => {
+      btn.onclick = async () => {
+        const sid = btn.getAttribute("data-ign-retry-stage");
+        try {
+          const res = await retryIgnition(s.agentBaseUrl, s.agentToken, sid);
+          if (res && res.state) ignition = res.state;
+          showIgnLog = true;
+          closeIgnitionStream();
+          ensureIgnitionStream();
+          showToast(`🔄 正在运行阶段: ${sid}`);
+          render();
+        } catch (err) {
+          showToast("重试阶段失败: " + err.message);
+        }
+      };
+    });
+
+    container.querySelector("#wos-run-doctor").onclick = async () => {
+      try {
+        const data = await agentGet(s.agentBaseUrl, s.agentToken, "/api/ext/doctor");
+        if (onShowOutputInTerminal) {
+          onShowOutputInTerminal(`沙箱稳态体检 (${data.score || "-"})`, data.text || JSON.stringify(data, null, 2));
+        }
+        showToast(`🩺 沙箱体检完成：${data.score || "OK"}`);
+      } catch (err) {
+        showToast("体检失败: " + err.message, 3200);
+      }
+    };
+
+    container.querySelector("#wos-toggle-bp").onclick = () => {
+      showBlueprint = !showBlueprint;
+      render();
+    };
+    container.querySelector("#wos-toggle-ign-log").onclick = () => {
+      showIgnLog = !showIgnLog;
+      render();
+      const pre = container.querySelector("#wos-ign-log-pre");
+      if (pre) pre.scrollTop = pre.scrollHeight;
+    };
+
+    const logToTerm = container.querySelector("#wos-ign-log-to-term");
+    if (logToTerm) {
+      logToTerm.onclick = () => {
+        if (onShowOutputInTerminal) {
+          onShowOutputInTerminal("多级火箭点火日志", ignLogText || "(暂无日志)");
+        }
+      };
+    }
+
+    container.querySelectorAll("[data-copy-val]").forEach((btn) => {
+      btn.onclick = async () => {
+        const val = btn.getAttribute("data-copy-val");
+        const ok = await copyTextSafe(val);
+        showToast(ok ? `已复制 ${val}` : "复制失败");
+      };
+    });
+
+    if (showBlueprint) bindBlueprintEvents(s);
+
+    // Scroll live ignition log to bottom if visible
+    const logPre = container.querySelector("#wos-ign-log-pre");
+    if (logPre) logPre.scrollTop = logPre.scrollHeight;
+
+    // Bind Telemetry, Jobs, Services, Plugins events
     container.querySelector("#wos-refresh").onclick = () => refreshAll();
     container.querySelector("#wos-sync-state").onclick = () => onSyncStateNow && onSyncStateNow();
     container.querySelector("#wos-self-upgrade").onclick = () => onUpgradeOwnServer && onUpgradeOwnServer();
@@ -364,8 +996,12 @@ export function createWebOsView({
 
     const jtInput = container.querySelector("#wos-job-title");
     const jcInput = container.querySelector("#wos-job-cmd");
-    jtInput.addEventListener("input", () => { bgJobTitle = jtInput.value; });
-    jcInput.addEventListener("input", () => { bgJobCmd = jcInput.value; });
+    jtInput.addEventListener("input", () => {
+      bgJobTitle = jtInput.value;
+    });
+    jcInput.addEventListener("input", () => {
+      bgJobCmd = jcInput.value;
+    });
 
     const submitBgJob = async () => {
       const cmd = jcInput.value.trim();
@@ -473,7 +1109,7 @@ export function createWebOsView({
         try {
           const data = m === "POST" ? await agentPost(s.agentBaseUrl, s.agentToken, p, {}) : await agentGet(s.agentBaseUrl, s.agentToken, p);
           if (onShowOutputInTerminal) {
-            onShowOutputInTerminal(`插件 · ${lbl}`, JSON.stringify(data, null, 2));
+            onShowOutputInTerminal(`插件 · ${lbl}`, data && data.text ? data.text : JSON.stringify(data, null, 2));
           }
         } catch (err) {
           showToast("插件执行失败: " + err.message, 3200);
@@ -482,5 +1118,13 @@ export function createWebOsView({
     });
   }
 
-  return { render, refreshAll, resetLoaded: () => { loadedOnce = false; } };
+  return {
+    render,
+    refreshAll,
+    triggerBackendIgnition,
+    resetLoaded: () => {
+      loadedOnce = false;
+      closeIgnitionStream();
+    }
+  };
 }

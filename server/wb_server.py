@@ -41,8 +41,9 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "4.0.1"
+SERVER_VERSION = "4.1.0"
 STARTED_AT = time.time()
+LISTEN_PORT = 18999
 
 # Active running processes/tasks keyed by task_id -> {proc, cancel, procs, cwd, started_at}
 ACTIVE_TASKS = {}
@@ -58,11 +59,305 @@ STATE_STORE = None
 JOB_MANAGER = None
 SERVICE_MANAGER = None
 PLUGIN_MANAGER = None
+IGNITION_MANAGER = None
 WEBOS_RUNTIME_MOD = None
 
 
+def build_plugin_ctx(port: int = None) -> dict:
+    p = int(port or LISTEN_PORT)
+    return {
+        "home": str(get_sandbox_user_home()),
+        "staticRoot": str(STATIC_ROOT),
+        "port": p,
+        "listenPort": p,
+        "serverVersion": SERVER_VERSION,
+        "getTailscaleStatus": lambda: get_tailscale_status(p),
+        "scanKnownApps": scan_known_apps,
+    }
+
+
+def deploy_software_items(
+    items: list,
+    profile: dict,
+    mode: str = "direct",
+    mirror: str = "https://ghfast.top/",
+    concurrency: int = 4,
+    auto_launch: bool = True,
+    log_cb=None,
+    cancel_ev: threading.Event = None,
+    child_procs: list = None,
+    child_lock: threading.Lock = None,
+    listen_port: int = None,
+) -> list:
+    """Reusable multi-threaded software installer + auto-configurer shared by /api/deploy/run and Ignition."""
+    mode = str(mode or "direct").lower()
+    concurrency = max(1, min(8, int(concurrency or 4)))
+    cancel_ev = cancel_ev or threading.Event()
+    child_procs = child_procs if child_procs is not None else []
+    child_lock = child_lock or threading.Lock()
+    port = int(listen_port or LISTEN_PORT)
+    prelude_path = STATIC_ROOT / "templates" / "prelude.ps1"
+    wb_url = f"http://127.0.0.1:{port}/scripts/wb.ps1"
+    profile_with_wb = {**(profile or {}), "wbUrl": wb_url}
+
+    def log(tag: str, msg: str):
+        if callable(log_cb):
+            log_cb(tag, msg)
+
+    def run_ps_with_prelude(ps_body: str, tag: str, timeout_sec: int = 600):
+        if cancel_ev.is_set():
+            raise RuntimeError("cancelled")
+        prelude_load = (
+            f". '{str(prelude_path).replace(chr(39), chr(39)*2)}'\r\n"
+            if prelude_path.is_file()
+            else ""
+        )
+        args, tmp_file = build_shell_command(prelude_load + ps_body, "ps")
+        try:
+            proc = subprocess.Popen(
+                args,
+                cwd=str(get_sandbox_user_home()),
+                env=get_process_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                bufsize=0,
+            )
+            with child_lock:
+                child_procs.append(proc)
+            out_lines = []
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                decoded = decode_console_line(line).rstrip("\r\n")
+                if decoded.strip():
+                    out_lines.append(decoded)
+                    log(tag, decoded)
+            rc = proc.wait(timeout=timeout_sec)
+            if rc != 0:
+                raise RuntimeError(f"PowerShell exit={rc}")
+            return "\n".join(out_lines)
+        finally:
+            try:
+                os.remove(tmp_file)
+            except OSError:
+                pass
+
+    def run_item_post_config(item: dict, installed_path: str, tag: str):
+        item_id = str(item.get("id") or "")
+        custom_script = str(item.get("postScript") or "")
+        prof_b64 = base64.b64encode(json.dumps(profile_with_wb, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        cs_b64 = base64.b64encode(custom_script.encode("utf-8")).decode("ascii")
+        ps_code = (
+            f"$prof = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{prof_b64}')) | ConvertFrom-Json)\n"
+            f"$cs = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cs_b64}'))\n"
+            f"Apply-SoftwarePostConfig -Id '{item_id.replace(chr(39), chr(39)*2)}' -Profile $prof "
+            f"-InstalledPath '{installed_path.replace(chr(39), chr(39)*2)}' -CustomScript $cs -AutoLaunch:$false\n"
+        )
+        run_ps_with_prelude(ps_code, tag, timeout_sec=600)
+
+    def maybe_launch_item(item: dict, installed_path: str, tag: str):
+        should_launch = item.get("autoLaunch")
+        if should_launch is None:
+            should_launch = auto_launch
+        if not should_launch:
+            return
+        exe = str(item.get("launchExe") or "").strip() or installed_path or resolve_known_app_path(item.get("id"))
+        if not exe:
+            return
+        try:
+            res = launch_program(exe, args=item.get("launchArgs") or "")
+            log(tag, f"🚀 已启动: {exe}" + (f" (PID {res['pid']})" if res.get("pid") else ""))
+        except Exception as exc:
+            log(tag, f"⚠️ 自动启动跳过: {exc}")
+
+    def worker_direct(item: dict):
+        name = str(item.get("name") or item.get("id") or "app")
+        item_id = str(item.get("id") or "")
+        dir_spec = item.get("direct") or {}
+        dl_dir = get_downloads_dir()
+        home = get_sandbox_user_home()
+
+        if cancel_ev.is_set():
+            return (name, False, "已中止")
+
+        existing = resolve_known_app_path(item_id)
+        installed_path = existing
+        if existing:
+            log(name, f"已检测到安装路径: {existing}，跳过重复下载安装")
+        else:
+            dest_file = str(dir_spec.get("destFile") or f"{item_id}-setup.bin")
+            dl_path = dl_dir / dest_file
+            exp_type = str(dir_spec.get("type") or "ANY").upper()
+            min_bytes = int(dir_spec.get("minBytes") or 102400)
+            urls = expand_github_mirrors(str(dir_spec.get("url") or ""), mirror)
+            download_file_robust(urls, dl_path, expected_type=exp_type, min_bytes=min_bytes, log_cb=lambda m: log(name, m))
+
+            if cancel_ev.is_set():
+                return (name, False, "已中止")
+
+            if exp_type == "ZIP":
+                ex_rel = str(dir_spec.get("extractDir") or f"Tools\\{item_id}")
+                ex_dir = home / ex_rel
+                ex_dir.mkdir(parents=True, exist_ok=True)
+                log(name, f"正在解压至 {ex_dir} ...")
+                with zipfile.ZipFile(str(dl_path), "r") as zf:
+                    zf.extractall(str(ex_dir))
+                exes = list(ex_dir.rglob("*.exe"))
+                installed_path = str(exes[0]) if exes else str(ex_dir)
+                log(name, f"✅ 解压完成: {installed_path}")
+            elif exp_type == "MSI":
+                s_args = str(dir_spec.get("silentArgs") or "/qn /norestart").split()
+                log(name, "等待 Windows Installer 锁并静默安装 MSI ...")
+                with MSI_INSTALL_LOCK:
+                    if cancel_ev.is_set():
+                        return (name, False, "已中止")
+                    rc = subprocess.call(["msiexec.exe", "/i", str(dl_path)] + s_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if rc not in (0, 3010):
+                    raise RuntimeError(f"msiexec exit={rc}")
+                installed_path = resolve_known_app_path(item_id)
+                log(name, f"✅ MSI 安装完成 ({installed_path or 'OK'})")
+            else:
+                s_args_str = str(dir_spec.get("silentArgs") or "").strip()
+                if s_args_str:
+                    log(name, f"正在静默安装: {dl_path.name} {s_args_str}")
+                    proc = subprocess.Popen([str(dl_path)] + s_args_str.split(), cwd=str(dl_dir))
+                    with child_lock:
+                        child_procs.append(proc)
+                    rc = proc.wait(timeout=420)
+                    if rc != 0:
+                        raise RuntimeError(f"installer exit={rc}")
+                    installed_path = resolve_known_app_path(item_id)
+                    log(name, f"✅ 安装完成 ({installed_path or 'OK'})")
+                else:
+                    launch_program(str(dl_path))
+                    installed_path = resolve_known_app_path(item_id) or str(dl_path)
+                    log(name, f"✅ 已拉起安装向导: {dl_path.name}")
+
+        run_item_post_config(item, installed_path or "", name)
+        maybe_launch_item(item, installed_path or "", name)
+        return (name, True, "OK")
+
+    def worker_scoop_batch(scoop_items: list):
+        names = [str(it.get("name") or it.get("id")) for it in scoop_items]
+        log("Scoop", f"并行线程启动：准备安装 {len(scoop_items)} 个 Scoop 软件 ({', '.join(names)})")
+        buckets = ["main"]
+        pkgs = ["7zip", "dark"]
+        for it in scoop_items:
+            sc = it.get("scoop") or {}
+            b = str(sc.get("bucket") or "main")
+            p = str(sc.get("pkg") or "")
+            if b not in buckets:
+                buckets.append(b)
+            full_p = f"{b}/{p}" if b else p
+            if full_p and full_p not in pkgs:
+                pkgs.append(full_p)
+            if it.get("id") == "ghidra":
+                if "java" not in buckets:
+                    buckets.append("java")
+                if "java/temurin25-jdk" not in pkgs:
+                    pkgs.append("java/temurin25-jdk")
+        b_arr = ",".join("'" + b.replace("'", "''") + "'" for b in buckets)
+        p_arr = ",".join("'" + p.replace("'", "''") + "'" for p in pkgs)
+        m_esc = mirror.replace("'", "''")
+        ps_code = (
+            f"$s = Ensure-ScoopBucketsReady -BucketNames @({b_arr}) -PreferredMirror '{m_esc}'\n"
+            f"$ErrorActionPreference = 'Continue'\n"
+            f"& $s install --no-update-scoop @({p_arr}) 2>&1 | Out-String | Write-Output\n"
+        )
+        run_ps_with_prelude(ps_code, "Scoop", timeout_sec=900)
+        results = []
+        for it in scoop_items:
+            n = str(it.get("name") or it.get("id"))
+            try:
+                ip = resolve_known_app_path(it.get("id"))
+                run_item_post_config(it, ip, n)
+                maybe_launch_item(it, ip, n)
+                results.append((n, True, "OK"))
+            except Exception as exc:
+                log(n, f"❌ 配置失败: {exc}")
+                results.append((n, False, str(exc)))
+        return results
+
+    def worker_service(item: dict):
+        name = str(item.get("name") or item.get("id"))
+        log(name, "正在配置系统服务与环境...")
+        run_item_post_config(item, "", name)
+        return (name, True, "OK")
+
+    outcomes = []
+    # 1. Global user envVars
+    env_raw = str((profile or {}).get("envVars") or "").strip()
+    if env_raw:
+        env_lines = []
+        for line in env_raw.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k:
+                os.environ[k] = v
+                env_lines.append(
+                    f"[Environment]::SetEnvironmentVariable('{k.replace(chr(39), chr(39)*2)}',"
+                    f"'{v.replace(chr(39), chr(39)*2)}','User'); Write-Output 'env {k}={v}'"
+                )
+        if env_lines:
+            run_ps_with_prelude("\n".join(env_lines), "Env", timeout_sec=30)
+
+    # 2. Partition items
+    direct_items, scoop_items, service_items = [], [], []
+    for it in items:
+        iid = str(it.get("id") or "")
+        if iid == "openssh":
+            service_items.append(it)
+            continue
+        has_d = bool(it.get("direct") and it["direct"].get("url"))
+        has_s = bool(it.get("scoop") and it["scoop"].get("pkg"))
+        if mode == "scoop":
+            if has_s:
+                scoop_items.append(it)
+            elif has_d:
+                direct_items.append(it)
+        else:
+            if has_d:
+                direct_items.append(it)
+            elif has_s:
+                scoop_items.append(it)
+
+    # 3. Execute Direct items, Scoop batch, and Services IN PARALLEL
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        futs = []
+        for it in direct_items:
+            futs.append(("single", it.get("name") or it.get("id"), pool.submit(worker_direct, it)))
+        if scoop_items:
+            futs.append(("batch", "Scoop", pool.submit(worker_scoop_batch, scoop_items)))
+        for it in service_items:
+            futs.append(("single", it.get("name") or it.get("id"), pool.submit(worker_service, it)))
+
+        for kind, label, fut in futs:
+            try:
+                res = fut.result()
+                if kind == "batch":
+                    outcomes.extend(res)
+                else:
+                    outcomes.append(res)
+            except Exception as exc:
+                log(str(label), f"❌ 失败: {exc}")
+                outcomes.append((str(label), False, str(exc)))
+
+    # 4. Global post-deploy script
+    post_script = str((profile or {}).get("postScript") or "").strip()
+    if post_script and not cancel_ev.is_set():
+        log("PostScript", "执行全局收尾脚本...")
+        run_ps_with_prelude(post_script, "PostScript", timeout_sec=300)
+
+    return outcomes
+
+
 def init_webos_runtime():
-    global STATE_STORE, JOB_MANAGER, SERVICE_MANAGER, PLUGIN_MANAGER, WEBOS_RUNTIME_MOD
+    global STATE_STORE, JOB_MANAGER, SERVICE_MANAGER, PLUGIN_MANAGER, IGNITION_MANAGER, WEBOS_RUNTIME_MOD
     srv_dir = str(Path(__file__).resolve().parent)
     if srv_dir not in sys.path:
         sys.path.insert(0, srv_dir)
@@ -74,6 +369,35 @@ def init_webos_runtime():
         JOB_MANAGER = wr.PersistentJobManager(data_dir)
         SERVICE_MANAGER = wr.ManagedServiceManager(data_dir, get_process_env)
         PLUGIN_MANAGER = wr.PluginManager(STATIC_ROOT / "server" / "plugins", data_dir / "plugins")
+        try:
+            import ignition_engine as ie
+            IGNITION_MANAGER = ie.IgnitionOrchestrator(
+                data_dir=data_dir,
+                static_root=STATIC_ROOT,
+                hooks={
+                    "state_store": STATE_STORE,
+                    "plugin_manager": PLUGIN_MANAGER,
+                    "service_manager": SERVICE_MANAGER,
+                    "msi_lock": MSI_INSTALL_LOCK,
+                    "build_shell_command": build_shell_command,
+                    "get_process_env": get_process_env,
+                    "get_sandbox_user_home": get_sandbox_user_home,
+                    "get_downloads_dir": get_downloads_dir,
+                    "decode_console_line": decode_console_line,
+                    "get_listen_port": lambda: LISTEN_PORT,
+                    "open_firewall_port": open_firewall_port,
+                    "get_tailscale_status": lambda: get_tailscale_status(LISTEN_PORT),
+                    "download_file_robust": download_file_robust,
+                    "scan_known_apps": scan_known_apps,
+                    "deploy_software_items": deploy_software_items,
+                    "get_plugin_ctx": lambda: build_plugin_ctx(LISTEN_PORT),
+                },
+            )
+        except Exception as exc:
+            try:
+                sys.stderr.write(f"[wb-server] ignition_engine unavailable: {exc}\n")
+            except Exception:
+                pass
     except Exception as exc:
         try:
             sys.stderr.write(f"[wb-server] webos_runtime unavailable: {exc}\n")
@@ -496,6 +820,8 @@ def get_tailscale_status(listen_port: int = 18999) -> dict:
         "backendState": data.get("BackendState") or "",
         "version": data.get("Version") or "",
         "authUrl": data.get("AuthURL") or "",
+        "selfIp": self_ipv4,
+        "onlinePeers": sum(1 for p in peers if p.get("online")),
         "self": {
             "hostName": self_obj.get("HostName") or "",
             "dnsName": str(self_obj.get("DNSName") or "").rstrip("."),
@@ -915,10 +1241,16 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
     def _handle_api_get(self, path: str, qs: dict):
         if path == "/api/health":
             home = get_sandbox_user_home()
+            ign_snap = IGNITION_MANAGER.get_snapshot() if IGNITION_MANAGER else None
             self._send_json(200, {
                 "ok": True,
                 "version": SERVER_VERSION,
                 "webos": bool(WEBOS_RUNTIME_MOD),
+                "ignition": {
+                    "status": ign_snap["status"],
+                    "running": ign_snap["running"],
+                    "progressPct": ign_snap["progressPct"],
+                } if ign_snap else None,
                 "hostname": platform.node(),
                 "username": os.environ.get("USERNAME") or os.environ.get("USER") or "",
                 "home": str(home),
@@ -1138,6 +1470,53 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                     job.subscribers.discard(sub_q)
             return
 
+        if path == "/api/ignition/status" and IGNITION_MANAGER:
+            self._send_json(200, IGNITION_MANAGER.get_snapshot())
+            return
+
+        if path == "/api/ignition/stream" and IGNITION_MANAGER:
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            def emit_ign(evt: str, obj: dict):
+                raw = f"event: {evt}\ndata: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
+                self.wfile.write(f"{len(raw):x}\r\n".encode("ascii") + raw + b"\r\n")
+                self.wfile.flush()
+
+            sub_q = IGNITION_MANAGER.subscribe()
+            try:
+                snap = IGNITION_MANAGER.get_snapshot()
+                emit_ign("snapshot", snap)
+                if not snap.get("running"):
+                    emit_ign("done", snap)
+                else:
+                    while True:
+                        try:
+                            evt, payload = sub_q.get(timeout=12)
+                        except queue.Empty:
+                            cur = IGNITION_MANAGER.get_snapshot()
+                            if not cur.get("running"):
+                                emit_ign("done", cur)
+                                break
+                            ping = b": keepalive\n\n"
+                            self.wfile.write(f"{len(ping):x}\r\n".encode("ascii") + ping + b"\r\n")
+                            self.wfile.flush()
+                            continue
+                        emit_ign(evt, payload)
+                        if evt == "done":
+                            break
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                IGNITION_MANAGER.unsubscribe(sub_q)
+            return
+
         if path == "/api/services" and SERVICE_MANAGER:
             self._send_json(200, {"ok": True, "services": SERVICE_MANAGER.list_services()})
             return
@@ -1147,7 +1526,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/ext/") and PLUGIN_MANAGER:
-            ctx = {"home": str(get_sandbox_user_home()), "staticRoot": str(STATIC_ROOT), "port": self.server.server_port}
+            ctx = build_plugin_ctx(self.server.server_port)
             res = PLUGIN_MANAGER.dispatch_get(path, qs, ctx)
             if res is not None:
                 self._send_json(200 if res.get("ok", True) else 500, res)
@@ -1339,260 +1718,22 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             ts = time.strftime("%H:%M:%S")
             q.put(("chunk", f"[{ts}] [{tag}] {msg}\n"))
 
-        prelude_path = STATIC_ROOT / "templates" / "prelude.ps1"
-        wb_url = f"http://127.0.0.1:{self.server.server_port}/scripts/wb.ps1"
-        profile_with_wb = {**profile, "wbUrl": wb_url}
-
-        def run_ps_with_prelude(ps_body: str, tag: str, timeout_sec: int = 600):
-            if cancel_ev.is_set():
-                raise RuntimeError("cancelled")
-            prelude_load = (
-                f". '{str(prelude_path).replace(chr(39), chr(39)*2)}'\r\n"
-                if prelude_path.is_file()
-                else ""
-            )
-            args, tmp_file = build_shell_command(prelude_load + ps_body, "ps")
-            try:
-                proc = subprocess.Popen(
-                    args,
-                    cwd=str(get_sandbox_user_home()),
-                    env=get_process_env(),
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    bufsize=0,
-                )
-                with child_lock:
-                    child_procs.append(proc)
-                out_lines = []
-                while True:
-                    line = proc.stdout.readline()
-                    if not line:
-                        break
-                    decoded = decode_console_line(line).rstrip("\r\n")
-                    if decoded.strip():
-                        out_lines.append(decoded)
-                        log(tag, decoded)
-                rc = proc.wait(timeout=timeout_sec)
-                if rc != 0:
-                    raise RuntimeError(f"PowerShell exit={rc}")
-                return "\n".join(out_lines)
-            finally:
-                try:
-                    os.remove(tmp_file)
-                except OSError:
-                    pass
-
-        def run_item_post_config(item: dict, installed_path: str, tag: str):
-            item_id = str(item.get("id") or "")
-            custom_script = str(item.get("postScript") or "")
-            prof_b64 = base64.b64encode(json.dumps(profile_with_wb, ensure_ascii=False).encode("utf-8")).decode("ascii")
-            cs_b64 = base64.b64encode(custom_script.encode("utf-8")).decode("ascii")
-            ps_code = (
-                f"$prof = ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{prof_b64}')) | ConvertFrom-Json)\n"
-                f"$cs = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cs_b64}'))\n"
-                f"Apply-SoftwarePostConfig -Id '{item_id.replace(chr(39), chr(39)*2)}' -Profile $prof "
-                f"-InstalledPath '{installed_path.replace(chr(39), chr(39)*2)}' -CustomScript $cs -AutoLaunch:$false\n"
-            )
-            run_ps_with_prelude(ps_code, tag, timeout_sec=600)
-
-        def maybe_launch_item(item: dict, installed_path: str, tag: str):
-            should_launch = item.get("autoLaunch")
-            if should_launch is None:
-                should_launch = global_auto_launch
-            if not should_launch:
-                return
-            exe = str(item.get("launchExe") or "").strip() or installed_path or resolve_known_app_path(item.get("id"))
-            if not exe:
-                return
-            try:
-                res = launch_program(exe, args=item.get("launchArgs") or "")
-                log(tag, f"🚀 已启动: {exe}" + (f" (PID {res['pid']})" if res.get("pid") else ""))
-            except Exception as exc:
-                log(tag, f"⚠️ 自动启动跳过: {exc}")
-
-        def worker_direct(item: dict):
-            name = str(item.get("name") or item.get("id") or "app")
-            item_id = str(item.get("id") or "")
-            dir_spec = item.get("direct") or {}
-            dl_dir = get_downloads_dir()
-            home = get_sandbox_user_home()
-
-            if cancel_ev.is_set():
-                return (name, False, "已中止")
-
-            existing = resolve_known_app_path(item_id)
-            installed_path = existing
-            if existing:
-                log(name, f"已检测到安装路径: {existing}，跳过重复下载安装")
-            else:
-                dest_file = str(dir_spec.get("destFile") or f"{item_id}-setup.bin")
-                dl_path = dl_dir / dest_file
-                exp_type = str(dir_spec.get("type") or "ANY").upper()
-                min_bytes = int(dir_spec.get("minBytes") or 102400)
-                urls = expand_github_mirrors(str(dir_spec.get("url") or ""), mirror)
-                download_file_robust(urls, dl_path, expected_type=exp_type, min_bytes=min_bytes, log_cb=lambda m: log(name, m))
-
-                if cancel_ev.is_set():
-                    return (name, False, "已中止")
-
-                if exp_type == "ZIP":
-                    ex_rel = str(dir_spec.get("extractDir") or f"Tools\\{item_id}")
-                    ex_dir = home / ex_rel
-                    ex_dir.mkdir(parents=True, exist_ok=True)
-                    log(name, f"正在解压至 {ex_dir} ...")
-                    with zipfile.ZipFile(str(dl_path), "r") as zf:
-                        zf.extractall(str(ex_dir))
-                    exes = list(ex_dir.rglob("*.exe"))
-                    installed_path = str(exes[0]) if exes else str(ex_dir)
-                    log(name, f"✅ 解压完成: {installed_path}")
-                elif exp_type == "MSI":
-                    s_args = str(dir_spec.get("silentArgs") or "/qn /norestart").split()
-                    log(name, "等待 Windows Installer 锁并静默安装 MSI ...")
-                    with MSI_INSTALL_LOCK:
-                        if cancel_ev.is_set():
-                            return (name, False, "已中止")
-                        rc = subprocess.call(["msiexec.exe", "/i", str(dl_path)] + s_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    if rc not in (0, 3010):
-                        raise RuntimeError(f"msiexec exit={rc}")
-                    installed_path = resolve_known_app_path(item_id)
-                    log(name, f"✅ MSI 安装完成 ({installed_path or 'OK'})")
-                else:
-                    s_args_str = str(dir_spec.get("silentArgs") or "").strip()
-                    if s_args_str:
-                        log(name, f"正在静默安装: {dl_path.name} {s_args_str}")
-                        proc = subprocess.Popen([str(dl_path)] + s_args_str.split(), cwd=str(dl_dir))
-                        with child_lock:
-                            child_procs.append(proc)
-                        rc = proc.wait(timeout=420)
-                        if rc != 0:
-                            raise RuntimeError(f"installer exit={rc}")
-                        installed_path = resolve_known_app_path(item_id)
-                        log(name, f"✅ 安装完成 ({installed_path or 'OK'})")
-                    else:
-                        launch_program(str(dl_path))
-                        installed_path = resolve_known_app_path(item_id) or str(dl_path)
-                        log(name, f"✅ 已拉起安装向导: {dl_path.name}")
-
-            # Post-install auto-config & launch
-            run_item_post_config(item, installed_path or "", name)
-            maybe_launch_item(item, installed_path or "", name)
-            return (name, True, "OK")
-
-        def worker_scoop_batch(scoop_items: list):
-            names = [str(it.get("name") or it.get("id")) for it in scoop_items]
-            log("Scoop", f"并行线程启动：准备安装 {len(scoop_items)} 个 Scoop 软件 ({', '.join(names)})")
-            buckets = ["main"]
-            pkgs = ["7zip", "dark"]
-            for it in scoop_items:
-                sc = it.get("scoop") or {}
-                b = str(sc.get("bucket") or "main")
-                p = str(sc.get("pkg") or "")
-                if b not in buckets:
-                    buckets.append(b)
-                full_p = f"{b}/{p}" if b else p
-                if full_p and full_p not in pkgs:
-                    pkgs.append(full_p)
-                if it.get("id") == "ghidra":
-                    if "java" not in buckets:
-                        buckets.append("java")
-                    if "java/temurin25-jdk" not in pkgs:
-                        pkgs.append("java/temurin25-jdk")
-            b_arr = ",".join("'" + b.replace("'", "''") + "'" for b in buckets)
-            p_arr = ",".join("'" + p.replace("'", "''") + "'" for p in pkgs)
-            m_esc = mirror.replace("'", "''")
-            ps_code = (
-                f"$s = Ensure-ScoopBucketsReady -BucketNames @({b_arr}) -PreferredMirror '{m_esc}'\n"
-                f"$ErrorActionPreference = 'Continue'\n"
-                f"& $s install --no-update-scoop @({p_arr}) 2>&1 | Out-String | Write-Output\n"
-            )
-            run_ps_with_prelude(ps_code, "Scoop", timeout_sec=900)
-            results = []
-            for it in scoop_items:
-                n = str(it.get("name") or it.get("id"))
-                try:
-                    ip = resolve_known_app_path(it.get("id"))
-                    run_item_post_config(it, ip, n)
-                    maybe_launch_item(it, ip, n)
-                    results.append((n, True, "OK"))
-                except Exception as exc:
-                    log(n, f"❌ 配置失败: {exc}")
-                    results.append((n, False, str(exc)))
-            return results
-
-        def worker_service(item: dict):
-            name = str(item.get("name") or item.get("id"))
-            log(name, "正在配置系统服务与环境...")
-            run_item_post_config(item, "", name)
-            return (name, True, "OK")
-
         def orchestrator():
-            outcomes = []
             try:
                 log("Deploy", f"开始多线程部署：{len(items)} 项 · 模式={mode} · 并发={concurrency} 线程")
-                # 1. Global user envVars
-                env_raw = str(profile.get("envVars") or "").strip()
-                if env_raw:
-                    env_lines = []
-                    for line in env_raw.splitlines():
-                        s = line.strip()
-                        if not s or s.startswith("#") or "=" not in s:
-                            continue
-                        k, v = s.split("=", 1)
-                        k, v = k.strip(), v.strip()
-                        if k:
-                            os.environ[k] = v
-                            env_lines.append(f"[Environment]::SetEnvironmentVariable('{k.replace(chr(39), chr(39)*2)}','{v.replace(chr(39), chr(39)*2)}','User'); Write-Output 'env {k}={v}'")
-                    if env_lines:
-                        run_ps_with_prelude("\n".join(env_lines), "Env", timeout_sec=30)
-
-                # 2. Partition items
-                direct_items, scoop_items, service_items = [], [], []
-                for it in items:
-                    iid = str(it.get("id") or "")
-                    if iid == "openssh":
-                        service_items.append(it)
-                        continue
-                    has_d = bool(it.get("direct") and it["direct"].get("url"))
-                    has_s = bool(it.get("scoop") and it["scoop"].get("pkg"))
-                    if mode == "scoop":
-                        if has_s:
-                            scoop_items.append(it)
-                        elif has_d:
-                            direct_items.append(it)
-                    else:
-                        if has_d:
-                            direct_items.append(it)
-                        elif has_s:
-                            scoop_items.append(it)
-
-                # 3. Execute Direct items, Scoop batch, and Services IN PARALLEL!
-                with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-                    futs = []
-                    for it in direct_items:
-                        futs.append(("single", it.get("name") or it.get("id"), pool.submit(worker_direct, it)))
-                    if scoop_items:
-                        futs.append(("batch", "Scoop", pool.submit(worker_scoop_batch, scoop_items)))
-                    for it in service_items:
-                        futs.append(("single", it.get("name") or it.get("id"), pool.submit(worker_service, it)))
-
-                    for kind, label, fut in futs:
-                        try:
-                            res = fut.result()
-                            if kind == "batch":
-                                outcomes.extend(res)
-                            else:
-                                outcomes.append(res)
-                        except Exception as exc:
-                            log(str(label), f"❌ 失败: {exc}")
-                            outcomes.append((str(label), False, str(exc)))
-
-                # 4. Global post-deploy script
-                post_script = str(profile.get("postScript") or "").strip()
-                if post_script and not cancel_ev.is_set():
-                    log("PostScript", "执行全局收尾脚本...")
-                    run_ps_with_prelude(post_script, "PostScript", timeout_sec=300)
-
+                outcomes = deploy_software_items(
+                    items=items,
+                    profile=profile,
+                    mode=mode,
+                    mirror=mirror,
+                    concurrency=concurrency,
+                    auto_launch=global_auto_launch,
+                    log_cb=log,
+                    cancel_ev=cancel_ev,
+                    child_procs=child_procs,
+                    child_lock=child_lock,
+                    listen_port=self.server.server_port,
+                )
                 ok_cnt = sum(1 for _, ok, _ in outcomes if ok)
                 fail_cnt = len(outcomes) - ok_cnt
                 elapsed = round(time.monotonic() - t0, 1)
@@ -1871,6 +2012,22 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "deleted": deleted})
             return
 
+        if path == "/api/ignition/start" and IGNITION_MANAGER:
+            res = IGNITION_MANAGER.start(body)
+            self._send_json(200, res)
+            return
+
+        if path == "/api/ignition/retry" and IGNITION_MANAGER:
+            stage_id = str(body.get("stageId") or "").strip()
+            res = IGNITION_MANAGER.retry(stage_id=stage_id)
+            self._send_json(200 if res.get("ok") else 409, res)
+            return
+
+        if path == "/api/ignition/stop" and IGNITION_MANAGER:
+            res = IGNITION_MANAGER.stop()
+            self._send_json(200, res)
+            return
+
         if path == "/api/plugins/reload" and PLUGIN_MANAGER:
             plugins = PLUGIN_MANAGER.reload()
             self._send_json(200, {"ok": True, "plugins": plugins})
@@ -1882,7 +2039,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/ext/") and PLUGIN_MANAGER:
-            ctx = {"home": str(get_sandbox_user_home()), "staticRoot": str(STATIC_ROOT), "port": self.server.server_port}
+            ctx = build_plugin_ctx(self.server.server_port)
             res = PLUGIN_MANAGER.dispatch_post(path, body, ctx)
             if res is not None:
                 self._send_json(200 if res.get("ok", True) else 500, res)
@@ -1924,23 +2081,50 @@ def configure_detached_stdio(log_file: str = ""):
 
 
 def main():
-    global AUTH_TOKEN, STATIC_ROOT
-    parser = argparse.ArgumentParser(description="Web Bridge v3 Standalone Local Agent Server")
+    global AUTH_TOKEN, STATIC_ROOT, LISTEN_PORT
+    parser = argparse.ArgumentParser(description="Web Bridge v4 Standalone Local WebOS Server")
     parser.add_argument("--host", default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
     parser.add_argument("--port", type=int, default=18999, help="Listen port (default: 18999)")
     parser.add_argument("--root", default="", help="Static frontend directory containing index.html")
     parser.add_argument("--token", default="", help="Optional API token (header X-WB-Token)")
     parser.add_argument("--log-file", default="", help="Write server logs to file (recommended for detached start)")
+    parser.add_argument("--auto-ignite", action="store_true", help="Automatically trigger Multi-Stage Ignition Pipeline on startup")
+    parser.add_argument("--ignition-file", default="", help="Optional JSON file containing ignition config & deployProfile")
     args = parser.parse_args()
 
     configure_detached_stdio(args.log_file)
 
     AUTH_TOKEN = args.token.strip()
+    LISTEN_PORT = int(args.port)
     if args.root:
         STATIC_ROOT = Path(args.root).resolve()
 
     init_webos_runtime()
     server = ThreadingHTTPServer((args.host, args.port), BridgeHandler)
+
+    if args.auto_ignite and IGNITION_MANAGER:
+        def _auto_ignite_boot():
+            time.sleep(0.45)
+            req_payload = {}
+            if args.ignition_file:
+                try:
+                    p = Path(args.ignition_file)
+                    if p.is_file():
+                        req_payload = json.loads(p.read_text(encoding="utf-8-sig"))
+                except Exception as exc:
+                    try:
+                        print(f"[wb-server] ignition-file load failed: {exc}", flush=True)
+                    except Exception:
+                        pass
+            try:
+                IGNITION_MANAGER.start(req_payload)
+            except Exception as exc:
+                try:
+                    print(f"[wb-server] auto-ignite start failed: {exc}", flush=True)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_auto_ignite_boot, daemon=True).start()
     try:
         print(
             f"[wb-server v{SERVER_VERSION}] Listening on http://{args.host}:{args.port} "

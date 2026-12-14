@@ -1,36 +1,13 @@
 import { escapeHtml, copyTextSafe, showToast } from "./dom.js";
 import { resolveAssetUrl } from "../core/template-engine.js";
+import { buildMiniIgnitionCommand } from "../core/ignition-profile.js";
 
 /**
  * Build a compact pure-ASCII PowerShell one-liner (< 550 chars) that downloads
  * `server/start-server.ps1` with China mirror failover and launches wb_server.py.
  */
-export function buildBootstrapCommand({ baseRoot, port = 18999, token = "" } = {}) {
-  const safePort = Math.max(1024, Math.min(65535, Number(port) || 18999));
-  const cleanRoot = String(baseRoot || "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/")
-    .replace(/\/+$/, "") + "/";
-  const isRemoteHttp = /^https?:\/\/(?!127\.0\.0\.1|localhost|10\.|192\.168\.|100\.)/i.test(cleanRoot);
-  const primaryRoot = isRemoteHttp
-    ? cleanRoot
-    : "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/";
-
-  const scriptUrls = [
-    primaryRoot + "server/start-server.ps1",
-    "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
-    "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1"
-  ];
-
-  const tokenArg = token && String(token).trim()
-    ? ` -Token '${String(token).trim().replace(/'/g, "''")}'`
-    : "";
-
-  return (
-    "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;" +
-    "$f=Join-Path $env:TEMP 'wb-start-server.ps1';Remove-Item -LiteralPath $f -Force -EA SilentlyContinue;" +
-    `$us=@('${scriptUrls[0]}','${scriptUrls[1]}','${scriptUrls[2]}');` +
-    "foreach($u in $us){try{& curl.exe -fsSL --ssl-no-revoke --connect-timeout 6 --max-time 12 $u -o $f 2>$null}catch{};if((Test-Path $f) -and ((gi $f).Length -gt 200)){break};try{iwr $u -OutFile $f -UseBasicParsing -TimeoutSec 12;if((Test-Path $f) -and ((gi $f).Length -gt 200)){break}}catch{}};" +
-    `& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Port ${safePort} -BaseUrl '${primaryRoot}'${tokenArg}`
-  );
+export function buildBootstrapCommand({ baseRoot, port = 18999, token = "", autoIgnite = false } = {}) {
+  return buildMiniIgnitionCommand({ baseRoot, port, token, autoIgnite });
 }
 
 export function createTmBootstrapView({
@@ -62,7 +39,8 @@ export function createTmBootstrapView({
     const bootCmd = buildBootstrapCommand({
       baseRoot: state.runtime && state.runtime.baseRoot,
       port: deployPort,
-      token: state.agentToken
+      token: state.agentToken,
+      autoIgnite: true
     });
     const manualPyCmd = `python server/wb_server.py --host 0.0.0.0 --port ${deployPort}${
       state.agentToken ? ` --token ${state.agentToken}` : ""
@@ -133,10 +111,13 @@ export function createTmBootstrapView({
                    </button>`
                 : ""
             }
-            <button type="button" class="btn ${health.online ? "btn-secondary" : "btn-primary"}" id="tm-btn-bootstrap" ${isRunning ? "disabled" : ""}>
-              ${isRunning ? "⏳ 执行中..." : health.online ? "🔧 通过 59997 强制重装 / 救援" : "🚀 通过 59997 一键部署并启动自有服务端"}
+            <button type="button" class="btn btn-primary" id="tm-btn-auto-ignite" ${isRunning ? "disabled" : ""}>
+              🔥 一键启动并全自动点火（内核 + Tailscale + SSHD + 常用软件）
             </button>
-            <button type="button" class="btn btn-secondary btn-sm" id="tm-copy-boot">📋 复制一键部署命令</button>
+            <button type="button" class="btn btn-secondary" id="tm-btn-bootstrap" ${isRunning ? "disabled" : ""}>
+              ${isRunning ? "⏳ 执行中..." : health.online ? "🔧 通过 59997 强制重装 / 救援" : "🚀 仅通过 59997 启动内核"}
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" id="tm-copy-boot">📋 复制 Mini 全自动点火命令</button>
             <button
               type="button"
               class="btn btn-ghost btn-sm"
@@ -248,11 +229,21 @@ export function createTmBootstrapView({
       };
     }
 
+    const autoIgnBtn = container.querySelector("#tm-btn-auto-ignite");
+    if (autoIgnBtn) {
+      autoIgnBtn.onclick = () => {
+        const tmUrl = container.querySelector("#tm-base-input").value.trim() || state.tmBaseUrl;
+        const tok = tokenInput.value.trim();
+        store.setState({ tmBaseUrl: tmUrl, agentToken: tok, activeNav: "webos" });
+        onBootstrapViaTm({ tmBaseUrl: tmUrl, port: deployPort, token: tok, autoIgnite: true });
+      };
+    }
+
     container.querySelector("#tm-btn-bootstrap").onclick = () => {
       const tmUrl = container.querySelector("#tm-base-input").value.trim() || state.tmBaseUrl;
       const tok = tokenInput.value.trim();
       store.setState({ tmBaseUrl: tmUrl, agentToken: tok });
-      onBootstrapViaTm({ tmBaseUrl: tmUrl, port: deployPort, token: tok });
+      onBootstrapViaTm({ tmBaseUrl: tmUrl, port: deployPort, token: tok, autoIgnite: false });
     };
 
     container.querySelector("#tm-copy-boot").onclick = async () => {

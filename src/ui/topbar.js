@@ -372,9 +372,9 @@ export function createTopbar({
       } else {
         alertHtml = `
           <div class="wbd-alert-strip info">
-            <div>💡 尚未连接到自有服务端 (<code>${escapeHtml(state.agentBaseUrl)}</code>)。文件浏览/编辑、流式终端、程序启动与 Tailscale 节点联动需要自有服务端；可通过 59997 一键启动，或临时切 59997 通道。</div>
+            <div>🚀 尚未接入本地 WebOS 内核 (<code>${escapeHtml(state.agentBaseUrl)}</code>)。前往「🖥️ 系统」一键全自动点火（内核 + Tailscale + SSHD + 常用软件），或复制 Mini 命令自动接管。</div>
             <div style="display:flex;gap:6px">
-              <button type="button" class="btn btn-primary btn-xs" id="strip-goto-tm">🚀 一键部署自有服务端</button>
+              <button type="button" class="btn btn-primary btn-xs" id="strip-goto-tm">🚀 一键全自动点火 WebOS</button>
               <button type="button" class="btn btn-secondary btn-xs" id="strip-use-tm">暂用 59997 通道</button>
             </div>
           </div>
@@ -429,7 +429,7 @@ export function createTopbar({
     };
 
     const gotoTm = alertContainer.querySelector("#strip-goto-tm");
-    if (gotoTm) gotoTm.onclick = () => store.setState({ activeNav: "tm" });
+    if (gotoTm) gotoTm.onclick = () => store.setState({ activeNav: "webos" });
     const useTm = alertContainer.querySelector("#strip-use-tm");
     if (useTm) {
       useTm.onclick = () => {

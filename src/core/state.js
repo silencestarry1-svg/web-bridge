@@ -1,3 +1,5 @@
+import { DEFAULT_IGNITION_CONFIG } from "./ignition-profile.js";
+
 const STORAGE_KEY = "web_bridge_v3_0_state";
 const MAX_HISTORY = 45;
 
@@ -47,7 +49,7 @@ const DEFAULT_PERSISTED = {
   agentBaseUrl: "",
   agentToken: "",
   tmBaseUrl: "",
-  activeNav: "commands",
+  activeNav: "webos",
   activeGroupId: "all",
   selectedTemplateId: "run-check-health",
   terminalShell: "ps",
@@ -76,6 +78,7 @@ const DEFAULT_PERSISTED = {
   softwareOverrides: {}, // per-id overrides for built-in rows (url, silentArgs, scoop, postScript, autoLaunch, launchExe)
   hiddenSoftwareIds: [],
   deployProfile: { ...DEFAULT_DEPLOY_PROFILE },
+  ignitionConfig: { ...DEFAULT_IGNITION_CONFIG },
   // Tailscale linkage saved remote nodes
   tailscaleNodes: [] // [{ id, name, ip, port, token }]
 };
@@ -104,6 +107,10 @@ export function createStore(initialRuntime = {}) {
           deployProfile: {
             ...DEFAULT_DEPLOY_PROFILE,
             ...(parsed.deployProfile && typeof parsed.deployProfile === "object" ? parsed.deployProfile : {})
+          },
+          ignitionConfig: {
+            ...DEFAULT_IGNITION_CONFIG,
+            ...(parsed.ignitionConfig && typeof parsed.ignitionConfig === "object" ? parsed.ignitionConfig : {})
           },
           tailscaleNodes: Array.isArray(parsed.tailscaleNodes) ? parsed.tailscaleNodes : []
         };
@@ -161,6 +168,7 @@ export function createStore(initialRuntime = {}) {
       softwareOverrides: state.softwareOverrides,
       hiddenSoftwareIds: state.hiddenSoftwareIds,
       deployProfile: state.deployProfile,
+      ignitionConfig: state.ignitionConfig,
       tailscaleNodes: state.tailscaleNodes
     };
     writeStorage(STORAGE_KEY, JSON.stringify(snapshot));
@@ -244,6 +252,13 @@ export function createStore(initialRuntime = {}) {
     );
   }
 
+  function updateIgnitionConfig(patch, notify = true) {
+    setState(
+      { ignitionConfig: { ...state.ignitionConfig, ...patch } },
+      { persist: true, notify }
+    );
+  }
+
   function toggleSoftwareSelected(id) {
     const set = new Set(state.selectedSoftwareIds || []);
     if (set.has(id)) set.delete(id);
@@ -312,6 +327,7 @@ export function createStore(initialRuntime = {}) {
     upsertCustomTemplate,
     deleteCustomTemplate,
     updateDeployProfile,
+    updateIgnitionConfig,
     toggleSoftwareSelected,
     upsertCustomSoftware,
     saveSoftwareOverride,

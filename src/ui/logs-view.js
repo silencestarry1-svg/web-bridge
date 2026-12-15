@@ -183,9 +183,10 @@ export function createLogsView({ container, store, onJumpToSystem }) {
 
   async function saveArchiveConfig(patch, toastMsg) {
     const s = store.getState();
+    const sessKey = getSessionSshClientKey();
     const body = {
       ...patch,
-      sshPrivateKey: getSessionSshClientKey() || "",
+      sshPrivateKey: (sessKey && sessKey.privateKey) || "",
       sshConfig: (s.deployProfile && s.deployProfile.sshConfig) || ""
     };
     try {
@@ -206,10 +207,11 @@ export function createLogsView({ container, store, onJumpToSystem }) {
     pushing = true;
     render();
     try {
+      const sessKey = getSessionSshClientKey();
       const body = {
         itemIds,
         forceFullTail,
-        sshPrivateKey: getSessionSshClientKey() || "",
+        sshPrivateKey: (sessKey && sessKey.privateKey) || "",
         sshConfig: (s.deployProfile && s.deployProfile.sshConfig) || ""
       };
       const res = await agentPost(s.agentBaseUrl, s.agentToken, "/api/logs/archive/push", body);
@@ -493,7 +495,8 @@ export function createLogsView({ container, store, onJumpToSystem }) {
     const sched = (watchlistData && watchlistData.scheduler) || {};
     const history = (watchlistData && watchlistData.history) || [];
     const localArcs = (watchlistData && watchlistData.localArchives) || [];
-    const vaultKeyInBrowser = Boolean(getSessionSshClientKey());
+    const sessKey = getSessionSshClientKey();
+    const vaultKeyInBrowser = Boolean(sessKey && sessKey.privateKey);
     const sshReady = Boolean(sched.sshKeyReady || vaultKeyInBrowser);
 
     const enabledCount = items.filter((x) => x.enabled).length;

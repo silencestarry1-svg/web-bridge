@@ -352,6 +352,7 @@ class LogWatchManager:
             )
             raw_out = proc.stdout or b""
             txt, _ = self._decode(raw_out)
+            txt = txt.replace("\x00", "")
             if proc.returncode != 0 and not txt.strip():
                 err_txt, _ = self._decode(proc.stderr or b"")
                 txt = f"[wevtutil exit={proc.returncode}] {err_txt.strip()}\n"

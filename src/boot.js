@@ -54,6 +54,7 @@
       host === "localhost" ||
       host === "127.0.0.1" ||
       host === "::1" ||
+      host.slice(-7) === ".ts.net" ||
       /^10\./.test(host) ||
       /^192\.168\./.test(host) ||
       /^100\./.test(host) ||
@@ -233,6 +234,11 @@
 
   function injectStylesAndEntry(baseRoot, cacheQuery) {
     var q = cacheQuery ? "?" + cacheQuery : "";
+    var miniStyle = document.getElementById("wb-mini-style");
+    if (miniStyle) miniStyle.remove();
+    var miniScript = document.getElementById("wb-mini-entry");
+    if (miniScript) miniScript.remove();
+
     var existingLink = document.getElementById("wb-v3-style");
     if (existingLink) existingLink.remove();
 
@@ -243,6 +249,7 @@
     document.head.appendChild(link);
 
     var script = document.createElement("script");
+    script.id = "wb-full-entry";
     script.type = "module";
     script.crossOrigin = "anonymous";
     script.src = baseRoot + "src/main.js" + q;
@@ -252,12 +259,65 @@
     document.head.appendChild(script);
   }
 
+  function injectMiniEntry(baseRoot, cacheQuery) {
+    var q = cacheQuery ? "?" + cacheQuery : "";
+    var existing = document.getElementById("wb-mini-entry");
+    if (existing) existing.remove();
+
+    var script = document.createElement("script");
+    script.id = "wb-mini-entry";
+    script.type = "module";
+    script.crossOrigin = "anonymous";
+    script.src = baseRoot + "src/mini-app.js" + q;
+    script.onerror = function () {
+      renderBootStatus("Stage 0 Mini 模块加载失败: " + script.src, true);
+    };
+    document.head.appendChild(script);
+  }
+
+  function attachUpgradeHelper(rt, baseRoot, cacheQuery) {
+    rt.upgradeToFull = function (opts) {
+      opts = opts || {};
+      if (opts.agentBaseUrl) {
+        try {
+          var prev = JSON.parse(localStorage.getItem("web_bridge_v3_state") || "{}");
+          prev.agentBaseUrl = String(opts.agentBaseUrl).replace(/\/+$/, "");
+          prev.backendMode = "agent";
+          if (opts.token !== undefined) prev.agentToken = opts.token;
+          localStorage.setItem("web_bridge_v3_state", JSON.stringify(prev));
+        } catch (_) {}
+      }
+      rt.stage = "full";
+      renderBootStatus("🚀 已检测到可用后端，正在按需加载完整 WebOS 工作台...", false);
+      var q = cacheQuery || ("_up=" + Date.now());
+      injectStylesAndEntry(baseRoot, q);
+    };
+  }
+
+  function launchStageForRoot(rt, baseRoot, cacheQuery, modeParam) {
+    attachUpgradeHelper(rt, baseRoot, cacheQuery);
+    // Strict Multi-Stage Rocket Rule:
+    // - Self-hosted (:18999 local/LAN/Tailscale) -> already Stage 2+, load Full WebOS directly (unless ?mode=mini)
+    // - Remote fixed URL (GitHub Pages / shortlink) -> ALWAYS enter Stage 0 Mini first (unless ?mode=full);
+    //   Stage 0 itself detects :18999 / :18998 / :59997, runs Stage 1 ignition if needed, and upgrades to Full WebOS!
+    var shouldLoadMini = modeParam === "mini" || (!rt.isSelfHosted && modeParam !== "full");
+    rt.explicitMini = modeParam === "mini";
+    if (shouldLoadMini) {
+      rt.stage = "mini";
+      injectMiniEntry(baseRoot, cacheQuery);
+    } else {
+      rt.stage = "full";
+      injectStylesAndEntry(baseRoot, cacheQuery);
+    }
+  }
+
   function startBoot() {
     var coords = detectRepoCoords();
     var params = new URLSearchParams(location.search);
     var forceFresh = params.get("refresh") === "1";
+    var modeParam = (params.get("mode") || "").toLowerCase();
 
-    // 1. Self-hosted wb_server.py (127.0.0.1 / 10.0.2.2 / LAN / Tailscale) or local dev
+    // 1. Self-hosted wb_server.py (127.0.0.1 / 10.0.2.2 / LAN / Tailscale / MagicDNS) or local dev
     if (isLocalOrSelfHosted() && params.get("source") !== "cdn") {
       var currentScript = document.currentScript;
       var localRoot = "./";
@@ -265,7 +325,7 @@
         localRoot = new URL("../", currentScript.src).href;
       }
       var ts = "_t=" + Date.now();
-      window.__WEB_BRIDGE_RUNTIME__ = {
+      var localRt = {
         mode: "local",
         isSelfHosted: location.protocol === "http:" || location.protocol === "https:",
         sha: "local",
@@ -277,13 +337,14 @@
           location.reload();
         }
       };
-      injectStylesAndEntry(localRoot, ts);
+      window.__WEB_BRIDGE_RUNTIME__ = localRt;
+      launchStageForRoot(localRt, localRoot, ts, modeParam);
       return;
     }
 
-    renderBootStatus("正在通过国内加速节点加载 Web Bridge 工作台...", false);
+    renderBootStatus("正在快速加载 Stage 0 极轻引导壳...", false);
 
-    resolveLatestRef(coords, forceFresh)
+    var rootPromise = resolveLatestRef(coords, forceFresh)
       .catch(function () {
         return "main";
       })
@@ -291,77 +352,94 @@
         return pickFastestCdnRoot(coords, ref).then(function (picked) {
           var shortRef = /^[0-9a-f]{40}$/i.test(ref) ? ref.slice(0, 7) : ref;
           var cacheQ = ref === "main" ? "_v=" + Date.now() : "";
-          window.__WEB_BRIDGE_RUNTIME__ = {
-            mode: "cdn-ref",
-            isSelfHosted: false,
-            sha: ref,
-            shortSha: shortRef,
-            sourceLabel: picked.mirror + " · " + shortRef,
-            baseRoot: picked.base,
-            coords: coords,
-            resolveHotTemplateRoot: function () {
-              return resolveLatestRef(coords, true)
-                .then(function (nextRef) {
-                  return pickFastestCdnRoot(coords, nextRef).then(function (nextCdn) {
-                    var lbl = /^[0-9a-f]{40}$/i.test(nextRef) ? nextRef.slice(0, 7) : nextRef;
-                    return { root: nextCdn.base, label: nextCdn.mirror + " · " + lbl };
+          return {
+            base: picked.base,
+            cacheQ: cacheQ,
+            rt: {
+              mode: "cdn-ref",
+              isSelfHosted: false,
+              sha: ref,
+              shortSha: shortRef,
+              sourceLabel: picked.mirror + " · " + shortRef,
+              baseRoot: picked.base,
+              coords: coords,
+              resolveHotTemplateRoot: function () {
+                return resolveLatestRef(coords, true)
+                  .then(function (nextRef) {
+                    return pickFastestCdnRoot(coords, nextRef).then(function (nextCdn) {
+                      var lbl = /^[0-9a-f]{40}$/i.test(nextRef) ? nextRef.slice(0, 7) : nextRef;
+                      return { root: nextCdn.base, label: nextCdn.mirror + " · " + lbl };
+                    });
+                  })
+                  .catch(function () {
+                    return pickFastestChinaRawRoot(coords).then(function (rawPicked) {
+                      return { root: rawPicked.base, label: rawPicked.label + " · 实时镜像" };
+                    });
                   });
-                })
-                .catch(function () {
-                  return pickFastestChinaRawRoot(coords).then(function (rawPicked) {
-                    return { root: rawPicked.base, label: rawPicked.label + " · 实时镜像" };
-                  });
-                });
-            },
-            forceUpdateApp: function () {
-              try {
-                sessionStorage.removeItem(REF_CACHE_KEY);
-              } catch (_) {}
-              var u = new URL(location.href);
-              u.searchParams.set("refresh", "1");
-              u.searchParams.set("_v", String(Date.now()).slice(-6));
-              location.replace(u.toString());
+              },
+              forceUpdateApp: function () {
+                try {
+                  sessionStorage.removeItem(REF_CACHE_KEY);
+                } catch (_) {}
+                var u = new URL(location.href);
+                u.searchParams.set("refresh", "1");
+                u.searchParams.set("_v", String(Date.now()).slice(-6));
+                location.replace(u.toString());
+              }
             }
           };
-          injectStylesAndEntry(picked.base, cacheQ);
         });
       })
       .catch(function () {
         return pickFastestChinaRawRoot(coords).then(function (rawPicked) {
-          window.__WEB_BRIDGE_RUNTIME__ = {
-            mode: "raw-mirror",
-            isSelfHosted: false,
-            sha: "main",
-            shortSha: "MAIN",
-            sourceLabel: rawPicked.label + " · 实时镜像",
-            baseRoot: rawPicked.base,
-            coords: coords,
-            forceUpdateApp: function () {
-              var u = new URL(location.href);
-              u.searchParams.set("refresh", "1");
-              u.searchParams.set("_v", String(Date.now()).slice(-6));
-              location.replace(u.toString());
+          return {
+            base: rawPicked.base,
+            cacheQ: "_v=" + Date.now(),
+            rt: {
+              mode: "raw-mirror",
+              isSelfHosted: false,
+              sha: "main",
+              shortSha: "MAIN",
+              sourceLabel: rawPicked.label + " · 实时镜像",
+              baseRoot: rawPicked.base,
+              coords: coords,
+              forceUpdateApp: function () {
+                var u = new URL(location.href);
+                u.searchParams.set("refresh", "1");
+                u.searchParams.set("_v", String(Date.now()).slice(-6));
+                location.replace(u.toString());
+              }
             }
           };
-          injectStylesAndEntry(rawPicked.base, "_v=" + Date.now());
         });
       })
       .catch(function (err) {
         if ((location.hostname || "").toLowerCase().endsWith(".github.io")) {
           var ghPagesRoot = new URL("./", location.href).href;
-          window.__WEB_BRIDGE_RUNTIME__ = {
-            mode: "gh-pages",
-            isSelfHosted: false,
-            sha: "gh-pages",
-            shortSha: "PAGES",
-            sourceLabel: "GitHub Pages 同源",
-            baseRoot: ghPagesRoot,
-            coords: coords,
-            forceUpdateApp: function () { location.reload(); }
+          return {
+            base: ghPagesRoot,
+            cacheQ: "_v=" + Date.now(),
+            rt: {
+              mode: "gh-pages",
+              isSelfHosted: false,
+              sha: "gh-pages",
+              shortSha: "PAGES",
+              sourceLabel: "GitHub Pages 同源",
+              baseRoot: ghPagesRoot,
+              coords: coords,
+              forceUpdateApp: function () { location.reload(); }
+            }
           };
-          injectStylesAndEntry(ghPagesRoot, "_v=" + Date.now());
-          return;
         }
+        throw err;
+      });
+
+    rootPromise
+      .then(function (resolved) {
+        window.__WEB_BRIDGE_RUNTIME__ = resolved.rt;
+        launchStageForRoot(resolved.rt, resolved.base, resolved.cacheQ, modeParam);
+      })
+      .catch(function (err) {
         renderBootStatus(
           "CDN 加载失败：" + (err && err.message ? err.message : String(err)) +
           "<br>如果你已在云机运行了 wb_server.py，建议在浏览器直接打开 http://127.0.0.1:18999/ 或 MuMu 中打开 http://10.0.2.2:18999/",

@@ -433,6 +433,7 @@ $filesToSync = @(
     'config/software-catalog.json',
     'config/vault.enc.json',
     'src/boot.js',
+    'src/mini-app.js',
     'src/main.js',
     'src/core/state.js',
     'src/core/transport.js',

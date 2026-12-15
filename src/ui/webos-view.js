@@ -7,7 +7,8 @@ import {
   startIgnition,
   retryIgnition,
   stopIgnition,
-  subscribeIgnitionStream
+  subscribeIgnitionStream,
+  subscribeFileTailStream
 } from "../core/transport.js";
 import {
   DEFAULT_IGNITION_CONFIG,
@@ -100,6 +101,20 @@ export function createWebOsView({
   let deployPort = 18999;
   let sshTunnel = null;
   let tunnelBusy = false;
+  let tailPath = "";
+  let tailFilter = "";
+  let tailText = "";
+  let tailStatus = "idle"; // idle | streaming | error
+  let tailSize = 0;
+  let tailStream = null;
+
+  function stopTailStream() {
+    if (tailStream) {
+      try { tailStream.close(); } catch (_) {}
+      tailStream = null;
+    }
+    if (tailStatus === "streaming") tailStatus = "idle";
+  }
 
   function closeIgnitionStream() {
     if (ignStream) {
@@ -601,9 +616,15 @@ export function createWebOsView({
           </div>
         </div>
 
-        <div class="param-field" style="margin-top:8px">
-          <label for="bp-ssh-keys">SSHD 自动授权公钥（每行一条，同步写入管理员与用户 authorized_keys）</label>
-          <textarea id="bp-ssh-keys" rows="2" spellcheck="false" style="font-family:var(--font-mono);font-size:11.5px">${escapeHtml(dp.sshPubKeys || "")}</textarea>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px">
+          <div class="param-field">
+            <label for="bp-ssh-keys">SSHD 自动授权公钥（每行一条，双写管理员与用户 authorized_keys）</label>
+            <textarea id="bp-ssh-keys" rows="3" spellcheck="false" style="font-family:var(--font-mono);font-size:11.5px">${escapeHtml(dp.sshPubKeys || "")}</textarea>
+          </div>
+          <div class="param-field">
+            <label for="bp-ssh-config">客户端 ~/.ssh/config（用于反向隧道 / 跳板机，如 flyjp）</label>
+            <textarea id="bp-ssh-config" rows="3" spellcheck="false" style="font-family:var(--font-mono);font-size:11.5px">${escapeHtml(dp.sshConfig || "")}</textarea>
+          </div>
         </div>
 
         <div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border-subtle)">
@@ -667,6 +688,9 @@ export function createWebOsView({
 
     const sshKeys = box.querySelector("#bp-ssh-keys");
     if (sshKeys) sshKeys.oninput = () => store.updateDeployProfile({ sshPubKeys: sshKeys.value }, false);
+
+    const sshCfg = box.querySelector("#bp-ssh-config");
+    if (sshCfg) sshCfg.oninput = () => store.updateDeployProfile({ sshConfig: sshCfg.value }, false);
 
     box.querySelectorAll("[data-mini-tab]").forEach((btn) => {
       btn.onclick = () => {
@@ -1134,13 +1158,14 @@ export function createWebOsView({
           </div>
 
           ${
-            sum.pcUrl || sum.tsUrl || sum.authUrl || sum.doctorScore
+            sum.pcUrl || sum.tsUrl || sum.authUrl || sum.doctorScore || (sshTunnel && sshTunnel.running)
               ? `<div class="ign-summary-strip">
                    <a class="btn btn-ghost btn-xs" href="${escapeHtml(pcUrl)}" target="_blank" rel="noopener">💻 本机 ${escapeHtml(pcUrl)}</a>
                    <button type="button" class="btn btn-ghost btn-xs" data-copy-val="${escapeHtml(mumuUrl)}">📱 复制 MuMu 地址</button>
                    ${sum.tsDnsUrl ? `<button type="button" class="btn btn-success btn-xs" data-copy-val="${escapeHtml(sum.tsDnsUrl)}">🌐 ${escapeHtml(sum.tsDnsUrl)}</button>` : ""}
                    ${sum.tsUrl ? `<button type="button" class="btn ${sum.tsDnsUrl ? "btn-ghost" : "btn-success"} btn-xs" data-copy-val="${escapeHtml(sum.tsUrl)}">🌐 ${escapeHtml(sum.tsUrl)}</button>` : ""}
                    ${sum.sshCmd ? `<button type="button" class="btn btn-secondary btn-xs" data-copy-val="${escapeHtml(sum.sshCmd)}">🔐 复制 ${escapeHtml(sum.sshCmd)}</button>` : ""}
+                   ${sshTunnel && sshTunnel.running ? `<button type="button" class="btn btn-success btn-xs" data-copy-val="${escapeHtml(sshTunnel.localClientCmd || "")}" title="${escapeHtml(sshTunnel.detail || "")}">🚇 隧道 ${escapeHtml(sshTunnel.host || "flyjp")} 在线 · 复制拉回命令</button>` : ""}
                    ${sum.authUrl ? `<a class="btn btn-primary btn-xs" href="${escapeHtml(sum.authUrl)}" target="_blank" rel="noopener">🔗 完成 Tailscale 登录授权</a>` : ""}
                    ${sum.doctorScore ? `<span class="badge badge-green">🩺 体检 ${escapeHtml(sum.doctorScore)}</span>` : ""}
                  </div>`
@@ -1242,6 +1267,38 @@ export function createWebOsView({
               })
               .join("")}
           </div>
+        </div>
+
+        <!-- Live Log Tailer Card (Supports arbitrarily large logs via SSE) -->
+        <div class="surface-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <h3 style="margin:0">📜 实时日志流监控（支持超大日志尾部 SSE 跟踪）</h3>
+              <span class="badge ${tailStatus === "streaming" ? "badge-green" : tailStatus === "error" ? "badge-red" : ""}" id="wos-tail-badge">
+                ${tailStatus === "streaming" ? `🟢 跟踪中 (${(tailSize / 1024).toFixed(1)} KB)` : tailStatus === "error" ? "🔴 连接异常" : "⚪ 待机"}
+              </span>
+            </div>
+            <div style="display:flex;gap:5px;flex-wrap:wrap">
+              <button type="button" class="btn btn-ghost btn-xs" data-tail-preset="server">server.log</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-tail-preset="ignition">ignition.log</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-tail-preset="keeper">keeper.log</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="wos-tail-copy">📋 复制日志</button>
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+            <input type="text" id="wos-tail-path" class="fs-path-input" style="flex:2;min-width:240px" value="${escapeHtml(tailPath)}" placeholder="输入任意本机日志路径（或在「📁 文件」直接点 📜 跟踪）..." spellcheck="false" />
+            <input type="text" id="wos-tail-q" class="fs-path-input" style="flex:1;max-width:200px" value="${escapeHtml(tailFilter)}" placeholder="关键词过滤（可选）" spellcheck="false" />
+            ${
+              tailStatus === "streaming"
+                ? `<button type="button" class="btn btn-danger btn-sm" id="wos-tail-stop">⏹ 停止跟踪</button>`
+                : `<button type="button" class="btn btn-primary btn-sm" id="wos-tail-start">▶ 实时跟踪</button>`
+            }
+          </div>
+          ${
+            tailText || tailStatus === "streaming"
+              ? `<pre id="wos-tail-pre" class="ign-log-pre" style="max-height:240px">${escapeHtml(tailText || "(等待日志输出...)")}</pre>`
+              : ""
+          }
         </div>
 
         <!-- Stage 2: Persistent Background Job Queue -->
@@ -1570,6 +1627,81 @@ export function createWebOsView({
     container.querySelector("#wos-self-upgrade").onclick = () => onUpgradeOwnServer && onUpgradeOwnServer();
     container.querySelector("#wos-svc-add").onclick = () => openNewServiceModal();
 
+    // Live Log Tailer card events
+    const tailPathEl = container.querySelector("#wos-tail-path");
+    const tailQEl = container.querySelector("#wos-tail-q");
+    if (tailPathEl) tailPathEl.addEventListener("input", () => { tailPath = tailPathEl.value; });
+    if (tailQEl) tailQEl.addEventListener("input", () => { tailFilter = tailQEl.value; });
+
+    const startTailWatcher = (overridePath) => {
+      const targetP = String(overridePath !== undefined ? overridePath : tailPath || "").trim();
+      if (!targetP) return showToast("请输入或选择一个日志文件路径");
+      tailPath = targetP;
+      stopTailStream();
+      tailStatus = "streaming";
+      tailText = "(正在接入实时日志流...)";
+      render();
+      tailStream = subscribeFileTailStream({
+        baseUrl: s.agentBaseUrl,
+        token: s.agentToken,
+        path: tailPath,
+        lines: 120,
+        q: tailFilter,
+        onInit: (d) => {
+          tailText = d.text || "(文件末尾暂无匹配行，持续等待新日志...)";
+          tailSize = d.size || 0;
+          const pre = container.querySelector("#wos-tail-pre");
+          const bdg = container.querySelector("#wos-tail-badge");
+          if (pre) { pre.textContent = tailText; pre.scrollTop = pre.scrollHeight; }
+          if (bdg) { bdg.className = "badge badge-green"; bdg.textContent = `🟢 跟踪中 (${(tailSize / 1024).toFixed(1)} KB)`; }
+        },
+        onChunk: (d) => {
+          if (!d || !d.text) return;
+          tailSize = d.size || tailSize;
+          tailText += (tailText && !tailText.endsWith("\n") ? "\n" : "") + d.text;
+          if (tailText.length > 100000) tailText = tailText.slice(-80000);
+          const pre = container.querySelector("#wos-tail-pre");
+          const bdg = container.querySelector("#wos-tail-badge");
+          if (pre) { pre.textContent = tailText; pre.scrollTop = pre.scrollHeight; }
+          if (bdg) { bdg.textContent = `🟢 跟踪中 (${(tailSize / 1024).toFixed(1)} KB)`; }
+        },
+        onError: (err) => {
+          tailStatus = "error";
+          tailStream = null;
+          showToast("日志跟踪失败: " + err.message, 3200);
+          render();
+        }
+      });
+    };
+
+    const userHome = (s.agentHealth && s.agentHealth.info && s.agentHealth.info.home) || "C:\\Users\\cloudgame0";
+    container.querySelectorAll("[data-tail-preset]").forEach((btn) => {
+      btn.onclick = () => {
+        const k = btn.getAttribute("data-tail-preset");
+        const p =
+          k === "ignition"
+            ? `${userHome}\\.web-bridge\\ignition.log`
+            : k === "keeper"
+            ? `${userHome}\\.web-bridge\\keeper\\keeper.log`
+            : `${userHome}\\Tools\\web-bridge\\server.log`;
+        startTailWatcher(p);
+      };
+    });
+    const tailStartBtn = container.querySelector("#wos-tail-start");
+    if (tailStartBtn) tailStartBtn.onclick = () => startTailWatcher();
+    const tailStopBtn = container.querySelector("#wos-tail-stop");
+    if (tailStopBtn) tailStopBtn.onclick = () => { stopTailStream(); render(); };
+    if (tailPathEl) tailPathEl.addEventListener("keydown", (e) => { if (e.key === "Enter") startTailWatcher(); });
+    if (tailQEl) tailQEl.addEventListener("keydown", (e) => { if (e.key === "Enter") startTailWatcher(); });
+    const tailCopyBtn = container.querySelector("#wos-tail-copy");
+    if (tailCopyBtn) {
+      tailCopyBtn.onclick = async () => {
+        if (!tailText.trim()) return showToast("暂无日志可复制");
+        const ok = await copyTextSafe(tailText);
+        showToast(ok ? `✅ 已复制实时日志（${tailText.trim().split(/\r?\n/).length} 行）` : "复制失败");
+      };
+    }
+
     const jtInput = container.querySelector("#wos-job-title");
     const jcInput = container.querySelector("#wos-job-cmd");
     jtInput.addEventListener("input", () => {
@@ -1712,6 +1844,7 @@ export function createWebOsView({
     resetLoaded: () => {
       loadedOnce = false;
       closeIgnitionStream();
+      stopTailStream();
     }
   };
 }

@@ -241,6 +241,85 @@ export async function logoutTailscale(baseUrl, token = "") {
   return agentPost(baseUrl, token, "/api/tailscale/logout", {});
 }
 
+/**
+ * Subscribe to real-time SSE file tailing (`GET /api/fs/tail/stream`) for arbitrarily large log files.
+ */
+export function subscribeFileTailStream({
+  baseUrl,
+  token = "",
+  path,
+  lines = 120,
+  q = "",
+  onInit,
+  onChunk,
+  onInfo,
+  onError
+}) {
+  const base = normalizeBaseUrl(baseUrl);
+  const url = new URL(base + "/api/fs/tail/stream");
+  url.searchParams.set("path", String(path || ""));
+  url.searchParams.set("lines", String(lines || 120));
+  if (q && String(q).trim()) url.searchParams.set("q", String(q).trim());
+
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  let closed = false;
+
+  (async () => {
+    try {
+      const headers = {};
+      if (token && token.trim()) headers["X-WB-Token"] = token.trim();
+      const res = await fetch(url.toString(), {
+        method: "GET",
+        mode: "cors",
+        cache: "no-store",
+        headers,
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `HTTP ${res.status}`);
+      }
+      if (!res.body) throw new Error("浏览器不支持流式响应体");
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) !== -1) {
+          const rawEvt = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          let evtName = "message";
+          let dataStr = "";
+          for (const ln of rawEvt.split(/\r?\n/)) {
+            if (ln.startsWith("event:")) evtName = ln.slice(6).trim();
+            else if (ln.startsWith("data:")) dataStr += ln.slice(5).trim();
+          }
+          if (!dataStr) continue;
+          let payload;
+          try { payload = JSON.parse(dataStr); } catch (_) { continue; }
+          if (evtName === "init" && typeof onInit === "function") onInit(payload);
+          else if (evtName === "chunk" && typeof onChunk === "function") onChunk(payload);
+          else if (evtName === "info" && typeof onInfo === "function") onInfo(payload);
+        }
+      }
+    } catch (err) {
+      if (!closed && typeof onError === "function") onError(err);
+    }
+  })();
+
+  return {
+    close() {
+      closed = true;
+      try {
+        if (ctrl) ctrl.abort();
+      } catch (_) {}
+    }
+  };
+}
+
 export async function upgradeAgentServer(baseUrl, token = "", { repoBaseUrl = "", port, nextToken } = {}) {
   return agentPost(baseUrl, token, "/api/server/upgrade", {
     baseUrl: repoBaseUrl,

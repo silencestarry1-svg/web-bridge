@@ -660,6 +660,7 @@ class IgnitionOrchestrator:
                     expected_type="MSI",
                     min_bytes=20_000_000,
                     log_cb=lambda m: self._log("Tailscale", m),
+                    cancel_ev=self.cancel_ev,
                 )
                 if self.cancel_ev.is_set():
                     raise RuntimeError("cancelled")
@@ -1001,6 +1002,7 @@ class IgnitionOrchestrator:
                     expected_type="ZIP",
                     min_bytes=2000000,
                     log_cb=lambda m: self._log("SSHD", m),
+                    cancel_ev=self.cancel_ev,
                 )
                 tools_openssh_dir.mkdir(parents=True, exist_ok=True)
                 self._log("SSHD", f"📦 正在解压 Win32-OpenSSH -> {tools_openssh_dir} ...")

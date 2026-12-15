@@ -1,5 +1,5 @@
-import { escapeHtml, formatBytes, formatUnixTime, showToast } from "./dom.js";
-import { agentGet, agentPost, getAgentDownloadUrl } from "../core/transport.js";
+import { escapeHtml, formatBytes, formatUnixTime, copyTextSafe, showToast } from "./dom.js";
+import { agentGet, agentPost, getAgentDownloadUrl, subscribeFileTailStream } from "../core/transport.js";
 
 const TEXT_EXTS = new Set([
   ".txt", ".md", ".json", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".conf", ".log", ".env",
@@ -276,6 +276,124 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
     };
   }
 
+  function openTailModal(filePath, fileName) {
+    const s = store.getState();
+    let stream = null;
+    let paused = false;
+    let bufText = "";
+    let filterQ = "";
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "wb-modal-backdrop";
+    backdrop.innerHTML = `
+      <div class="wb-modal" style="max-width:880px;width:94vw">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+          <div>
+            <h3 style="margin:0">📜 实时日志跟踪 · ${escapeHtml(fileName || filePath)}</h3>
+            <div style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-muted);word-break:break-all">${escapeHtml(filePath)}</div>
+          </div>
+          <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">
+            <span class="badge badge-blue" id="tail-meta">连接中...</span>
+            <button type="button" class="btn btn-secondary btn-xs" id="tail-pause">⏸ 暂停滚动</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="tail-copy">📋 复制日志</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="tail-clear">🧹 清屏</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="tail-close">✕</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;margin-bottom:8px">
+          <input type="text" id="tail-q" class="fs-path-input" placeholder="可选：输入关键词过滤并回车重新跟踪（不区分大小写，支持超大日志零卡顿）..." spellcheck="false" />
+          <button type="button" class="btn btn-primary btn-sm" id="tail-apply-q">🔍 过滤</button>
+        </div>
+        <pre id="tail-pre" class="ign-log-pre" style="max-height:62vh;min-height:280px">(正在接入实时日志流...)</pre>
+      </div>
+    `;
+    document.body.appendChild(backdrop);
+
+    const preEl = backdrop.querySelector("#tail-pre");
+    const metaEl = backdrop.querySelector("#tail-meta");
+    const pauseBtn = backdrop.querySelector("#tail-pause");
+    const qInput = backdrop.querySelector("#tail-q");
+
+    const close = () => {
+      if (stream) {
+        stream.close();
+        stream = null;
+      }
+      backdrop.remove();
+    };
+
+    const startStream = () => {
+      if (stream) stream.close();
+      bufText = "";
+      preEl.textContent = "(正在读取末尾 150 行并接入实时流...)";
+      metaEl.className = "badge badge-blue";
+      metaEl.textContent = "⏳ 接入中...";
+      stream = subscribeFileTailStream({
+        baseUrl: s.agentBaseUrl,
+        token: s.agentToken,
+        path: filePath,
+        lines: 150,
+        q: filterQ,
+        onInit: (d) => {
+          bufText = d.text || "";
+          preEl.textContent = bufText || "(文件末尾暂无匹配内容，持续等待新日志...)";
+          metaEl.className = "badge badge-green";
+          metaEl.textContent = `🟢 跟踪中 · ${formatBytes(d.size || 0)}`;
+          if (!paused) preEl.scrollTop = preEl.scrollHeight;
+        },
+        onChunk: (d) => {
+          if (!d || !d.text) return;
+          bufText += (bufText && !bufText.endsWith("\n") ? "\n" : "") + d.text;
+          if (bufText.length > 140000) bufText = bufText.slice(-110000);
+          preEl.textContent = bufText;
+          metaEl.textContent = `🟢 跟踪中 · ${formatBytes(d.size || 0)}`;
+          if (!paused) preEl.scrollTop = preEl.scrollHeight;
+        },
+        onInfo: (d) => {
+          if (d && d.message) {
+            bufText += `\n--- ${d.message} ---\n`;
+            preEl.textContent = bufText;
+          }
+        },
+        onError: (err) => {
+          metaEl.className = "badge badge-red";
+          metaEl.textContent = "❌ 流已断开";
+          showToast("日志跟踪中断: " + err.message, 3200);
+        }
+      });
+    };
+
+    backdrop.querySelector("#tail-close").onclick = close;
+    backdrop.onclick = (e) => {
+      if (e.target === backdrop) close();
+    };
+    pauseBtn.onclick = () => {
+      paused = !paused;
+      pauseBtn.textContent = paused ? "▶ 恢复滚动" : "⏸ 暂停滚动";
+      if (!paused) preEl.scrollTop = preEl.scrollHeight;
+    };
+    backdrop.querySelector("#tail-clear").onclick = () => {
+      bufText = "";
+      preEl.textContent = "";
+    };
+    backdrop.querySelector("#tail-copy").onclick = async () => {
+      const txt = bufText || preEl.textContent || "";
+      if (!txt.trim()) return showToast("暂无日志可复制");
+      const ok = await copyTextSafe(txt);
+      showToast(ok ? `✅ 已复制日志（${txt.trim().split(/\r?\n/).length} 行）` : "复制失败");
+    };
+    const applyFilter = () => {
+      filterQ = qInput.value.trim();
+      startStream();
+    };
+    backdrop.querySelector("#tail-apply-q").onclick = applyFilter;
+    qInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") applyFilter();
+    });
+
+    startStream();
+  }
+
   function openExtractModal(entry, curPath) {
     const s = store.getState();
     const stem = stripArchiveStem(entry.name);
@@ -529,6 +647,7 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
                                 ? "📄"
                                 : "📦";
                               const canEdit = !e.isDir && !isArchive && (TEXT_EXTS.has(e.ext) || e.size < 262144);
+                              const canTail = !e.isDir && !isArchive && (e.ext === ".log" || e.ext === ".txt" || e.ext === ".out" || e.ext === ".err" || TEXT_EXTS.has(e.ext));
                               const canRun = !e.isDir && RUNNABLE_EXTS.has(e.ext);
                               const checked = selectedPaths.has(e.path);
                               return `
@@ -545,7 +664,8 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
                                   <td style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-muted)">${escapeHtml(formatUnixTime(e.mtime))}</td>
                                   <td style="text-align:right;white-space:nowrap">
                                     ${isArchive ? `<button type="button" class="btn btn-primary btn-xs" data-extract-idx="${idx}" title="解压此压缩包">📂 解压</button>` : ""}
-                                    ${canEdit ? `<button type="button" class="btn btn-ghost btn-xs" data-edit-idx="${idx}">✏️ 编辑</button>` : ""}
+                                    ${canTail && (e.ext === ".log" || e.size >= 524288) ? `<button type="button" class="btn btn-secondary btn-xs" data-tail-idx="${idx}" title="实时跟踪文件尾部（支持超大日志文件）">📜 跟踪</button>` : ""}
+                                    ${canEdit && e.size < 2097152 ? `<button type="button" class="btn btn-ghost btn-xs" data-edit-idx="${idx}">✏️ 编辑</button>` : ""}
                                     ${canRun ? `<button type="button" class="btn btn-primary btn-xs" data-run-idx="${idx}">▶ 运行</button>` : ""}
                                     <button type="button" class="btn btn-ghost btn-xs" data-compress-idx="${idx}" title="压缩此项">🗜️</button>
                                     ${!e.isDir ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(getAgentDownloadUrl(s.agentBaseUrl, s.agentToken, e.path))}" target="_blank" title="下载">⬇</a>` : ""}
@@ -692,9 +812,18 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
           loadDir(entry.path);
         } else if (isArchiveName(entry.name, entry.ext)) {
           openExtractModal(entry, curPath);
+        } else if (entry.ext === ".log" && entry.size >= 524288) {
+          openTailModal(entry.path, entry.name);
         } else {
           openFileForEdit(entry.path);
         }
+      };
+    });
+
+    container.querySelectorAll("[data-tail-idx]").forEach((btn) => {
+      btn.onclick = () => {
+        const entry = visibleEntries[Number(btn.getAttribute("data-tail-idx"))];
+        if (entry) openTailModal(entry.path, entry.name);
       };
     });
 

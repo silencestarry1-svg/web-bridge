@@ -45,7 +45,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "5.0.3"
+SERVER_VERSION = "5.1.0"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -224,7 +224,19 @@ def deploy_software_items(
             exp_type = str(dir_spec.get("type") or "ANY").upper()
             min_bytes = int(dir_spec.get("minBytes") or 102400)
             urls = expand_github_mirrors(str(dir_spec.get("url") or ""), mirror)
-            download_file_robust(urls, dl_path, expected_type=exp_type, min_bytes=min_bytes, log_cb=lambda m: log(name, m))
+            try:
+                download_file_robust(
+                    urls,
+                    dl_path,
+                    expected_type=exp_type,
+                    min_bytes=min_bytes,
+                    log_cb=lambda m: log(name, m),
+                    cancel_ev=cancel_ev,
+                )
+            except RuntimeError as exc:
+                if cancel_ev.is_set() or "cancel" in str(exc).lower():
+                    return (name, False, "已中止")
+                raise
 
             if cancel_ev.is_set():
                 return (name, False, "已中止")
@@ -1809,8 +1821,10 @@ def validate_downloaded_file(file_path: Path, expected_type: str = "ANY", min_by
     return True
 
 
-def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_bytes: int = 1024, log_cb=None):
+def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_bytes: int = 1024, log_cb=None, cancel_ev=None):
     dest_path.parent.mkdir(parents=True, exist_ok=True)
+    if cancel_ev is not None and cancel_ev.is_set():
+        raise RuntimeError("cancelled")
     if validate_downloaded_file(dest_path, expected_type, min_bytes):
         mb = round(dest_path.stat().st_size / (1024 * 1024), 2)
         if log_cb:
@@ -1822,18 +1836,25 @@ def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_
     curl = shutil.which("curl.exe") or shutil.which("curl")
     errors = []
 
-    for u in urls:
+    def _cleanup_part():
         try:
             if tmp.exists():
                 tmp.unlink()
         except OSError:
             pass
+
+    for u in urls:
+        if cancel_ev is not None and cancel_ev.is_set():
+            _cleanup_part()
+            raise RuntimeError("cancelled")
+        _cleanup_part()
         if log_cb:
             log_cb(f"downloading: {u}")
         curl_rc = None
         if curl:
+            proc = None
             try:
-                cp = subprocess.run(
+                proc = subprocess.Popen(
                     [
                         curl,
                         "-fsSL",
@@ -1854,17 +1875,55 @@ def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=190,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=0x08000000 if os.name == "nt" else 0,
                 )
-                curl_rc = cp.returncode
+                deadline = time.time() + 190.0
+                while True:
+                    rc_now = proc.poll()
+                    if rc_now is not None:
+                        curl_rc = rc_now
+                        break
+                    if cancel_ev is not None and cancel_ev.is_set():
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=3)
+                        except Exception:
+                            pass
+                        _cleanup_part()
+                        raise RuntimeError("cancelled")
+                    if time.time() > deadline:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=3)
+                        except Exception:
+                            pass
+                        curl_rc = 28
+                        errors.append(f"{u} (curl: timeout)")
+                        break
+                    time.sleep(0.15)
+            except RuntimeError:
+                raise
             except Exception as exc:
                 errors.append(f"{u} (curl: {exc})")
         # Skip redundant urllib retry on the same stalled/timed-out mirror (curl exit 28/7) to fail over fast
         if (not validate_downloaded_file(tmp, expected_type, min_bytes)) and (curl_rc not in (28, 7)):
+            if cancel_ev is not None and cancel_ev.is_set():
+                _cleanup_part()
+                raise RuntimeError("cancelled")
             try:
                 req = urllib.request.Request(u, headers={"User-Agent": ua})
                 with urllib.request.urlopen(req, timeout=18) as resp, open(str(tmp), "wb") as out_f:
-                    shutil.copyfileobj(resp, out_f)
+                    while True:
+                        if cancel_ev is not None and cancel_ev.is_set():
+                            raise RuntimeError("cancelled")
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+            except RuntimeError:
+                _cleanup_part()
+                raise
             except Exception as exc:
                 errors.append(f"{u} (urllib: {exc})")
         if validate_downloaded_file(tmp, expected_type, min_bytes):
@@ -1874,12 +1933,40 @@ def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_
                 log_cb(f"[ok] {dest_path.name} ({mb} MB)")
             return dest_path
 
-    try:
-        if tmp.exists():
-            tmp.unlink()
-    except OSError:
-        pass
+    _cleanup_part()
     raise RuntimeError("all mirrors failed: " + "; ".join(errors[:3]))
+
+
+def read_file_tail(target, max_lines: int = 120, max_bytes: int = 131072, filter_q: str = "") -> dict:
+    target = Path(target)
+    if not target.is_file():
+        raise FileNotFoundError(f"File not found: {target}")
+    size = target.stat().st_size
+    read_from = max(0, size - max(4096, int(max_bytes)))
+    with open(str(target), "rb") as fh:
+        if read_from > 0:
+            fh.seek(read_from)
+        raw = fh.read()
+    text, encoding = decode_bytes_smart(raw)
+    if read_from > 0 and "\n" in text:
+        # Drop partial first line when seeking mid-file
+        text = text.split("\n", 1)[1]
+    lines = text.splitlines()
+    q = str(filter_q or "").strip().lower()
+    if q:
+        lines = [ln for ln in lines if q in ln.lower()]
+    tail_lines = lines[-max(1, min(2000, int(max_lines))):]
+    safe_text = redact_secrets("\n".join(tail_lines))
+    return {
+        "ok": True,
+        "path": str(target),
+        "name": target.name,
+        "size": size,
+        "offset": size,
+        "encoding": encoding,
+        "lineCount": len(tail_lines),
+        "text": safe_text,
+    }
 
 
 def resolve_known_app_path(app_id: str) -> str:
@@ -2741,7 +2828,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/health":
             home = get_sandbox_user_home()
             ign_snap = IGNITION_MANAGER.get_snapshot() if IGNITION_MANAGER else None
-            caps = ["fs", "fs-archive", "terminal", "processes", "apps", "apps-system", "deploy", "clipboard", "tailscale", "upgrade", "vault-sync"]
+            caps = ["fs", "fs-archive", "fs-tail", "terminal", "processes", "apps", "apps-system", "deploy", "clipboard", "tailscale", "ssh-tunnel", "upgrade", "vault-sync"]
             if STATE_STORE:
                 caps.append("state")
             if JOB_MANAGER:
@@ -2868,6 +2955,85 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                 "encoding": encoding,
                 "content": content,
             })
+            return
+
+        if path == "/api/fs/tail":
+            raw_path = (qs.get("path") or [""])[0]
+            lines_n = int((qs.get("lines") or ["120"])[0] or "120")
+            q_str = (qs.get("q") or [""])[0]
+            try:
+                res = read_file_tail(Path(raw_path), max_lines=lines_n, filter_q=q_str)
+                self._send_json(200, res)
+            except FileNotFoundError as exc:
+                self._send_json(404, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/api/fs/tail/stream":
+            raw_path = (qs.get("path") or [""])[0]
+            lines_n = int((qs.get("lines") or ["120"])[0] or "120")
+            q_str = (qs.get("q") or [""])[0].strip().lower()
+            target = Path(raw_path)
+            if not target.is_file():
+                self._send_json(404, {"ok": False, "error": f"File not found: {raw_path}"})
+                return
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            def emit_tail(evt: str, obj: dict):
+                raw = f"event: {evt}\ndata: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
+                self.wfile.write(f"{len(raw):x}\r\n".encode("ascii") + raw + b"\r\n")
+                self.wfile.flush()
+
+            try:
+                init_data = read_file_tail(target, max_lines=lines_n, filter_q=q_str)
+                offset = int(init_data.get("offset") or 0)
+                emit_tail("init", init_data)
+                last_ping = time.time()
+                while True:
+                    time.sleep(0.5)
+                    try:
+                        if not target.is_file():
+                            emit_tail("info", {"message": "文件暂时不存在，等待重建..."})
+                            offset = 0
+                            continue
+                        sz = target.stat().st_size
+                    except (PermissionError, FileNotFoundError):
+                        continue
+                    if sz < offset:
+                        offset = 0
+                        emit_tail("info", {"message": "检测到日志轮转/截断，已从头跟踪..."})
+                    if sz > offset:
+                        read_len = min(sz - offset, 262144)
+                        try:
+                            with open(str(target), "rb") as fh:
+                                fh.seek(offset)
+                                chunk_raw = fh.read(read_len)
+                        except (PermissionError, FileNotFoundError):
+                            continue
+                        offset += len(chunk_raw)
+                        txt, _ = decode_bytes_smart(chunk_raw)
+                        if q_str:
+                            matched = [ln for ln in txt.splitlines() if q_str in ln.lower()]
+                            txt = "\n".join(matched) + ("\n" if matched else "")
+                        if txt:
+                            emit_tail("chunk", {"text": redact_secrets(txt), "offset": offset, "size": sz})
+                    elif time.time() - last_ping >= 10.0:
+                        last_ping = time.time()
+                        ping = b": ping\n\n"
+                        self.wfile.write(f"{len(ping):x}\r\n".encode("ascii") + ping + b"\r\n")
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
             return
 
         if path == "/api/fs/download":

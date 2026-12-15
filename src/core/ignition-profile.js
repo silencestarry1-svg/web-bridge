@@ -8,6 +8,7 @@
 export const DEFAULT_IGNITION_CONFIG = {
   enableKernel: true,
   enableTailscale: true,
+  tailscaleMode: "auto", // auto | service | userspace
   enableSshd: true,
   enableReverseTunnel: false,
   enableSoftware: true,
@@ -46,6 +47,7 @@ export function buildIgnitionPayload(state, overrides = {}) {
     config: {
       enableKernel: Boolean(ic.enableKernel),
       enableTailscale: Boolean(ic.enableTailscale),
+      tailscaleMode: ic.tailscaleMode || "auto",
       enableSshd: Boolean(ic.enableSshd),
       enableReverseTunnel: Boolean(ic.enableReverseTunnel),
       enableSoftware: Boolean(ic.enableSoftware),

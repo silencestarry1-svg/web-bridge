@@ -45,7 +45,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "5.2.1"
+SERVER_VERSION = "5.3.0"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -1236,7 +1236,46 @@ def list_running_processes(query: str = "", limit: int = 120):
 
 
 def get_userspace_tailscale_socket() -> str:
+    if os.name == "nt":
+        return "\\\\.\\pipe\\wb-tailscale-userspace"
     return str(get_sandbox_user_home() / ".web-bridge" / "tailscale" / "tailscaled.sock")
+
+
+def _ts_pipe_present(sock_path: str) -> bool:
+    if not sock_path:
+        return False
+    if os.name == "nt" and sock_path.startswith("\\\\.\\pipe\\"):
+        pipe_name = sock_path[len("\\\\.\\pipe\\"):].lower()
+        try:
+            return any(n.lower() == pipe_name for n in os.listdir("\\\\.\\pipe"))
+        except OSError:
+            return False
+    return os.path.exists(sock_path)
+
+
+def _get_active_ts_prefix() -> tuple:
+    ts = find_tailscale_exe()
+    if not ts:
+        return "", "none", []
+    us_sock = get_userspace_tailscale_socket()
+    us_ready = _ts_pipe_present(us_sock)
+    # Try system service first; if userspace named pipe is active and service isn't running, prefer userspace
+    try:
+        out = subprocess.check_output(
+            [ts, "status", "--json"],
+            stderr=subprocess.DEVNULL,
+            env=get_process_env(),
+            timeout=2.5,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        d = json.loads(decode_console_line(out))
+        if d.get("BackendState") and d.get("BackendState") != "Stopped":
+            return ts, "service", [ts]
+    except Exception:
+        pass
+    if us_ready:
+        return ts, "userspace", [ts, f"--socket={us_sock}"]
+    return ts, "service", [ts]
 
 
 def find_tailscale_exe() -> str:
@@ -1286,10 +1325,10 @@ def get_tailscale_status(listen_port: int = 18999) -> dict:
     data = None
     mode = "service"
     last_err = ""
-    # Try system service socket first (Admin/Wintun mode), then fall back to non-admin userspace socket
+    # Try system service socket first (Admin/Wintun mode), then fall back to non-admin userspace named pipe
     us_sock = get_userspace_tailscale_socket()
     attempts = [("service", [ts, "status", "--json"])]
-    if os.path.exists(us_sock):
+    if _ts_pipe_present(us_sock):
         attempts.append(("userspace", [ts, f"--socket={us_sock}", "status", "--json"]))
     for m_name, cmd in attempts:
         try:
@@ -1297,7 +1336,8 @@ def get_tailscale_status(listen_port: int = 18999) -> dict:
                 cmd,
                 stderr=subprocess.DEVNULL,
                 env=get_process_env(),
-                timeout=4,
+                timeout=3.5,
+                creationflags=0x08000000 if os.name == "nt" else 0,
             )
             data = json.loads(decode_console_line(out))
             mode = m_name
@@ -1371,22 +1411,217 @@ def get_tailscale_status(listen_port: int = 18999) -> dict:
 
 
 def logout_tailscale() -> dict:
-    ts = find_tailscale_exe()
+    ts, mode, prefix = _get_active_ts_prefix()
     if not ts:
         return {"ok": False, "error": "Tailscale CLI not found"}
-    us_sock = get_userspace_tailscale_socket()
-    cmd = [ts, f"--socket={us_sock}", "logout"] if os.path.exists(us_sock) else [ts, "logout"]
     try:
         proc = subprocess.run(
-            cmd,
+            prefix + ["logout"],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             env=get_process_env(),
             timeout=15,
             creationflags=0x08000000 if os.name == "nt" else 0,
         )
-        out = decode_console_line(proc.stdout or b"").strip()
-        return {"ok": proc.returncode == 0, "exitCode": proc.returncode, "output": out}
+        out = redact_secrets(decode_console_line(proc.stdout or b"").strip())
+        return {"ok": proc.returncode == 0, "mode": mode, "exitCode": proc.returncode, "output": out}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def tailscale_down() -> dict:
+    ts, mode, prefix = _get_active_ts_prefix()
+    if not ts:
+        return {"ok": False, "error": "Tailscale CLI not found"}
+    try:
+        proc = subprocess.run(
+            prefix + ["down"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=get_process_env(),
+            timeout=15,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        out = redact_secrets(decode_console_line(proc.stdout or b"").strip())
+        return {"ok": proc.returncode == 0, "mode": mode, "exitCode": proc.returncode, "output": out}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def tailscale_up(auth_key: str = "", hostname: str = "", accept_routes: bool = False, accept_dns: bool = False, use_userspace: bool = False) -> dict:
+    ts, mode, prefix = _get_active_ts_prefix()
+    if not ts:
+        return {"ok": False, "error": "Tailscale CLI not found"}
+    if use_userspace:
+        us_sock = get_userspace_tailscale_socket()
+        if not _ts_pipe_present(us_sock):
+            tsd = find_tailscaled_exe()
+            if not tsd or not SERVICE_MANAGER:
+                return {"ok": False, "error": "未找到 tailscaled.exe 或 WebOS 托管服务不可用"}
+            home = get_sandbox_user_home()
+            state_dir = home / ".web-bridge" / "tailscale"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            tsd_cmd = (
+                f"& '{tsd.replace(chr(39), chr(39)*2)}' -windows-mode=dev -tun=userspace-networking "
+                f"-statedir='{str(state_dir).replace(chr(39), chr(39)*2)}' "
+                f"-socket='{us_sock.replace(chr(39), chr(39)*2)}' "
+                "-socks5-server=127.0.0.1:1055 -outbound-http-proxy-listen=127.0.0.1:1056 -port=0"
+            )
+            SERVICE_MANAGER.start_service(
+                {"id": "tailscale-userspace", "name": "Tailscale Userspace (免驱动)", "command": tsd_cmd, "port": 1055},
+                str(home),
+            )
+            for _ in range(25):
+                if _ts_pipe_present(us_sock):
+                    break
+                time.sleep(0.25)
+        prefix = [ts, f"--socket={us_sock}"]
+        mode = "userspace"
+    elif mode == "service" and os.name == "nt":
+        # Ensure Windows Tailscale service is started if present
+        try:
+            subprocess.run(
+                ["sc.exe", "start", "Tailscale"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+                creationflags=0x08000000,
+            )
+        except Exception:
+            pass
+
+    cmd = list(prefix) + ["up", "--qr=false", f"--accept-dns={'true' if accept_dns else 'false'}"]
+    if mode == "service":
+        cmd.append("--unattended")
+    tmp_kf = None
+    try:
+        clean_k = str(auth_key or "").strip()
+        if clean_k:
+            tmp_dir = get_sandbox_user_home() / ".web-bridge"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            tmp_kf = tmp_dir / f".ts-up-{uuid.uuid4().hex[:6]}"
+            tmp_kf.write_text(clean_k, encoding="utf-8")
+            cmd.extend([f"--auth-key=file:{tmp_kf}", "--timeout=30s"])
+        else:
+            cmd.append("--timeout=12s")
+        clean_h = str(hostname or "").strip()
+        if clean_h:
+            cmd.append(f"--hostname={clean_h}")
+        if accept_routes:
+            cmd.append("--accept-routes")
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=get_process_env(),
+            timeout=42,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        out = redact_secrets(decode_console_line(proc.stdout or b"").strip())
+        st = get_tailscale_status(LISTEN_PORT)
+        return {
+            "ok": proc.returncode == 0 or (st.get("backendState") == "Running"),
+            "mode": mode,
+            "exitCode": proc.returncode,
+            "output": out,
+            "status": st,
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        if tmp_kf:
+            try:
+                tmp_kf.unlink()
+            except OSError:
+                pass
+
+
+def tailscale_ping(target: str, count: int = 3) -> dict:
+    tgt = str(target or "").strip()
+    if not tgt or not re.fullmatch(r"[A-Za-z0-9._:-]{1,120}", tgt):
+        return {"ok": False, "error": "非法的 Ping 目标节点"}
+    ts, mode, prefix = _get_active_ts_prefix()
+    if not ts:
+        return {"ok": False, "error": "Tailscale CLI not found"}
+    cnt = max(1, min(6, int(count or 3)))
+    try:
+        proc = subprocess.run(
+            prefix + ["ping", "-c", str(cnt), "--timeout=6s", tgt],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=get_process_env(),
+            timeout=24,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        out = redact_secrets(decode_console_line(proc.stdout or b"").strip())
+        direct = False
+        via = ""
+        latency_ms = None
+        for ln in out.splitlines():
+            m = re.search(r"pong from .*? via ([^\s]+) in ([0-9.]+)(ms|s)", ln, re.IGNORECASE)
+            if m:
+                via = m.group(1)
+                val = float(m.group(2))
+                unit = m.group(3).lower()
+                latency_ms = round(val * 1000.0 if unit == "s" else val, 1)
+                if not via.upper().startswith("DERP"):
+                    direct = True
+        return {
+            "ok": latency_ms is not None,
+            "target": tgt,
+            "mode": mode,
+            "direct": direct,
+            "via": via or ("timeout" if latency_ms is None else ""),
+            "latencyMs": latency_ms,
+            "output": out,
+        }
+    except Exception as exc:
+        return {"ok": False, "target": tgt, "error": str(exc)}
+
+
+def tailscale_netcheck() -> dict:
+    ts, mode, prefix = _get_active_ts_prefix()
+    if not ts:
+        return {"ok": False, "error": "Tailscale CLI not found"}
+    try:
+        proc = subprocess.run(
+            prefix + ["netcheck"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=get_process_env(),
+            timeout=20,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        out = redact_secrets(decode_console_line(proc.stdout or b"").strip())
+        udp = None
+        ipv4 = ""
+        mapping_varies = None
+        nearest = ""
+        derps = []
+        for ln in out.splitlines():
+            s = ln.strip()
+            if s.startswith("* UDP:"):
+                udp = "true" in s.lower()
+            elif s.startswith("* IPv4:"):
+                ipv4 = s.split(":", 1)[1].strip()
+            elif s.startswith("* MappingVariesByDestIP:"):
+                mapping_varies = "true" in s.lower()
+            elif s.startswith("* Nearest DERP:"):
+                nearest = s.split(":", 1)[1].strip()
+            else:
+                dm = re.match(r"-\s*([a-z0-9]+):\s*([0-9.]+(?:ms|s))\s*\(([^)]+)\)", s, re.IGNORECASE)
+                if dm and len(derps) < 8:
+                    derps.append({"code": dm.group(1), "latency": dm.group(2), "region": dm.group(3)})
+        return {
+            "ok": proc.returncode == 0 or bool(nearest) or bool(derps),
+            "mode": mode,
+            "udp": udp,
+            "ipv4": ipv4,
+            "mappingVaries": mapping_varies,
+            "nearestDerp": nearest,
+            "derps": derps,
+            "output": out,
+        }
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -1956,12 +2191,18 @@ def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_
     raise RuntimeError("all mirrors failed: " + "; ".join(errors[:3]))
 
 
-def read_file_tail(target, max_lines: int = 120, max_bytes: int = 131072, filter_q: str = "") -> dict:
+def read_file_tail(target, max_lines: int = 120, max_bytes: int = None, filter_q: str = "") -> dict:
     target = Path(target)
     if not target.is_file():
         raise FileNotFoundError(f"File not found: {target}")
     size = target.stat().st_size
-    read_from = max(0, size - max(4096, int(max_bytes)))
+    q = str(filter_q or "").strip().lower()
+    if max_bytes is None:
+        # When searching by keyword, scan up to 4 MB backwards instead of 128 KB so matches aren't missed!
+        eff_bytes = 4 * 1024 * 1024 if q else 262144
+    else:
+        eff_bytes = max(4096, min(16 * 1024 * 1024, int(max_bytes)))
+    read_from = max(0, size - eff_bytes)
     with open(str(target), "rb") as fh:
         if read_from > 0:
             fh.seek(read_from)
@@ -1971,9 +2212,10 @@ def read_file_tail(target, max_lines: int = 120, max_bytes: int = 131072, filter
         # Drop partial first line when seeking mid-file
         text = text.split("\n", 1)[1]
     lines = text.splitlines()
-    q = str(filter_q or "").strip().lower()
+    matched_count = len(lines)
     if q:
         lines = [ln for ln in lines if q in ln.lower()]
+        matched_count = len(lines)
     tail_lines = lines[-max(1, min(2000, int(max_lines))):]
     safe_text = redact_secrets("\n".join(tail_lines))
     return {
@@ -1982,6 +2224,8 @@ def read_file_tail(target, max_lines: int = 120, max_bytes: int = 131072, filter
         "name": target.name,
         "size": size,
         "offset": size,
+        "scannedBytes": size - read_from,
+        "matchedCount": matched_count,
         "encoding": encoding,
         "lineCount": len(tail_lines),
         "text": safe_text,
@@ -2847,7 +3091,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/health":
             home = get_sandbox_user_home()
             ign_snap = IGNITION_MANAGER.get_snapshot() if IGNITION_MANAGER else None
-            caps = ["fs", "fs-archive", "fs-tail", "terminal", "processes", "apps", "apps-system", "deploy", "clipboard", "tailscale", "ssh-tunnel", "upgrade", "vault-sync"]
+            caps = ["fs", "fs-archive", "fs-tail", "terminal", "processes", "apps", "apps-system", "deploy", "clipboard", "tailscale", "tailscale-ops", "ssh-tunnel", "upgrade", "vault-sync"]
             if STATE_STORE:
                 caps.append("state")
             if JOB_MANAGER:
@@ -2982,8 +3226,10 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             raw_path = (qs.get("path") or [""])[0]
             lines_n = int((qs.get("lines") or ["120"])[0] or "120")
             q_str = (qs.get("q") or [""])[0]
+            scan_kb_raw = (qs.get("scanKb") or [""])[0]
+            max_b = int(scan_kb_raw) * 1024 if scan_kb_raw.isdigit() else None
             try:
-                res = read_file_tail(Path(raw_path), max_lines=lines_n, filter_q=q_str)
+                res = read_file_tail(Path(raw_path), max_lines=lines_n, max_bytes=max_b, filter_q=q_str)
                 self._send_json(200, res)
             except FileNotFoundError as exc:
                 self._send_json(404, {"ok": False, "error": str(exc)})
@@ -3724,6 +3970,35 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/tailscale/logout":
             res = logout_tailscale()
+            self._send_json(200 if res.get("ok") else 500, res)
+            return
+
+        if path == "/api/tailscale/up":
+            res = tailscale_up(
+                auth_key=str(body.get("authKey") or ""),
+                hostname=str(body.get("hostname") or ""),
+                accept_routes=bool(body.get("acceptRoutes", False)),
+                accept_dns=bool(body.get("acceptDns", False)),
+                use_userspace=bool(body.get("userspace", False)),
+            )
+            self._send_json(200 if res.get("ok") else 500, res)
+            return
+
+        if path == "/api/tailscale/down":
+            res = tailscale_down()
+            self._send_json(200 if res.get("ok") else 500, res)
+            return
+
+        if path == "/api/tailscale/ping":
+            res = tailscale_ping(
+                target=str(body.get("target") or ""),
+                count=int(body.get("count") or 3),
+            )
+            self._send_json(200, res)
+            return
+
+        if path == "/api/tailscale/netcheck":
+            res = tailscale_netcheck()
             self._send_json(200 if res.get("ok") else 500, res)
             return
 

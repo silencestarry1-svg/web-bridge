@@ -21,6 +21,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import socket
 import subprocess
 import threading
@@ -532,13 +533,51 @@ class IgnitionOrchestrator:
                 return
 
             has_admin = bool(self.hooks.get("is_admin", lambda: True)())
+            ts_mode_pref = str(cfg.get("tailscaleMode") or "auto").strip().lower()
+            use_userspace = (ts_mode_pref == "userspace") or (ts_mode_pref == "auto" and not has_admin)
 
-            # ── Non-Admin Userspace Networking Fallback (zero Wintun driver, zero UAC!) ──
-            if not has_admin:
-                self._log("Tailscale", "🔒 检测到当前为非管理员权限，自动切换至 Tailscale Userspace 免驱动模式...")
-                self._update_stage(sid, detail="非管理员模式 · 准备用户态 tailscaled (Userspace)...")
+            # ── Userspace Networking Mode (Zero Wintun kernel driver, Zero Windows Service!) ──
+            if use_userspace:
+                reason_txt = "蓝图已选 Userspace 免驱动模式（不安装 Wintun 虚拟网卡与系统服务）" if has_admin else "检测到当前为非管理员权限，自动切换至 Tailscale Userspace 免驱动模式"
+                self._log("Tailscale", f"🔒 {reason_txt}...")
+                self._update_stage(sid, detail="Userspace 免驱动模式 · 准备便携版 tailscaled...")
+                home = self.hooks["get_sandbox_user_home"]()
                 ts_exe = self.hooks["find_tailscale_exe"]()
                 tsd_exe = self.hooks["find_tailscaled_exe"]()
+                if not ts_exe or not tsd_exe:
+                    # Fast portable MSI administrative extract (extracts tailscale.exe + tailscaled.exe with ZERO driver/service install!)
+                    try:
+                        dl_dir = self.hooks["get_downloads_dir"]()
+                        msi_path = dl_dir / "tailscale-setup-latest-amd64.msi"
+                        self.hooks["download_file_robust"](
+                            ["https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"],
+                            msi_path,
+                            expected_type="MSI",
+                            min_bytes=20_000_000,
+                            log_cb=lambda m: self._log("Tailscale", m),
+                            cancel_ev=self.cancel_ev,
+                        )
+                        extract_root = home / "Tools" / "tailscale-extract"
+                        tools_ts = home / "Tools" / "tailscale"
+                        extract_root.mkdir(parents=True, exist_ok=True)
+                        tools_ts.mkdir(parents=True, exist_ok=True)
+                        self._log("Tailscale", f"📦 正在免安装解包 Tailscale 二进制 (msiexec /a，零驱动零服务) -> {tools_ts} ...")
+                        subprocess.run(
+                            ["msiexec.exe", "/a", str(msi_path), "/qn", f"TARGETDIR={extract_root}"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=90,
+                            creationflags=0x08000000 if os.name == "nt" else 0,
+                        )
+                        for bin_name in ("tailscale.exe", "tailscaled.exe"):
+                            found_b = next(extract_root.rglob(bin_name), None)
+                            if found_b and found_b.is_file():
+                                shutil.copy2(str(found_b), str(tools_ts / bin_name))
+                        shutil.rmtree(str(extract_root), ignore_errors=True)
+                        ts_exe = self.hooks["find_tailscale_exe"]()
+                        tsd_exe = self.hooks["find_tailscaled_exe"]()
+                    except Exception as exc:
+                        self._log("Tailscale", f"⚠️ MSI 免安装解包失败 ({exc})，尝试 Scoop 用户级便携安装...")
                 if not ts_exe or not tsd_exe:
                     mirror = str(cfg.get("softwareMirror") if cfg.get("softwareMirror") is not None else "https://ghfast.top/")
                     self._log("Tailscale", "正在通过用户级 Scoop 安装便携版 Tailscale (无需管理员权限)...")
@@ -555,12 +594,11 @@ class IgnitionOrchestrator:
                         sid,
                         status="blocked",
                         finishedAt=int(time.time() * 1000),
-                        detail="非管理员且未能安装便携版 Tailscale，已保留本地 WebOS 可用",
+                        detail="未能获取便携版 Tailscale，已保留本地 WebOS 可用",
                         meta={"mode": "blocked"},
                     )
                     return
 
-                home = self.hooks["get_sandbox_user_home"]()
                 state_dir = home / ".web-bridge" / "tailscale"
                 state_dir.mkdir(parents=True, exist_ok=True)
                 sock_path = self.hooks["get_userspace_tailscale_socket"]()
@@ -570,38 +608,57 @@ class IgnitionOrchestrator:
                         f"& '{tsd_exe.replace(chr(39), chr(39)*2)}' -windows-mode=dev -tun=userspace-networking "
                         f"-statedir='{str(state_dir).replace(chr(39), chr(39)*2)}' "
                         f"-socket='{sock_path.replace(chr(39), chr(39)*2)}' "
-                        "-socks5-server=127.0.0.1:1055 -port=0"
+                        "-socks5-server=127.0.0.1:1055 -outbound-http-proxy-listen=127.0.0.1:1056 -port=0"
                     )
                     svc_mgr.start_service(
                         {"id": "tailscale-userspace", "name": "Tailscale Userspace (免驱动)", "command": tsd_cmd, "port": 1055},
                         str(home),
                     )
-                    self._log("Tailscale", f"🚀 已通过 WebOS 托管启动用户态 tailscaled (SOCKS5 127.0.0.1:1055)")
-                for _ in range(20):
-                    if os.path.exists(sock_path):
+                    self._log("Tailscale", "🚀 已启动用户态 tailscaled（零 Wintun 驱动 · SOCKS5 :1055 · HTTP :1056）")
+                for _ in range(25):
+                    if os.name == "nt" and sock_path.startswith("\\\\.\\pipe\\"):
+                        pn = sock_path[len("\\\\.\\pipe\\"):].lower()
+                        try:
+                            if any(n.lower() == pn for n in os.listdir("\\\\.\\pipe")):
+                                break
+                        except OSError:
+                            pass
+                    elif os.path.exists(sock_path):
                         break
-                    time.sleep(0.3)
+                    time.sleep(0.25)
 
-                up_args = [ts_exe, f"--socket={sock_path}", "up", "--qr=false", "--accept-dns=false", "--timeout=12s"]
+                up_args = [ts_exe, f"--socket={sock_path}", "up", "--qr=false", "--accept-dns=false"]
                 ts_key = str(deploy_profile.get("tsAuthKey") or "").strip()
                 ts_host = str(deploy_profile.get("tsHostname") or "").strip()
-                if ts_key:
-                    up_args.append(f"--auth-key={ts_key}")
-                if ts_host:
-                    up_args.append(f"--hostname={ts_host}")
-                if deploy_profile.get("tsAcceptRoutes"):
-                    up_args.append("--accept-routes")
-                up_proc = subprocess.run(
-                    up_args,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    env=self.hooks["get_process_env"](),
-                    timeout=35,
-                    creationflags=0x08000000 if os.name == "nt" else 0,
-                )
-                up_out = self.hooks["decode_console_line"](up_proc.stdout or b"")
-                if up_out.strip():
-                    self._log("Tailscale", up_out)
+                tmp_us_key = None
+                try:
+                    if ts_key:
+                        tmp_us_key = self.data_dir / f".ts-us-key-{uuid.uuid4().hex[:6]}"
+                        tmp_us_key.write_text(ts_key, encoding="utf-8")
+                        up_args.extend([f"--auth-key=file:{tmp_us_key}", "--timeout=30s"])
+                    else:
+                        up_args.append("--timeout=12s")
+                    if ts_host:
+                        up_args.append(f"--hostname={ts_host}")
+                    if deploy_profile.get("tsAcceptRoutes"):
+                        up_args.append("--accept-routes")
+                    up_proc = subprocess.run(
+                        up_args,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        env=self.hooks["get_process_env"](),
+                        timeout=40,
+                        creationflags=0x08000000 if os.name == "nt" else 0,
+                    )
+                    up_out = self.hooks["decode_console_line"](up_proc.stdout or b"")
+                    if up_out.strip():
+                        self._log("Tailscale", up_out)
+                finally:
+                    if tmp_us_key:
+                        try:
+                            tmp_us_key.unlink()
+                        except OSError:
+                            pass
 
                 after_us = ts_fn()
                 ip_us = str(after_us.get("selfIp") or "")

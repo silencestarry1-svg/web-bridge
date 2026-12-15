@@ -606,7 +606,7 @@ export function createWebOsView({
           </div>
         </div>
 
-        <div style="display:grid;grid-template-columns:1fr 180px;gap:8px;margin-top:10px">
+        <div style="display:grid;grid-template-columns:1fr 165px 210px;gap:8px;margin-top:10px">
           <div class="param-field">
             <label for="bp-ts-key">Tailscale AuthKey（可选：填好全自动静默入网；留空自动给出 1 秒点击授权链接）</label>
             <input type="text" id="bp-ts-key" value="${escapeHtml(dp.tsAuthKey || "")}" placeholder="tskey-auth-..." spellcheck="false" />
@@ -614,6 +614,14 @@ export function createWebOsView({
           <div class="param-field">
             <label for="bp-ts-host">Tailscale 节点名（可选）</label>
             <input type="text" id="bp-ts-host" value="${escapeHtml(dp.tsHostname || "")}" placeholder="sandbox-01" spellcheck="false" />
+          </div>
+          <div class="param-field">
+            <label for="bp-ts-mode">Tailscale 运行模式</label>
+            <select id="bp-ts-mode" style="height:34px;border:1px solid var(--border-strong);border-radius:6px;padding:0 8px">
+              <option value="auto" ${(ic.tailscaleMode || "auto") === "auto" ? "selected" : ""}>自动（管理员服务/无权免驱动）</option>
+              <option value="userspace" ${ic.tailscaleMode === "userspace" ? "selected" : ""}>Userspace 免驱动（零 Wintun 网卡）</option>
+              <option value="service" ${ic.tailscaleMode === "service" ? "selected" : ""}>系统服务（Wintun 虚拟网卡）</option>
+            </select>
           </div>
         </div>
 
@@ -686,6 +694,9 @@ export function createWebOsView({
 
     const tsHost = box.querySelector("#bp-ts-host");
     if (tsHost) tsHost.oninput = () => store.updateDeployProfile({ tsHostname: tsHost.value.trim() }, false);
+
+    const tsMode = box.querySelector("#bp-ts-mode");
+    if (tsMode) tsMode.onchange = () => store.updateIgnitionConfig({ tailscaleMode: tsMode.value });
 
     const sshKeys = box.querySelector("#bp-ssh-keys");
     if (sshKeys) sshKeys.oninput = () => store.updateDeployProfile({ sshPubKeys: sshKeys.value }, false);

@@ -280,8 +280,9 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
     const s = store.getState();
     let stream = null;
     let paused = false;
-    let bufText = "";
+    let rawBuf = "";
     let filterQ = "";
+    let deepResultText = null;
 
     const backdrop = document.createElement("div");
     backdrop.className = "wb-modal-backdrop";
@@ -294,6 +295,7 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
           </div>
           <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">
             <span class="badge badge-blue" id="tail-meta">连接中...</span>
+            <span class="badge" id="tail-match" style="display:none"></span>
             ${onWatchInLogs ? `<button type="button" class="btn btn-primary btn-xs" id="tail-pin-watch">➕ 加入日志监控</button>` : ""}
             <button type="button" class="btn btn-secondary btn-xs" id="tail-pause">⏸ 暂停滚动</button>
             <button type="button" class="btn btn-secondary btn-xs" id="tail-copy">📋 复制日志</button>
@@ -301,9 +303,10 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
             <button type="button" class="btn btn-ghost btn-xs" id="tail-close">✕</button>
           </div>
         </div>
-        <div style="display:flex;gap:6px;margin-bottom:8px">
-          <input type="text" id="tail-q" class="fs-path-input" placeholder="可选：输入关键词过滤并回车重新跟踪（不区分大小写，支持超大日志零卡顿）..." spellcheck="false" />
-          <button type="button" class="btn btn-primary btn-sm" id="tail-apply-q">🔍 过滤</button>
+        <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap">
+          <input type="text" id="tail-q" class="fs-path-input" placeholder="输入关键词即时过滤已收到的日志（零断流、不清空）；点右侧「深搜」扫描文件末尾 4 MB..." spellcheck="false" />
+          <button type="button" class="btn btn-ghost btn-sm" id="tail-clear-q" style="display:none">✕ 清除</button>
+          <button type="button" class="btn btn-primary btn-sm" id="tail-deep-q" title="向服务端扫描文件末尾 4 MB 历史日志">🔎 深搜 4MB</button>
         </div>
         <pre id="tail-pre" class="ign-log-pre" style="max-height:62vh;min-height:280px">(正在接入实时日志流...)</pre>
       </div>
@@ -312,8 +315,36 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
 
     const preEl = backdrop.querySelector("#tail-pre");
     const metaEl = backdrop.querySelector("#tail-meta");
+    const matchEl = backdrop.querySelector("#tail-match");
     const pauseBtn = backdrop.querySelector("#tail-pause");
     const qInput = backdrop.querySelector("#tail-q");
+    const clearQBtn = backdrop.querySelector("#tail-clear-q");
+
+    const renderView = () => {
+      if (deepResultText !== null) {
+        preEl.textContent = deepResultText;
+        if (!paused) preEl.scrollTop = preEl.scrollHeight;
+        return;
+      }
+      const q = filterQ.trim().toLowerCase();
+      if (clearQBtn) clearQBtn.style.display = q ? "inline-flex" : "none";
+      if (!q) {
+        if (matchEl) matchEl.style.display = "none";
+        preEl.textContent = rawBuf || "(文件末尾暂无内容，持续等待新日志...)";
+      } else {
+        const allLines = rawBuf ? rawBuf.split(/\r?\n/) : [];
+        const matched = allLines.filter((ln) => ln.toLowerCase().includes(q));
+        if (matchEl) {
+          matchEl.style.display = "inline-flex";
+          matchEl.className = matched.length ? "badge badge-green" : "badge badge-red";
+          matchEl.textContent = `命中 ${matched.length}/${allLines.length} 行`;
+        }
+        preEl.textContent = matched.length
+          ? matched.join("\n")
+          : `(当前屏幕缓存的 ${allLines.length} 行中暂未命中 "${filterQ}" — 点「🔎 深搜 4MB」扫描磁盘更早日志，或点「✕ 清除」恢复全部日志)`;
+      }
+      if (!paused) preEl.scrollTop = preEl.scrollHeight;
+    };
 
     const close = () => {
       if (stream) {
@@ -325,41 +356,41 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
 
     const startStream = () => {
       if (stream) stream.close();
-      bufText = "";
-      preEl.textContent = "(正在读取末尾 150 行并接入实时流...)";
+      deepResultText = null;
+      rawBuf = "";
+      preEl.textContent = "(正在读取末尾 180 行并接入实时流...)";
       metaEl.className = "badge badge-blue";
       metaEl.textContent = "⏳ 接入中...";
       stream = subscribeFileTailStream({
         baseUrl: s.agentBaseUrl,
         token: s.agentToken,
         path: filePath,
-        lines: 150,
-        q: filterQ,
+        lines: 180,
+        q: "",
         onInit: (d) => {
-          bufText = d.text || "";
-          preEl.textContent = bufText || "(文件末尾暂无匹配内容，持续等待新日志...)";
+          rawBuf = d.text || "";
           metaEl.className = "badge badge-green";
           metaEl.textContent = `🟢 跟踪中 · ${formatBytes(d.size || 0)}`;
-          if (!paused) preEl.scrollTop = preEl.scrollHeight;
+          renderView();
         },
         onChunk: (d) => {
           if (!d || !d.text) return;
-          bufText += (bufText && !bufText.endsWith("\n") ? "\n" : "") + d.text;
-          if (bufText.length > 140000) bufText = bufText.slice(-110000);
-          preEl.textContent = bufText;
+          rawBuf += (rawBuf && !rawBuf.endsWith("\n") ? "\n" : "") + d.text;
+          if (rawBuf.length > 260000) rawBuf = rawBuf.slice(-210000);
           metaEl.textContent = `🟢 跟踪中 · ${formatBytes(d.size || 0)}`;
-          if (!paused) preEl.scrollTop = preEl.scrollHeight;
+          renderView();
         },
         onInfo: (d) => {
           if (d && d.message) {
-            bufText += `\n--- ${d.message} ---\n`;
-            preEl.textContent = bufText;
+            rawBuf += `\n--- ${d.message} ---\n`;
+            renderView();
           }
         },
         onError: (err) => {
           metaEl.className = "badge badge-red";
-          metaEl.textContent = "❌ 流已断开";
-          showToast("日志跟踪中断: " + err.message, 3200);
+          metaEl.textContent = "🔴 流已断开（已保留缓存）";
+          rawBuf += `\n--- ⚠️ 实时流断开 (${err.message})，以上已收到的全部日志均已保留，可继续搜索或复制 ---\n`;
+          renderView();
         }
       });
     };
@@ -381,22 +412,66 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
       if (!paused) preEl.scrollTop = preEl.scrollHeight;
     };
     backdrop.querySelector("#tail-clear").onclick = () => {
-      bufText = "";
-      preEl.textContent = "";
+      deepResultText = null;
+      rawBuf = "";
+      renderView();
     };
     backdrop.querySelector("#tail-copy").onclick = async () => {
-      const txt = bufText || preEl.textContent || "";
+      const txt = preEl.textContent || "";
       if (!txt.trim()) return showToast("暂无日志可复制");
       const ok = await copyTextSafe(txt);
       showToast(ok ? `✅ 已复制日志（${txt.trim().split(/\r?\n/).length} 行）` : "复制失败");
     };
-    const applyFilter = () => {
-      filterQ = qInput.value.trim();
-      startStream();
+    qInput.addEventListener("input", () => {
+      deepResultText = null;
+      filterQ = qInput.value;
+      renderView();
+    });
+    if (clearQBtn) {
+      clearQBtn.onclick = () => {
+        qInput.value = "";
+        filterQ = "";
+        deepResultText = null;
+        renderView();
+      };
+    }
+    const runDeepSearch = async () => {
+      const q = qInput.value.trim();
+      if (!q) {
+        deepResultText = null;
+        filterQ = "";
+        renderView();
+        return;
+      }
+      filterQ = q;
+      try {
+        const res = await agentGet(
+          s.agentBaseUrl,
+          s.agentToken,
+          `/api/fs/tail?path=${encodeURIComponent(filePath)}&lines=400&scanKb=4096&q=${encodeURIComponent(q)}`
+        );
+        if (res && res.ok) {
+          const cnt = res.lineCount || 0;
+          const scannedMb = ((res.scannedBytes || 0) / 1048576).toFixed(2);
+          if (cnt > 0) {
+            deepResultText = `=== 🔎 磁盘深搜 "${q}"（扫描末尾 ${scannedMb} MB，命中 ${res.matchedCount || cnt} 行，展示末尾 ${cnt} 行；修改或清空搜索框即返回实时缓存）===\n\n${res.text}`;
+            if (matchEl) {
+              matchEl.style.display = "inline-flex";
+              matchEl.className = "badge badge-green";
+              matchEl.textContent = `深搜命中 ${res.matchedCount || cnt} 行`;
+            }
+            renderView();
+          } else {
+            showToast(`末尾 ${scannedMb} MB 未命中 "${q}"，已保留当前屏幕日志`, 3200);
+          }
+        }
+      } catch (err) {
+        showToast(`服务端深搜失败 (${err.message})，当前屏幕缓存已完整保留`, 3600);
+      }
     };
-    backdrop.querySelector("#tail-apply-q").onclick = applyFilter;
+    backdrop.querySelector("#tail-deep-q").onclick = runDeepSearch;
     qInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") applyFilter();
+      if (e.key === "Enter") runDeepSearch();
     });
 
     startStream();

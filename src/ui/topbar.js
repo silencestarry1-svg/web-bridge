@@ -1,5 +1,13 @@
 import { escapeHtml, copyTextSafe, showToast } from "./dom.js";
-import { inspectBrowserContext, isTailscaleHost, checkAgentHealth } from "../core/transport.js";
+import {
+  inspectBrowserContext,
+  isTailscaleHost,
+  checkAgentHealth,
+  tailscaleUp,
+  tailscaleDown,
+  tailscalePing,
+  tailscaleNetcheck
+} from "../core/transport.js";
 
 export function createTopbar({
   container,
@@ -19,7 +27,11 @@ export function createTopbar({
   function openTailscaleModal() {
     const state = store.getState();
     const peerProbeMap = new Map(); // ip -> { online, latencyMs, version }
+    const peerPingMap = new Map(); // ip -> { loading, ok, direct, via, latencyMs, error }
     let autoProbing = false;
+    let netcheckLoading = false;
+    let netcheckData = null;
+    let opsBusy = false;
     let sshUser = "cloudgame0";
     try {
       sshUser = localStorage.getItem("wb_ts_ssh_user") || "cloudgame0";
@@ -99,7 +111,7 @@ export function createTopbar({
                   : !ts
                   ? `<span class="badge">读取中...</span>`
                   : ts.installed && ts.backendState === "Running"
-                  ? `<span class="badge badge-green">🟢 Running · ${escapeHtml(selfShort || selfInfo.hostName)} (${escapeHtml(selfIp)})</span>`
+                  ? `<span class="badge badge-green">🟢 Running · ${ts.mode === "userspace" ? "Userspace 免驱动" : "Wintun 服务"} · ${escapeHtml(selfShort || selfInfo.hostName)} (${escapeHtml(selfIp)})</span>`
                   : ts.installed
                   ? `<span class="badge badge-red">🟠 ${escapeHtml(ts.backendState || "Stopped")}</span>`
                   : `<span class="badge">⚪ 本机未安装 Tailscale</span>`
@@ -115,19 +127,46 @@ export function createTopbar({
                          : ""
                      }
                      <code style="background:#fff;padding:2px 6px;border-radius:4px;border:1px solid #a7f3d0;user-select:all">${escapeHtml(selfAgentUrl)}</code>
+                     ${ts.mode === "userspace" ? ` · <span class="badge badge-blue">SOCKS5 127.0.0.1:1055</span>` : ""}
                    </div>
                    <div style="display:flex;gap:6px;flex-wrap:wrap">
                      <button type="button" class="btn btn-success btn-xs" id="tsm-copy-url">📋 复制 ${selfDnsUrl ? "MagicDNS" : "远程"}地址</button>
                      ${selfDnsUrl ? `<button type="button" class="btn btn-secondary btn-xs" id="tsm-copy-ip-url">📋 复制 IP 地址</button>` : ""}
                      <button type="button" class="btn btn-secondary btn-xs" id="tsm-copy-ssh">🔐 复制 ssh ${escapeHtml(userName)}@${escapeHtml(selfSshTarget)}</button>
+                     <button type="button" class="btn btn-secondary btn-xs" id="tsm-netcheck" ${netcheckLoading ? "disabled" : ""}>${netcheckLoading ? "⏳ 诊断中..." : "📡 网络诊断 (Netcheck)"}</button>
                      <button type="button" class="btn btn-secondary btn-xs" id="tsm-fw">🛡️ 放行 18999 防火墙</button>
                      <button type="button" class="btn btn-secondary btn-xs" id="tsm-serve">🔗 tailscale serve</button>
+                     <button type="button" class="btn btn-secondary btn-xs" id="tsm-down" ${opsBusy ? "disabled" : ""} title="临时暂停组网但保留登录态">⏹ 暂停 (down)</button>
                      <button type="button" class="btn btn-ghost btn-xs" style="color:#b91c1c" id="tsm-logout" title="退出当前沙箱前注销 Tailscale，立即释放节点名，不影响其他在线机器">🚪 注销释放节点</button>
                    </div>`
                 : `<div style="font-size:12px;color:var(--text-secondary);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                     <span>当前机器尚未连入 Tailscale（如果你正在手机/Mac 上用 Tailscale 远程连云机，可在下方直接添加目标云机的 <code>100.x</code> 地址）。</span>
-                     <button type="button" class="btn btn-primary btn-xs" id="tsm-goto-install">🌐 去装 Tailscale</button>
+                     <span>${ts && ts.installed ? `Tailscale 已安装但当前处于 ${escapeHtml(ts.backendState || "Stopped")} 状态。` : "当前机器尚未连入 Tailscale（如果你正在手机/Mac 上用 Tailscale 远程连云机，可在下方直接添加目标云机的 100.x 地址）。"}</span>
+                     <div style="display:flex;gap:6px;flex-wrap:wrap">
+                       ${ts && ts.installed ? `<button type="button" class="btn btn-success btn-xs" id="tsm-up" ${opsBusy ? "disabled" : ""}>${opsBusy ? "⏳ 启动中..." : "▶ 启动并入网 (up)"}</button>` : ""}
+                       ${ts && ts.installed ? `<button type="button" class="btn btn-secondary btn-xs" id="tsm-netcheck" ${netcheckLoading ? "disabled" : ""}>📡 Netcheck</button>` : ""}
+                       <button type="button" class="btn btn-primary btn-xs" id="tsm-goto-install">🌐 ${ts && ts.installed ? "高级命令" : "去装 Tailscale"}</button>
+                     </div>
                    </div>`
+            }
+            ${
+              netcheckData
+                ? `<div style="margin-top:8px;padding:8px 10px;border-radius:7px;background:#fff;border:1px solid var(--border);font-size:11.5px">
+                     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px">
+                       <strong>📡 Tailscale Netcheck</strong>
+                       <span class="badge ${netcheckData.udp ? "badge-green" : "badge-red"}">UDP: ${netcheckData.udp ? "通" : "受限"}</span>
+                       <span class="badge ${netcheckData.mappingVaries ? "badge-red" : "badge-green"}">NAT: ${netcheckData.mappingVaries ? "对称(难直连)" : "锥形(易直连)"}</span>
+                       ${netcheckData.nearestDerp ? `<span class="badge badge-blue">最近 DERP: ${escapeHtml(netcheckData.nearestDerp)}</span>` : ""}
+                       ${netcheckData.ipv4 ? `<span style="font-family:var(--font-mono);color:var(--text-muted)">${escapeHtml(netcheckData.ipv4)}</span>` : ""}
+                     </div>
+                     ${
+                       netcheckData.derps && netcheckData.derps.length
+                         ? `<div style="display:flex;gap:5px;flex-wrap:wrap">
+                              ${netcheckData.derps.map((d) => `<span class="badge" style="font-family:var(--font-mono)">${escapeHtml(d.code)}: ${escapeHtml(d.latency)} (${escapeHtml(d.region)})</span>`).join("")}
+                            </div>`
+                         : ""
+                     }
+                   </div>`
+                : ""
             }
           </div>
 
@@ -156,6 +195,7 @@ export function createTopbar({
                      ${peers
                        .map((p) => {
                          const probe = peerProbeMap.get(p.ip);
+                         const pingInfo = peerPingMap.get(p.ip);
                          const displayName = p.shortName || p.hostName || p.ip;
                          const sshTarget = (ts && ts.magicDnsSuffix && p.shortName) ? p.shortName : p.ip;
                          const isCurrent = s.agentBaseUrl.includes(p.ip) || (p.shortName && s.agentBaseUrl.includes(`//${p.shortName}:`));
@@ -168,8 +208,17 @@ export function createTopbar({
                                ${
                                  probe
                                    ? probe.online
-                                     ? `<span class="badge badge-green" style="margin-left:4px">WB v${escapeHtml(probe.version || "4")} (${probe.latencyMs}ms)</span>`
+                                     ? `<span class="badge badge-green" style="margin-left:4px">WB v${escapeHtml(probe.version || "5")} (${probe.latencyMs}ms)</span>`
                                      : `<span class="badge" style="margin-left:4px">未起 :18999</span>`
+                                   : ""
+                               }
+                               ${
+                                 pingInfo
+                                   ? pingInfo.loading
+                                     ? `<span class="badge badge-blue" style="margin-left:4px">⏳ Ping...</span>`
+                                     : pingInfo.ok
+                                     ? `<span class="badge ${pingInfo.direct ? "badge-green" : "badge-blue"}" style="margin-left:4px" title="${escapeHtml(pingInfo.output || "")}">${pingInfo.direct ? "⚡ 直连" : "🌐 " + escapeHtml(pingInfo.via)} ${pingInfo.latencyMs}ms</span>`
+                                     : `<span class="badge badge-red" style="margin-left:4px" title="${escapeHtml(pingInfo.output || pingInfo.error || "")}">❌ 超时</span>`
                                    : ""
                                }
                              </div>
@@ -178,6 +227,7 @@ export function createTopbar({
                                  ${isCurrent ? "✅ 当前" : "🔌 切控"}
                                </button>
                                <a class="btn btn-secondary btn-xs" href="http://${escapeHtml(p.ip)}:18999/" target="_blank" rel="noopener" title="新标签直接打开该节点的同源 WebOS">↗ 直开</a>
+                               <button type="button" class="btn btn-secondary btn-xs" data-ts-ping="${escapeHtml(p.ip)}" title="实测直连 UDP 还是走 DERP 中继">📡 Ping</button>
                                <button type="button" class="btn btn-secondary btn-xs" data-ts-ssh="${escapeHtml(sshTarget)}" title="一键复制 ssh 命令（自动用 MagicDNS 唯一名）">🔐 SSH</button>
                                <button type="button" class="btn btn-ghost btn-xs" data-ts-save="${escapeHtml(p.ip)}" data-ts-name="${escapeHtml(displayName)}" title="收藏到常用节点">⭐</button>
                              </div>
@@ -269,6 +319,78 @@ export function createTopbar({
       if (fwBtn && typeof onOpenFirewall === "function") {
         fwBtn.onclick = () => onOpenFirewall();
       }
+      const ncBtn = backdrop.querySelector("#tsm-netcheck");
+      if (ncBtn) {
+        ncBtn.onclick = async () => {
+          netcheckLoading = true;
+          renderModal();
+          try {
+            const res = await tailscaleNetcheck(s.agentBaseUrl, s.agentToken);
+            netcheckData = res;
+            showToast(res && res.nearestDerp ? `📡 最近 DERP: ${res.nearestDerp}` : "Netcheck 完成");
+          } catch (err) {
+            showToast("Netcheck 失败: " + err.message, 3200);
+          } finally {
+            netcheckLoading = false;
+            if (document.body.contains(backdrop)) renderModal();
+          }
+        };
+      }
+      const upBtn = backdrop.querySelector("#tsm-up");
+      if (upBtn) {
+        upBtn.onclick = async () => {
+          opsBusy = true;
+          renderModal();
+          try {
+            const dp = s.deployProfile || {};
+            const res = await tailscaleUp(s.agentBaseUrl, s.agentToken, {
+              authKey: dp.tsAuthKey || "",
+              hostname: dp.tsHostname || "",
+              acceptRoutes: Boolean(dp.tsAcceptRoutes),
+              acceptDns: false,
+              userspace: (s.ignitionConfig && s.ignitionConfig.tailscaleMode) === "userspace"
+            });
+            showToast(res && res.ok ? "✅ Tailscale 已启动入网" : "启动提示: " + ((res && (res.output || res.error)) || ""), 3200);
+            if (typeof onRefreshTailscale === "function") await onRefreshTailscale({ notify: false });
+          } catch (err) {
+            showToast("启动失败: " + err.message, 3400);
+          } finally {
+            opsBusy = false;
+            if (document.body.contains(backdrop)) renderModal();
+          }
+        };
+      }
+      const downBtn = backdrop.querySelector("#tsm-down");
+      if (downBtn) {
+        downBtn.onclick = async () => {
+          opsBusy = true;
+          renderModal();
+          try {
+            const res = await tailscaleDown(s.agentBaseUrl, s.agentToken);
+            showToast(res && res.ok ? "⏹ Tailscale 已暂停组网（保留登录态）" : "暂停失败: " + ((res && (res.error || res.output)) || ""));
+            if (typeof onRefreshTailscale === "function") await onRefreshTailscale({ notify: false });
+          } catch (err) {
+            showToast("暂停失败: " + err.message, 3400);
+          } finally {
+            opsBusy = false;
+            if (document.body.contains(backdrop)) renderModal();
+          }
+        };
+      }
+      backdrop.querySelectorAll("[data-ts-ping]").forEach((btn) => {
+        btn.onclick = async () => {
+          const ip = btn.getAttribute("data-ts-ping");
+          peerPingMap.set(ip, { loading: true });
+          renderModal();
+          try {
+            const res = await tailscalePing(s.agentBaseUrl, s.agentToken, ip, 3);
+            peerPingMap.set(ip, res || { ok: false, error: "无响应" });
+          } catch (err) {
+            peerPingMap.set(ip, { ok: false, error: err.message });
+          }
+          if (document.body.contains(backdrop)) renderModal();
+        };
+      });
       const serveBtn = backdrop.querySelector("#tsm-serve");
       if (serveBtn && typeof onExposeTailscaleServe === "function") {
         serveBtn.onclick = () => {

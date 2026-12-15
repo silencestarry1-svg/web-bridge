@@ -31,7 +31,9 @@ export function createLogsView({ container, store, onJumpToSystem }) {
   let stream = null;
   let streamStatus = "idle"; // idle | connecting | streaming | error
   let streamSize = 0;
-  let streamText = "";
+  let rawBuffer = ""; // Full unfiltered SSE log buffer (NEVER wiped by filter or disconnect!)
+  let deepSearchResult = null; // Non-null when viewing a 4 MB server-side deep search snapshot
+  let deepSearching = false;
   let filterQ = "";
   let tailLines = 180;
   let paused = false;
@@ -65,12 +67,61 @@ export function createLogsView({ container, store, onJumpToSystem }) {
     return items[0];
   }
 
+  function computeDisplayedText() {
+    if (deepSearchResult !== null) {
+      return {
+        text: deepSearchResult.text,
+        matchLabel: `深搜命中 ${deepSearchResult.matchedCount} 行 (${deepSearchResult.scannedMb} MB)`,
+        matchOk: deepSearchResult.matchedCount > 0,
+        isFiltered: true
+      };
+    }
+    const q = String(filterQ || "").trim().toLowerCase();
+    if (!q) {
+      return {
+        text: rawBuffer || "(暂无日志内容，持续等待新输出...)",
+        matchLabel: "",
+        matchOk: true,
+        isFiltered: false
+      };
+    }
+    const lines = rawBuffer ? rawBuffer.split(/\r?\n/) : [];
+    const matched = lines.filter((ln) => ln.toLowerCase().includes(q));
+    return {
+      text: matched.length
+        ? matched.join("\n")
+        : `(当前屏幕缓存的 ${lines.length} 行中未命中 "${filterQ}" — 点「🔎 深搜 4MB」扫描磁盘更早日志，或点「✕ 清除」恢复全部日志)`,
+      matchLabel: `当前缓存命中 ${matched.length}/${lines.length} 行`,
+      matchOk: matched.length > 0,
+      isFiltered: true
+    };
+  }
+
   function updateViewerDomOnly() {
     const pre = container.querySelector("#logs-viewer-pre");
     const badge = container.querySelector("#logs-stream-badge");
+    const matchBadge = container.querySelector("#logs-match-badge");
+    const clearQBtn = container.querySelector("#lv-clear-q");
+    const backLiveBtn = container.querySelector("#lv-back-live");
+    const disp = computeDisplayedText();
     if (pre) {
-      pre.textContent = streamText || "(暂无匹配日志内容，持续等待新输出...)";
+      pre.textContent = disp.text;
       if (!paused) pre.scrollTop = pre.scrollHeight;
+    }
+    if (matchBadge) {
+      if (disp.isFiltered) {
+        matchBadge.style.display = "inline-flex";
+        matchBadge.className = disp.matchOk ? "badge badge-green" : "badge badge-red";
+        matchBadge.textContent = disp.matchLabel;
+      } else {
+        matchBadge.style.display = "none";
+      }
+    }
+    if (clearQBtn) {
+      clearQBtn.style.display = (filterQ.trim() || deepSearchResult !== null) ? "inline-flex" : "none";
+    }
+    if (backLiveBtn) {
+      backLiveBtn.style.display = deepSearchResult !== null ? "inline-flex" : "none";
     }
     if (badge) {
       if (streamStatus === "streaming") {
@@ -81,7 +132,7 @@ export function createLogsView({ container, store, onJumpToSystem }) {
         badge.textContent = "⏳ 接入中...";
       } else if (streamStatus === "error") {
         badge.className = "badge badge-red";
-        badge.textContent = "🔴 流已断开";
+        badge.textContent = "🔴 流已断开（已保留缓存）";
       } else {
         badge.className = "badge";
         badge.textContent = "⚪ 未连接";
@@ -93,8 +144,9 @@ export function createLogsView({ container, store, onJumpToSystem }) {
     const s = store.getState();
     if (!item || !s.agentHealth || !s.agentHealth.online) return;
     stopStream();
+    deepSearchResult = null;
     streamStatus = "connecting";
-    streamText = item.kind === "win_event" ? "(正在采集 Windows 事件日志快照...)" : "(正在接入实时日志流...)";
+    rawBuffer = item.kind === "win_event" ? "(正在采集 Windows 事件日志快照...)" : "(正在接入实时日志流...)";
     streamSize = item.size || 0;
     updateViewerDomOnly();
 
@@ -114,21 +166,23 @@ export function createLogsView({ container, store, onJumpToSystem }) {
         }
       } catch (err) {
         streamStatus = "error";
-        streamText = `采集 Windows 事件日志失败: ${err.message}`;
+        rawBuffer = `采集 Windows 事件日志失败: ${err.message}`;
         updateViewerDomOnly();
         return;
       }
     }
 
+    // Always stream FULL unfiltered log lines into rawBuffer; filtering happens instantaneously in browser RAM
+    // so searching NEVER drops the SSE connection or wipes already-received logs!
     stream = subscribeFileTailStream({
       baseUrl: s.agentBaseUrl,
       token: s.agentToken,
       path: targetPath,
       lines: tailLines,
-      q: filterQ,
+      q: "",
       onInit: (d) => {
         streamStatus = "streaming";
-        streamText = d.text || "(文件末尾暂无匹配行，持续等待新日志...)";
+        rawBuffer = d.text || "";
         streamSize = d.size || 0;
         updateViewerDomOnly();
       },
@@ -136,25 +190,67 @@ export function createLogsView({ container, store, onJumpToSystem }) {
         if (!d || !d.text) return;
         streamStatus = "streaming";
         streamSize = d.size || streamSize;
-        streamText += (streamText && !streamText.endsWith("\n") ? "\n" : "") + d.text;
-        if (streamText.length > 160000) streamText = streamText.slice(-120000);
+        rawBuffer += (rawBuffer && !rawBuffer.endsWith("\n") ? "\n" : "") + d.text;
+        if (rawBuffer.length > 320000) rawBuffer = rawBuffer.slice(-260000);
         updateViewerDomOnly();
       },
       onInfo: (d) => {
         if (d && d.message) {
-          streamText += `\n--- ${d.message} ---\n`;
+          rawBuffer += `\n--- ${d.message} ---\n`;
           updateViewerDomOnly();
         }
       },
       onError: (err) => {
         streamStatus = "error";
         stream = null;
-        if (!streamText || streamText.startsWith("(正在")) {
-          streamText = `无法跟踪该日志: ${err.message}\n路径: ${targetPath}`;
+        if (!rawBuffer || rawBuffer.startsWith("(正在")) {
+          rawBuffer = `无法跟踪该日志: ${err.message}\n路径: ${targetPath}`;
+        } else {
+          rawBuffer += `\n--- ⚠️ 实时连接已断开 (${err.message})，以上已收到的全部日志均已保留，仍可即时过滤或复制 ---\n`;
         }
         updateViewerDomOnly();
       }
     });
+  }
+
+  async function runDeepFileSearch(item) {
+    const s = store.getState();
+    const q = String(filterQ || "").trim();
+    if (!item || !q) {
+      deepSearchResult = null;
+      updateViewerDomOnly();
+      return;
+    }
+    if (deepSearching) return;
+    deepSearching = true;
+    showToast(`🔎 正在扫描 ${item.name} 末尾 4 MB 搜索 "${q}"...`, 2400);
+    try {
+      const res = await agentGet(
+        s.agentBaseUrl,
+        s.agentToken,
+        `/api/fs/tail?path=${encodeURIComponent(item.path)}&lines=400&scanKb=4096&q=${encodeURIComponent(q)}`
+      );
+      if (res && res.ok) {
+        const cnt = res.lineCount || 0;
+        const scannedMb = ((res.scannedBytes || 0) / 1048576).toFixed(2);
+        if (cnt > 0) {
+          deepSearchResult = {
+            q,
+            matchedCount: res.matchedCount || cnt,
+            scannedMb,
+            text: `=== 🔎 磁盘深搜 "${q}"（已扫描末尾 ${scannedMb} MB，命中 ${res.matchedCount || cnt} 行，展示末尾 ${cnt} 行；点「↩ 回到实时流」恢复）===\n\n${res.text}`
+          };
+          updateViewerDomOnly();
+          showToast(`✅ 在末尾 ${scannedMb} MB 中命中 ${res.matchedCount || cnt} 行`, 2600);
+        } else {
+          showToast(`末尾 ${scannedMb} MB 未命中 "${q}"，已保留当前屏幕缓存日志`, 3400);
+        }
+      }
+    } catch (err) {
+      showToast(`服务端深搜失败 (${err.message})，已保留当前屏幕日志供本地过滤`, 3600);
+    } finally {
+      deepSearching = false;
+    }
   }
 
   async function loadWatchlist({ silent = false, autoAttach = false } = {}) {
@@ -574,7 +670,12 @@ export function createLogsView({ container, store, onJumpToSystem }) {
                   </div>
                   <div class="param-field">
                     <label>定时间隔（秒，最低 30s）</label>
-                    <input type="number" id="lcfg-interval" class="fs-path-input" min="30" max="86400" value="${Number(cfg.intervalSec || 180)}" />
+                    <div style="display:flex;gap:4px;align-items:center">
+                      <input type="number" id="lcfg-interval" class="fs-path-input" min="30" max="86400" value="${Number(cfg.intervalSec || 180)}" />
+                      <button type="button" class="btn btn-ghost btn-xs" data-iv-preset="30">30s</button>
+                      <button type="button" class="btn btn-ghost btn-xs" data-iv-preset="60">60s</button>
+                      <button type="button" class="btn btn-ghost btn-xs" data-iv-preset="180">3m</button>
+                    </div>
                   </div>
                   <div class="param-field">
                     <label>采集策略</label>
@@ -733,10 +834,11 @@ export function createLogsView({ container, store, onJumpToSystem }) {
                               : streamStatus === "connecting"
                               ? "⏳ 接入中..."
                               : streamStatus === "error"
-                              ? "🔴 流已断开"
+                              ? "🔴 流已断开（已保留缓存）"
                               : "⚪ 就绪"
                           }
                         </span>
+                        <span class="badge" id="logs-match-badge" style="display:none"></span>
                       </div>
                       <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-muted);word-break:break-all;margin-top:2px">${escapeHtml(activeItem.path)}</div>
                     </div>
@@ -749,16 +851,18 @@ export function createLogsView({ container, store, onJumpToSystem }) {
                     </div>
                   </div>
                   <div class="logs-filter-bar">
-                    <input type="text" id="lv-q" class="fs-path-input" value="${escapeHtml(filterQ)}" placeholder="关键词过滤（回车重新跟踪，不区分大小写，如 error / inactive / disconnect）..." spellcheck="false" />
+                    <input type="text" id="lv-q" class="fs-path-input" value="${escapeHtml(filterQ)}" placeholder="输入关键词即时过滤当前日志（不断流、不清空）；按回车或点「深搜」扫描磁盘末尾 4 MB..." spellcheck="false" />
+                    <button type="button" class="btn btn-ghost btn-xs" id="lv-clear-q" style="display:${filterQ.trim() || deepSearchResult !== null ? "inline-flex" : "none"}" title="清除关键词恢复完整实时缓存">✕ 清除</button>
+                    <button type="button" class="btn btn-secondary btn-xs" id="lv-back-live" style="display:${deepSearchResult !== null ? "inline-flex" : "none"}">↩ 回到实时流</button>
                     <select id="lv-lines" class="fs-path-input" style="width:96px;flex:none">
                       <option value="120" ${tailLines === 120 ? "selected" : ""}>末尾 120 行</option>
                       <option value="180" ${tailLines === 180 ? "selected" : ""}>末尾 180 行</option>
                       <option value="400" ${tailLines === 400 ? "selected" : ""}>末尾 400 行</option>
                       <option value="800" ${tailLines === 800 ? "selected" : ""}>末尾 800 行</option>
                     </select>
-                    <button type="button" class="btn btn-primary btn-xs" id="lv-apply-q">🔍 应用</button>
+                    <button type="button" class="btn btn-primary btn-xs" id="lv-deep-search" title="向服务端扫描文件末尾 4 MB 历史内容">🔎 深搜 4MB</button>
                   </div>
-                  <pre id="logs-viewer-pre" class="logs-viewer-pre">${escapeHtml(streamText || "(选择左侧日志即可自动实时跟踪...)")}</pre>
+                  <pre id="logs-viewer-pre" class="logs-viewer-pre">${escapeHtml(computeDisplayedText().text)}</pre>
                 `
                 : `<div style="padding:36px;text-align:center;color:var(--text-muted)">请从左侧选择或添加一个日志文件</div>`
             }
@@ -793,6 +897,12 @@ export function createLogsView({ container, store, onJumpToSystem }) {
 
     // Bind Config Drawer events
     if (showConfigDrawer) {
+      container.querySelectorAll("[data-iv-preset]").forEach((btn) => {
+        btn.onclick = () => {
+          const ivEl = container.querySelector("#lcfg-interval");
+          if (ivEl) ivEl.value = btn.getAttribute("data-iv-preset");
+        };
+      });
       const typeSel = container.querySelector("#lcfg-type");
       if (typeSel) {
         typeSel.onchange = () => {
@@ -869,7 +979,8 @@ export function createLogsView({ container, store, onJumpToSystem }) {
           if (selectedId === id) {
             stopStream();
             selectedId = "";
-            streamText = "";
+            rawBuffer = "";
+            deepSearchResult = null;
           }
           await loadWatchlist({ silent: true, autoAttach: true });
         } catch (err) {
@@ -891,8 +1002,8 @@ export function createLogsView({ container, store, onJumpToSystem }) {
 
     // Bind Viewer events
     if (activeItem) {
+      updateViewerDomOnly();
       const pre = container.querySelector("#logs-viewer-pre");
-      if (pre && !paused) pre.scrollTop = pre.scrollHeight;
 
       const pauseBtn = container.querySelector("#lv-pause");
       if (pauseBtn) {
@@ -908,15 +1019,17 @@ export function createLogsView({ container, store, onJumpToSystem }) {
       const copyBtn = container.querySelector("#lv-copy");
       if (copyBtn) {
         copyBtn.onclick = async () => {
-          if (!streamText.trim()) return showToast("暂无日志可复制");
-          const ok = await copyTextSafe(streamText);
-          showToast(ok ? `✅ 已复制日志（${streamText.trim().split(/\r?\n/).length} 行）` : "复制失败");
+          const txt = computeDisplayedText().text;
+          if (!txt || !txt.trim()) return showToast("暂无日志可复制");
+          const ok = await copyTextSafe(txt);
+          showToast(ok ? `✅ 已复制日志（${txt.trim().split(/\r?\n/).length} 行）` : "复制失败");
         };
       }
       const clearBtn = container.querySelector("#lv-clear");
       if (clearBtn) {
         clearBtn.onclick = () => {
-          streamText = "";
+          rawBuffer = "";
+          deepSearchResult = null;
           updateViewerDomOnly();
         };
       }
@@ -926,20 +1039,46 @@ export function createLogsView({ container, store, onJumpToSystem }) {
       }
 
       const qInput = container.querySelector("#lv-q");
+      const clearQBtn = container.querySelector("#lv-clear-q");
+      const backLiveBtn = container.querySelector("#lv-back-live");
       const linesSel = container.querySelector("#lv-lines");
-      const applyFilter = () => {
-        filterQ = qInput ? qInput.value.trim() : "";
-        tailLines = linesSel ? Number(linesSel.value || 180) : 180;
-        attachStreamToItem(activeItem, { refreshWinEvent: activeItem.kind === "win_event" });
-      };
-      const applyBtn = container.querySelector("#lv-apply-q");
-      if (applyBtn) applyBtn.onclick = applyFilter;
+      const deepBtn = container.querySelector("#lv-deep-search");
+
       if (qInput) {
+        // Instant zero-wipe local filtering as you type!
+        qInput.addEventListener("input", () => {
+          filterQ = qInput.value;
+          deepSearchResult = null;
+          updateViewerDomOnly();
+        });
         qInput.addEventListener("keydown", (e) => {
-          if (e.key === "Enter") applyFilter();
+          if (e.key === "Enter") {
+            filterQ = qInput.value;
+            runDeepFileSearch(activeItem);
+          }
         });
       }
-      if (linesSel) linesSel.onchange = applyFilter;
+      if (clearQBtn) {
+        clearQBtn.onclick = () => {
+          filterQ = "";
+          deepSearchResult = null;
+          if (qInput) qInput.value = "";
+          updateViewerDomOnly();
+        };
+      }
+      if (backLiveBtn) {
+        backLiveBtn.onclick = () => {
+          deepSearchResult = null;
+          updateViewerDomOnly();
+        };
+      }
+      if (deepBtn) deepBtn.onclick = () => runDeepFileSearch(activeItem);
+      if (linesSel) {
+        linesSel.onchange = () => {
+          tailLines = Number(linesSel.value || 180);
+          attachStreamToItem(activeItem, { refreshWinEvent: activeItem.kind === "win_event" });
+        };
+      }
     }
   }
 

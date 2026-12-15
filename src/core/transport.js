@@ -241,6 +241,22 @@ export async function logoutTailscale(baseUrl, token = "") {
   return agentPost(baseUrl, token, "/api/tailscale/logout", {});
 }
 
+export async function tailscaleUp(baseUrl, token = "", opts = {}) {
+  return agentPost(baseUrl, token, "/api/tailscale/up", opts);
+}
+
+export async function tailscaleDown(baseUrl, token = "") {
+  return agentPost(baseUrl, token, "/api/tailscale/down", {});
+}
+
+export async function tailscalePing(baseUrl, token = "", target = "", count = 3) {
+  return agentPost(baseUrl, token, "/api/tailscale/ping", { target, count });
+}
+
+export async function tailscaleNetcheck(baseUrl, token = "") {
+  return agentPost(baseUrl, token, "/api/tailscale/netcheck", {});
+}
+
 /**
  * Subscribe to real-time SSE file tailing (`GET /api/fs/tail/stream`) for arbitrarily large log files.
  */

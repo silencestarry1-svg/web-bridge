@@ -48,10 +48,10 @@ SANDBOX_KNOWN_LOGS = [
     ("cg-vmagent", "CGVMAgent 主日志", r"D:\CloudGameBundle\logs\cgvmagent\cgvmagent.log", "sandbox", True),
     ("cg-vmagent-err", "CGVMAgent Supervisor Err", r"D:\CloudGameBundle\logs\cgvmagent\cgvmagent-supervisor.err.log", "sandbox", True),
     ("cg-instagent", "CGInstanceAgent 主日志", r"D:\CloudGameBundle\apps\cginstanceagent\current\logs\cginstanceagent.log", "sandbox", True),
-    ("cg-metrics", "CGVMMetrics", r"D:\CloudGameBundle\apps\cgvmmetrics\current\logs\app.log", "sandbox", False),
+    ("cg-metrics", "CGVMMetrics", r"D:\CloudGameBundle\apps\cgvmmetrics\current\logs\app.log", "sandbox", True),
     ("cg-supervisord", "Supervisord 主日志", r"D:\CloudGameBundle\logs\supervisord\supervisord.log", "sandbox", True),
     ("cg-tm", "TaskManager 日志", r"D:\CloudGameBundle\apps\task_manager\current\logs\task_manager.log", "sandbox", True),
-    ("cg-tm-err", "TaskManager Supervisor Err", r"D:\CloudGameBundle\logs\task_manager\task_manager-supervisor.err.log", "sandbox", False),
+    ("cg-tm-err", "TaskManager Supervisor Err", r"D:\CloudGameBundle\logs\task_manager\task_manager-supervisor.err.log", "sandbox", True),
     ("cg-defender-uninst", "Defender Uninstall Log", r"D:\CloudGameBundle\apps\defender\current\uninstall.log", "sandbox", True),
 ]
 

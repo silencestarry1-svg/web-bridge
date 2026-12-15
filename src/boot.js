@@ -171,28 +171,30 @@
         return "v" + ver;
       });
 
-    var jsdTagTask = fetchWithTimeout(
-      "https://data.jsdelivr.com/v1/package/gh/" +
-        encodeURIComponent(coords.owner) +
-        "/" +
-        encodeURIComponent(coords.repo),
-      { cache: "no-store" },
-      2400
-    )
-      .then(function (r) {
-        if (!r.ok) throw new Error("JSD " + r.status);
-        return r.json();
-      })
-      .then(function (data) {
-        var ver = (data && data.tags && data.tags.latest) || (data && Array.isArray(data.versions) && data.versions[0]);
-        if (!ver) throw new Error("No tags");
-        return ver.indexOf("v") === 0 ? ver : "v" + ver;
-      });
+    function fetchJsdTagTask() {
+      return fetchWithTimeout(
+        "https://data.jsdelivr.com/v1/package/gh/" +
+          encodeURIComponent(coords.owner) +
+          "/" +
+          encodeURIComponent(coords.repo),
+        { cache: "no-store" },
+        2400
+      )
+        .then(function (r) {
+          if (!r.ok) throw new Error("JSD " + r.status);
+          return r.json();
+        })
+        .then(function (data) {
+          var ver = (data && data.tags && data.tags.latest) || (data && Array.isArray(data.versions) && data.versions[0]);
+          if (!ver) throw new Error("No tags");
+          return ver.indexOf("v") === 0 ? ver : "v" + ver;
+        });
+    }
 
-    // Prefer zero-lag GitHub SHA or ghfast live manifest version first; fall back to jsDelivr tag cache only if both fail!
+    // Prefer zero-lag GitHub SHA or ghfast live manifest version first; fall back to jsDelivr tag cache lazily only if both fail!
     return raceFirst([ghShaTask, ghFastVerTask])
       .catch(function () {
-        return jsdTagTask;
+        return fetchJsdTagTask();
       })
       .then(function (resolved) {
         try {

@@ -439,14 +439,48 @@ export function createWebOsView({
     const hasVault = Boolean(vaultObj && vaultObj.format === "web-bridge-vault-v1");
     const hasKey = Boolean(state.deployProfile && String(state.deployProfile.tsAuthKey || "").trim());
     const hasSessPass = Boolean(getSessionVaultPass());
+    const hasPrivKey = Boolean(getSessionSshClientKey().privateKey);
 
-    if (vaultUnlocked || hasKey) {
+    if (hasPrivKey || (vaultUnlocked && !hasVault)) {
       return `
         <div class="ign-watch-bar" style="background:#ecfdf5;border-color:#6ee7b7;color:#065f46;margin-bottom:10px">
-          <span>🔓 <strong>密文保险箱已解锁</strong>（Tailscale AuthKey、SSH 公钥与装机蓝图已载入${hasSessPass ? " · 本次会话口令已就绪" : ""}）</span>
+          <span>🔓 <strong>密文保险箱已完整解锁</strong>（Tailscale AuthKey、flyjp 专用私钥、SSH 公钥与装机蓝图已就绪${hasSessPass ? " · 本次会话口令已缓存" : ""}）</span>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button type="button" class="btn btn-success btn-xs" id="wos-vault-sync-gh">☁️ 加密并同步到 GitHub</button>
             <button type="button" class="btn btn-ghost btn-xs" id="wos-vault-relock">🔐 锁定 / 换口令</button>
+          </div>
+        </div>
+      `;
+    }
+    if (hasKey && hasVault && !hasPrivKey) {
+      return `
+        <div class="ign-watch-bar" style="background:#fffbeb;border-color:#fcd34d;color:#92400e;margin-bottom:10px">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;width:100%">
+            <span style="font-weight:700;white-space:nowrap">🔑 基础配置已载入 · 需输入口令载入 flyjp 专用私钥</span>
+            <input
+              type="password"
+              id="wos-vault-pass"
+              value="${escapeHtml(vaultPassDraft)}"
+              placeholder="输入主口令载入加密私钥（反向隧道 / 日志 SSH 推送需要）..."
+              autocomplete="off"
+              style="flex:1;min-width:190px;height:30px;padding:0 10px;border:1px solid #f59e0b;border-radius:6px;background:#fff;font-size:12.5px"
+            />
+            <button type="button" class="btn btn-primary btn-xs" id="wos-vault-unlock" ${vaultBusy ? "disabled" : ""}>
+              ${vaultBusy ? "⏳ 解密中..." : "🔓 解密载入私钥"}
+            </button>
+            <button type="button" class="btn btn-success btn-xs" id="wos-vault-sync-gh" title="用主口令加密当前配置并推送到 GitHub">☁️ 加密同步</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="wos-vault-relock">🔐 清空</button>
+          </div>
+        </div>
+      `;
+    }
+    if (hasKey && !hasVault) {
+      return `
+        <div class="ign-watch-bar" style="background:#ecfdf5;border-color:#6ee7b7;color:#065f46;margin-bottom:10px">
+          <span>🔓 <strong>基础凭据已载入</strong>（Tailscale AuthKey、SSH 公钥与装机蓝图已就绪）</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn btn-success btn-xs" id="wos-vault-sync-gh">☁️ 加密并同步到 GitHub</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="wos-vault-relock">🔐 清空凭据</button>
           </div>
         </div>
       `;
@@ -467,7 +501,7 @@ export function createWebOsView({
             type="password"
             id="wos-vault-pass"
             value="${escapeHtml(vaultPassDraft)}"
-            placeholder="输入主口令自动填入 Tailscale AuthKey 与蓝图（支持 Tailscale/MuMu HTTP）..."
+            placeholder="输入主口令自动填入 Tailscale AuthKey、flyjp 私钥与蓝图..."
             autocomplete="off"
             style="flex:1;min-width:190px;height:30px;padding:0 10px;border:1px solid #818cf8;border-radius:6px;background:#fff;font-size:12.5px"
           />
@@ -481,6 +515,96 @@ export function createWebOsView({
         </div>
       </div>
     `;
+  }
+
+  async function unlockVaultWithPass(pass, { igniteNow = false, silentToast = false } = {}) {
+    const vaultObj = typeof getVaultObject === "function" ? getVaultObject() : null;
+    if (!vaultObj || vaultObj.format !== "web-bridge-vault-v1") {
+      throw new Error("未加载到 config/vault.enc.json 密文保险箱");
+    }
+    if (!pass) {
+      throw new Error("请输入密文保险箱主口令");
+    }
+    const decrypted = await decryptVaultPayload(vaultObj, pass);
+    setSessionVaultPass(pass);
+    vaultPassDraft = "";
+    vaultUnlocked = true;
+    if (typeof onVaultUnlocked === "function") {
+      await onVaultUnlocked(decrypted, { igniteNow });
+    }
+    if (!silentToast) {
+      const hasPriv = Boolean(getSessionSshClientKey().privateKey);
+      showToast(
+        hasPriv
+          ? "🔓 解密成功！Tailscale AuthKey、flyjp 专用私钥与装机蓝图已载入"
+          : "🔓 解密成功！Tailscale AuthKey 与点火蓝图已自动载入",
+        3600
+      );
+    }
+    return decrypted;
+  }
+
+  function openQuickVaultUnlockModal({ title = "🔓 输入保险箱主口令", subtitle = "", actionLabel = "🔓 解锁并继续", onUnlocked }) {
+    const backdrop = document.createElement("div");
+    backdrop.className = "wb-modal-backdrop";
+    backdrop.innerHTML = `
+      <div class="wb-modal" style="max-width:440px">
+        <h3 style="margin:0 0 6px">${escapeHtml(title)}</h3>
+        ${subtitle ? `<p style="margin:0 0 10px;font-size:12px;color:var(--text-secondary);line-height:1.5">${escapeHtml(subtitle)}</p>` : ""}
+        <div class="wb-form-row">
+          <label>密文保险箱主口令 *</label>
+          <input type="password" id="qvu-pass" value="${escapeHtml(vaultPassDraft)}" autocomplete="off" placeholder="输入主口令（回车直接执行）..." style="width:100%" />
+        </div>
+        <div id="qvu-err" style="font-size:12px;color:#b91c1c;min-height:18px;margin-top:4px"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px">
+          <button type="button" class="btn btn-ghost btn-sm" id="qvu-cancel">取消</button>
+          <button type="button" class="btn btn-primary btn-sm" id="qvu-submit">${escapeHtml(actionLabel)}</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(backdrop);
+    const passEl = backdrop.querySelector("#qvu-pass");
+    const errEl = backdrop.querySelector("#qvu-err");
+    const subBtn = backdrop.querySelector("#qvu-submit");
+    const close = () => backdrop.remove();
+    backdrop.querySelector("#qvu-cancel").onclick = close;
+    backdrop.onclick = (e) => {
+      if (e.target === backdrop) close();
+    };
+    const submit = async () => {
+      const pass = passEl.value;
+      if (!pass) {
+        errEl.textContent = "请输入主口令";
+        passEl.focus();
+        return;
+      }
+      subBtn.disabled = true;
+      subBtn.textContent = "⏳ 解密中...";
+      errEl.textContent = "";
+      await new Promise((r) => setTimeout(r, 20));
+      try {
+        await unlockVaultWithPass(pass, { igniteNow: false, silentToast: true });
+        close();
+        render();
+        if (typeof onUnlocked === "function") {
+          await onUnlocked();
+        }
+      } catch (err) {
+        subBtn.disabled = false;
+        subBtn.textContent = actionLabel;
+        errEl.textContent = "❌ " + (err && err.message ? err.message : String(err));
+        passEl.focus();
+        passEl.select();
+      }
+    };
+    subBtn.onclick = submit;
+    passEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submit();
+      }
+    });
+    setTimeout(() => passEl.focus(), 20);
   }
 
   function bindVaultEvents() {
@@ -508,7 +632,6 @@ export function createWebOsView({
     });
 
     const doUnlock = async (igniteNow) => {
-      const vaultObj = typeof getVaultObject === "function" ? getVaultObject() : null;
       const pass = passInput.value;
       if (!pass) {
         showToast("请输入密文保险箱主口令");
@@ -519,15 +642,8 @@ export function createWebOsView({
       render();
       await new Promise((r) => setTimeout(r, 20));
       try {
-        const decrypted = await decryptVaultPayload(vaultObj, pass);
-        setSessionVaultPass(pass);
-        vaultPassDraft = "";
-        vaultUnlocked = true;
+        await unlockVaultWithPass(pass, { igniteNow });
         vaultBusy = false;
-        showToast("🔓 解密成功！Tailscale AuthKey 与点火蓝图已自动载入", 3600);
-        if (typeof onVaultUnlocked === "function") {
-          await onVaultUnlocked(decrypted, { igniteNow });
-        }
         render();
       } catch (err) {
         vaultBusy = false;
@@ -1492,35 +1608,19 @@ export function createWebOsView({
 
     const tunnelBtn = container.querySelector("#wos-ssh-tunnel");
     if (tunnelBtn) {
-      tunnelBtn.onclick = async () => {
-        if (sshTunnel && sshTunnel.running) {
-          tunnelBusy = true;
-          render();
-          try {
-            const res = await agentPost(s.agentBaseUrl, s.agentToken, "/api/ssh/reverse-tunnel/stop", {});
-            sshTunnel = res;
-            showToast("⏹ SSH 反向隧道已断开");
-          } catch (err) {
-            showToast("断开失败: " + err.message, 3200);
-          } finally {
-            tunnelBusy = false;
-            render();
-          }
-          return;
-        }
+      const launchReverseTunnel = async () => {
+        const curState = store.getState();
         const sessKey = getSessionSshClientKey();
         if (!sessKey.privateKey) {
-          showToast("请先在上方输入口令解锁密文保险箱（载入加密的 flyjp 专用私钥）", 4000);
-          const pi = container.querySelector("#wos-vault-pass");
-          if (pi) pi.focus();
+          showToast("❌ 当前保险箱中未包含 flyjp 专用私钥，请检查 vault.enc.json", 4200);
           return;
         }
         tunnelBusy = true;
         render();
         showToast("🚇 正在使用保险箱私钥连接 flyjp 反向隧道（连上即销毁本地私钥）...", 3500);
         try {
-          const dp = s.deployProfile || {};
-          const res = await agentPost(s.agentBaseUrl, s.agentToken, "/api/ssh/reverse-tunnel", {
+          const dp = curState.deployProfile || {};
+          const res = await agentPost(curState.agentBaseUrl, curState.agentToken, "/api/ssh/reverse-tunnel", {
             host: "flyjp",
             privateKey: sessKey.privateKey,
             publicKey: sessKey.publicKey,
@@ -1540,7 +1640,7 @@ export function createWebOsView({
           showToast("✅ 反向隧道已连通 flyjp！本机临时私钥已覆写销毁", 4500);
         } catch (err) {
           showToast("❌ 反向隧道失败（临时私钥已清理）: " + err.message, 4500);
-          const st = await agentGet(s.agentBaseUrl, s.agentToken, "/api/ssh/reverse-tunnel").catch(() => null);
+          const st = await agentGet(curState.agentBaseUrl, curState.agentToken, "/api/ssh/reverse-tunnel").catch(() => null);
           if (st) {
             sshTunnel = st;
             if (onShowOutputInTerminal && st.logTail) {
@@ -1551,6 +1651,47 @@ export function createWebOsView({
           tunnelBusy = false;
           render();
         }
+      };
+
+      tunnelBtn.onclick = async () => {
+        if (sshTunnel && sshTunnel.running) {
+          tunnelBusy = true;
+          render();
+          try {
+            const res = await agentPost(s.agentBaseUrl, s.agentToken, "/api/ssh/reverse-tunnel/stop", {});
+            sshTunnel = res;
+            showToast("⏹ SSH 反向隧道已断开");
+          } catch (err) {
+            showToast("断开失败: " + err.message, 3200);
+          } finally {
+            tunnelBusy = false;
+            render();
+          }
+          return;
+        }
+        const sessKey = getSessionSshClientKey();
+        if (!sessKey.privateKey) {
+          const inlinePassEl = container.querySelector("#wos-vault-pass");
+          const typedPass = (inlinePassEl && inlinePassEl.value) || vaultPassDraft || "";
+          if (typedPass) {
+            try {
+              await unlockVaultWithPass(typedPass, { igniteNow: false, silentToast: true });
+              render();
+              await launchReverseTunnel();
+              return;
+            } catch (err) {
+              showToast("❌ " + err.message, 3600);
+            }
+          }
+          openQuickVaultUnlockModal({
+            title: "🚇 解锁密文保险箱并建立 flyjp 反向隧道",
+            subtitle: "flyjp 专用私钥仅保存在本次标签页内存中（刷新/换源后自动清空，不落盘）。输入主口令解密后将直接建立隧道并在连上后销毁本地临时私钥。",
+            actionLabel: "🔓 解密并立即建立隧道",
+            onUnlocked: launchReverseTunnel
+          });
+          return;
+        }
+        await launchReverseTunnel();
       };
     }
 

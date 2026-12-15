@@ -704,7 +704,9 @@ async function bootstrapApp() {
         showToast("自动接管等待超时，可查看右侧终端日志或点击顶部「连接」", 4000);
         return;
       }
-      if (webosView && store.getState().activeNav === "webos") webosView.render();
+      if (webosView && store.getState().activeNav === "webos") {
+        webosView.updateWatchCounter(autoWatchAttempts);
+      }
       const curTok = store.getState().agentToken;
 
       // 1. Check Full WebOS (:18999) first — instant handover as soon as Stage 2 is up!
@@ -872,6 +874,12 @@ async function bootstrapApp() {
       return;
     }
     pendingAutoIgnite = true;
+    // If Stage 1->2 auto-boot watcher is ALREADY in flight, never fire a duplicate 59997 call!
+    if (autoWatchTimer) {
+      showToast(`✅ 口令已就绪，已排队等待 :${port} 上线后自动接续全栈点火（Tailscale + 直链 OpenSSH + 装机）`, 4200);
+      if (webosView && store.getState().activeNav === "webos") webosView.render();
+      return;
+    }
     // If Stage 1 Keeper (:18998) is ALREADY online, skip 59997 completely and drive :18998 -> :18999!
     if (keeperState && keeperState.online) {
       let kHost = "127.0.0.1";
@@ -979,7 +987,7 @@ async function bootstrapApp() {
     store,
     getSoftwareCatalog: () => softwareCatalog,
     getVaultObject: () => vaultData,
-    getAutoWatchState: () => ({ watching: Boolean(autoWatchTimer), attempts: autoWatchAttempts }),
+    getAutoWatchState: () => ({ watching: Boolean(autoWatchTimer), attempts: autoWatchAttempts, pendingIgnite: pendingAutoIgnite }),
     getKeeperState: () => keeperState,
     getAutoBootPolicy: () => getAutoBootPolicy(),
     onStartAutoWatch: (opts) => startAutoWatch(opts),

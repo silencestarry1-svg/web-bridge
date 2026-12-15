@@ -29,7 +29,6 @@ export function createAppsView({
 
   const STORE_QUICK_APPS = [
     { label: "🪟 Windows Terminal Preview（默认）", value: "9N8G5RFZ9XK3" },
-    { label: "🌐 QQ 浏览器（官方商店版）", value: "XP8LZ1TLKPX6DH" },
     { label: "💻 Windows Terminal 稳定版", value: "9N0DX20HK701" },
     { label: "🧰 Microsoft PowerToys", value: "XP89DCGQ3K6VLD" },
     { label: "⚡ PowerShell 7", value: "9MZ1SNWT0N5D" },

@@ -93,6 +93,7 @@ export function createWebOsView({
   let miniCmdTab = "psShort"; // "psShort" | "cmdShort" | "pyShort" | "psHa"
   let vaultUnlocked = false;
   let vaultBusy = false;
+  let vaultPassDraft = "";
   let ignLogText = "";
   let ignStream = null;
   let deployPort = 18999;
@@ -440,6 +441,7 @@ export function createWebOsView({
           <input
             type="password"
             id="wos-vault-pass"
+            value="${escapeHtml(vaultPassDraft)}"
             placeholder="输入主口令自动填入 Tailscale AuthKey 与蓝图（支持 Tailscale/MuMu HTTP）..."
             autocomplete="off"
             style="flex:1;min-width:190px;height:30px;padding:0 10px;border:1px solid #818cf8;border-radius:6px;background:#fff;font-size:12.5px"
@@ -465,6 +467,7 @@ export function createWebOsView({
     if (relockBtn) {
       relockBtn.onclick = () => {
         vaultUnlocked = false;
+        vaultPassDraft = "";
         clearSessionVaultPass();
         store.updateDeployProfile({ tsAuthKey: "", githubToken: "" }, true);
         render();
@@ -474,6 +477,10 @@ export function createWebOsView({
     const unlockBtn = container.querySelector("#wos-vault-unlock");
     const unlockIgnBtn = container.querySelector("#wos-vault-unlock-ignite");
     if (!passInput) return;
+
+    passInput.addEventListener("input", () => {
+      vaultPassDraft = passInput.value;
+    });
 
     const doUnlock = async (igniteNow) => {
       const vaultObj = typeof getVaultObject === "function" ? getVaultObject() : null;
@@ -489,6 +496,7 @@ export function createWebOsView({
       try {
         const decrypted = await decryptVaultPayload(vaultObj, pass);
         setSessionVaultPass(pass);
+        vaultPassDraft = "";
         vaultUnlocked = true;
         vaultBusy = false;
         showToast("🔓 解密成功！Tailscale AuthKey 与点火蓝图已自动载入", 3600);
@@ -889,9 +897,9 @@ export function createWebOsView({
           ${
             watch.watching
               ? `<div class="ign-watch-bar">
-                   <span>📡 <strong>自动接管监听中</strong>（第 ${watch.attempts} 次探测 :${bootPolicy.keeperPort} 守护 / :${deployPort} WebOS）— ${
+                   <span>📡 <strong>自动接管监听中</strong>（第 <span id="wos-watch-attempts">${watch.attempts}</span> 次探测 :${bootPolicy.keeperPort} 守护 / :${deployPort} WebOS）— ${
                      keeper.online ? `守护端口已在线，正等待 :${deployPort} 就绪并无缝切换！` : "正等待 Stage 1 守护上线并拉起完整 WebOS..."
-                   }</span>
+                   }${watch.pendingIgnite ? " · 🔥 已排队接续全栈点火" : ""}</span>
                    <button type="button" class="btn btn-ghost btn-xs" id="wos-stop-watch">停止监听</button>
                  </div>`
               : ""
@@ -954,12 +962,33 @@ export function createWebOsView({
   }
 
   function render() {
+    // Preserve #wos-vault-pass focus & cursor across async background state updates (e.g. :18998 -> :18999 handover)
+    const activeEl = document.activeElement;
+    const wasVaultFocused = Boolean(activeEl && activeEl.id === "wos-vault-pass");
+    const selStart = wasVaultFocused ? activeEl.selectionStart : null;
+    const selEnd = wasVaultFocused ? activeEl.selectionEnd : null;
+    if (wasVaultFocused) {
+      vaultPassDraft = activeEl.value;
+    }
+
+    const restoreVaultFocus = () => {
+      if (!wasVaultFocused) return;
+      const ni = container.querySelector("#wos-vault-pass");
+      if (ni) {
+        ni.focus();
+        try {
+          if (selStart !== null && selEnd !== null) ni.setSelectionRange(selStart, selEnd);
+        } catch (_) {}
+      }
+    };
+
     const s = store.getState();
     const online = Boolean(s.agentHealth && s.agentHealth.online);
 
     if (!online) {
       closeIgnitionStream();
       renderOfflineLaunchpad(s);
+      restoreVaultFocus();
       return;
     }
 
@@ -1409,6 +1438,7 @@ export function createWebOsView({
 
     bindVaultEvents();
     if (showBlueprint) bindBlueprintEvents(s);
+    restoreVaultFocus();
 
     // Scroll live ignition log to bottom if visible
     const logPre = container.querySelector("#wos-ign-log-pre");
@@ -1552,11 +1582,21 @@ export function createWebOsView({
     });
   }
 
+  function updateWatchCounter(attempts) {
+    const el = container.querySelector("#wos-watch-attempts");
+    if (el) {
+      el.textContent = String(attempts);
+    } else if (store.getState().activeNav === "webos") {
+      render();
+    }
+  }
+
   return {
     render,
     refreshAll,
     triggerBackendIgnition,
     openVaultSyncModal,
+    updateWatchCounter,
     resetLoaded: () => {
       loadedOnce = false;
       closeIgnitionStream();

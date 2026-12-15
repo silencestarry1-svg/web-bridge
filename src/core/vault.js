@@ -571,7 +571,7 @@ export function buildVaultDataFromState(state, { includeGithubToken = true, gith
     },
     selectedSoftwareIds: Array.isArray(state.selectedSoftwareIds)
       ? state.selectedSoftwareIds
-      : ["lightwan", "qutebrowser", "wezterm", "neovim"],
+      : ["lightwan", "wezterm", "neovim"],
     softwareInstallMode: state.softwareInstallMode || "direct",
     softwareConcurrency: Number(state.softwareConcurrency) || 4,
     softwareMirror: state.softwareMirror ?? "https://ghfast.top/",

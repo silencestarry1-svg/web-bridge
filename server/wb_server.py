@@ -45,7 +45,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "4.6.0"
+SERVER_VERSION = "4.6.1"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -611,11 +611,6 @@ def scan_known_apps():
         ("edge", "Microsoft Edge", "Browser", [
             os.path.join(pf86, r"Microsoft\Edge\Application\msedge.exe"),
             os.path.join(pf, r"Microsoft\Edge\Application\msedge.exe"),
-        ]),
-        ("qqbrowser", "QQ 浏览器", "Browser", [
-            os.path.join(pf86, r"Tencent\QQBrowser\QQBrowser.exe"),
-            os.path.join(pf, r"Tencent\QQBrowser\QQBrowser.exe"),
-            os.path.join(local, r"Tencent\QQBrowser\QQBrowser.exe"),
         ]),
         ("notepad", "Notepad", "Editor", [
             os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), r"System32\notepad.exe"),

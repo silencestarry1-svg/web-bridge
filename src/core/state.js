@@ -72,7 +72,7 @@ const DEFAULT_PERSISTED = {
   history: [],
   timeoutMs: 180000,
   // Unified Software Table & Auto-Config Deployment state
-  selectedSoftwareIds: ["lightwan", "qutebrowser", "wezterm", "neovim"],
+  selectedSoftwareIds: ["lightwan", "wezterm", "neovim"],
   softwareInstallMode: "direct", // "direct" | "scoop"
   softwareConcurrency: 4,
   softwareMirror: "https://ghfast.top/",

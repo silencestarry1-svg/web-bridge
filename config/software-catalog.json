@@ -4,7 +4,7 @@
     {
       "id": "starter",
       "name": "⚡ 开局常用",
-      "items": ["lightwan", "qutebrowser", "wezterm", "neovim", "7zip", "git", "python"]
+      "items": ["lightwan", "wezterm", "neovim", "7zip", "git", "python"]
     },
     {
       "id": "remote",
@@ -19,7 +19,7 @@
     {
       "id": "tools",
       "name": "🧰 效率终端工具",
-      "items": ["wezterm", "neovim", "yazi", "neohtop", "qutebrowser"]
+      "items": ["wezterm", "neovim", "yazi", "neohtop"]
     }
   ],
   "items": [
@@ -47,9 +47,9 @@
       "id": "qutebrowser",
       "name": "qutebrowser",
       "category": "浏览器与文件",
-      "description": "轻量 Vim 键位浏览器 (v3.7.0)",
-      "defaultChecked": true,
-      "autoLaunch": true,
+      "description": "轻量 Vim 键位浏览器 (v3.7.0 · 默认不勾选，按需手动勾)",
+      "defaultChecked": false,
+      "autoLaunch": false,
       "launchExe": "",
       "launchArgs": "http://127.0.0.1:18999/",
       "configHint": "绿色免装解压至 Tools\\qutebrowser + 写入 config.py + 装完直开 http://127.0.0.1:18999/",

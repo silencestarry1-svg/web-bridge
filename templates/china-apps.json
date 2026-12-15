@@ -16,7 +16,7 @@
           "key": "items",
           "label": "下拉勾选要安装的软件（支持搜索与多选）",
           "type": "multiselect",
-          "default": ["lightwan", "qutebrowser", "wezterm", "neovim"],
+          "default": ["lightwan", "wezterm", "neovim"],
           "options": [
             { "label": "LightWAN (直链)", "value": "lightwan" },
             { "label": "qutebrowser v3.7 (直链/Scoop)", "value": "qutebrowser" },

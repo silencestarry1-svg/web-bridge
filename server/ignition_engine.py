@@ -37,7 +37,7 @@ DEFAULT_IGNITION_CONFIG = {
     "enableWebos": True,
     "exposeTailscaleServe": False,
     "runSandboxCheck": False,
-    "softwareIds": ["lightwan", "qutebrowser", "wezterm", "neovim"],
+    "softwareIds": ["lightwan", "wezterm", "neovim"],
     "softwareMode": "direct",
     "softwareMirror": "https://ghfast.top/",
     "softwareConcurrency": 4,

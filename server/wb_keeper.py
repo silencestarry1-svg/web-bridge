@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-KEEPER_VERSION = "5.0.0"
+KEEPER_VERSION = "5.0.1"
 STARTED_AT = time.time()
 
 AUTH_TOKEN = ""
@@ -665,6 +665,7 @@ RESCUE_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23059669'/%3E%3Ctext x='50%25' y='54%25' dominant-baseline='middle' text-anchor='middle' fill='%23ffffff' font-family='sans-serif' font-size='28' font-weight='800'%3EWB%3C/text%3E%3C/svg%3E" />
 <title>Web Bridge Keeper · Stage 1 独立守护与救援台 (:__KPORT__)</title>
 <style>
   body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#0f172a;color:#e2e8f0;padding:20px}
@@ -838,6 +839,21 @@ class KeeperHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urllib.parse.urlsplit(self.path).path
+        if path == "/favicon.ico":
+            svg = (
+                b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+                b'<rect width="64" height="64" rx="14" fill="#059669"/>'
+                b'<text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" '
+                b'fill="#fff" font-family="sans-serif" font-size="28" font-weight="800">WB</text></svg>'
+            )
+            self.send_response(200)
+            self._cors()
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Length", str(len(svg)))
+            self.end_headers()
+            self.wfile.write(svg)
+            return
+
         if path in ("/", "/index.html"):
             html = (
                 RESCUE_HTML.replace("__KPORT__", str(KEEPER_PORT))

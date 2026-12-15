@@ -45,7 +45,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "5.0.0"
+SERVER_VERSION = "5.0.1"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -2290,6 +2290,22 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                 self._handle_api_get(path, qs)
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/favicon.ico":
+            svg = (
+                b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+                b'<rect width="64" height="64" rx="14" fill="#2563eb"/>'
+                b'<text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" '
+                b'fill="#fff" font-family="sans-serif" font-size="28" font-weight="800">WB</text></svg>'
+            )
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.send_header("Content-Length", str(len(svg)))
+            self.end_headers()
+            self.wfile.write(svg)
             return
 
         # Serve static frontend files from STATIC_ROOT (enables same-origin http://10.0.2.2:18999/ on MuMu!)

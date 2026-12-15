@@ -424,6 +424,7 @@ $filesToSync = @(
     'server/wb_keeper.py',
     'server/webos_runtime.py',
     'server/ignition_engine.py',
+    'server/log_manager.py',
     'server/plugins/sys_tools.py',
     'server/plugins/sandbox_doctor.py',
     'index.html',
@@ -445,6 +446,7 @@ $filesToSync = @(
     'src/ui/webos-view.js',
     'src/ui/command-view.js',
     'src/ui/files-view.js',
+    'src/ui/logs-view.js',
     'src/ui/apps-view.js',
     'src/ui/tm-bootstrap-view.js',
     'src/ui/terminal-dock.js',
@@ -524,6 +526,7 @@ if (-not $SkipSync) {
             'server\wb_keeper.py',
             'server\webos_runtime.py',
             'server\ignition_engine.py',
+            'server\log_manager.py',
             'server\plugins\sys_tools.py',
             'server\plugins\sandbox_doctor.py'
         ) | ForEach-Object { Join-Path $stageDir $_ } | Where-Object { Test-Path -LiteralPath $_ }

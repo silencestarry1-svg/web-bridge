@@ -36,7 +36,7 @@ function joinWinPath(dir, child) {
   return String(dir || "").replace(/[\\/]+$/, "") + "\\" + String(child || "").replace(/^[\\/]+/, "");
 }
 
-export function createFilesView({ container, store, onRunInTerminal, onOpenTerminalHere }) {
+export function createFilesView({ container, store, onRunInTerminal, onOpenTerminalHere, onWatchInLogs }) {
   let listing = null; // { path, parent, entries }
   let drivesInfo = { drives: [], bookmarks: [] };
   let loading = false;
@@ -294,6 +294,7 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
           </div>
           <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center">
             <span class="badge badge-blue" id="tail-meta">连接中...</span>
+            ${onWatchInLogs ? `<button type="button" class="btn btn-primary btn-xs" id="tail-pin-watch">➕ 加入日志监控</button>` : ""}
             <button type="button" class="btn btn-secondary btn-xs" id="tail-pause">⏸ 暂停滚动</button>
             <button type="button" class="btn btn-secondary btn-xs" id="tail-copy">📋 复制日志</button>
             <button type="button" class="btn btn-ghost btn-xs" id="tail-clear">🧹 清屏</button>
@@ -364,6 +365,13 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
     };
 
     backdrop.querySelector("#tail-close").onclick = close;
+    const pinBtn = backdrop.querySelector("#tail-pin-watch");
+    if (pinBtn && onWatchInLogs) {
+      pinBtn.onclick = () => {
+        close();
+        onWatchInLogs(filePath, fileName);
+      };
+    }
     backdrop.onclick = (e) => {
       if (e.target === backdrop) close();
     };

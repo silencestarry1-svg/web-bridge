@@ -1281,7 +1281,218 @@ button, input, select, textarea {
   .wbd-terminal-dock { width: 100% !important; max-width: none; }
   .cmd-split { grid-template-columns: 1fr; grid-template-rows: 46% 54%; }
   .cmd-list-scroll { border-right: none; border-bottom: 1px solid var(--border); }
+  .logs-split { grid-template-columns: 1fr !important; grid-template-rows: 220px 1fr !important; }
+  .logs-sidebar { border-right: none !important; border-bottom: 1px solid var(--border); }
   .wbd-hide-mob { display: none !important; }
   .wbd-rail { width: 52px; }
   .wbd-rail-item { width: 44px; font-size: 10px; }
+}
+
+/* ── Dedicated Logs Monitor & Remote Archiver Tab ────────────────── */
+.logs-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-surface);
+}
+
+.logs-topbar {
+  flex-shrink: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.logs-lastpush-strip {
+  flex-shrink: 0;
+  padding: 5px 12px;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--border);
+}
+.logs-lastpush-strip.ok { background: #ecfdf5; color: #065f46; }
+.logs-lastpush-strip.err { background: #fef2f2; color: #991b1b; }
+
+.logs-cfg-drawer {
+  flex-shrink: 0;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-strong);
+  background: #f8fafc;
+  max-height: 46vh;
+  overflow-y: auto;
+}
+
+.logs-cfg-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+}
+
+.logs-history-grid {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-strong);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.logs-hist-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 6px;
+  margin-bottom: 4px;
+  background: #fff;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.logs-split {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 280px 1fr;
+  overflow: hidden;
+}
+
+.logs-sidebar {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+  background: #fff;
+}
+
+.logs-cat-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.logs-list-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+}
+
+.logs-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  margin-bottom: 4px;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.logs-item:hover { background: var(--bg-hover); }
+.logs-item.active {
+  background: var(--bg-selected);
+  border-color: #93c5fd;
+}
+
+.logs-item-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.logs-item-title {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--text-main);
+}
+
+.logs-item-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.logs-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.logs-cat-tag {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.logs-del-btn {
+  opacity: 0.45;
+  flex-shrink: 0;
+}
+.logs-item:hover .logs-del-btn { opacity: 1; }
+
+.logs-viewer-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+  background: #0b1220;
+}
+
+.logs-viewer-head {
+  flex-shrink: 0;
+  padding: 8px 12px;
+  background: #fff;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.logs-filter-bar {
+  flex-shrink: 0;
+  padding: 6px 12px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.logs-viewer-pre {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 10px 12px;
+  background: #0b1220;
+  color: #e2e8f0;
+  font-family: var(--font-mono);
+  font-size: 11.8px;
+  line-height: 1.5;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+  -webkit-user-select: text;
 }

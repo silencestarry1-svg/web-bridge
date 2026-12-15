@@ -30,6 +30,7 @@ import { createTopbar } from "./ui/topbar.js";
 import { createWebOsView } from "./ui/webos-view.js";
 import { createCommandView } from "./ui/command-view.js";
 import { createFilesView } from "./ui/files-view.js";
+import { createLogsView } from "./ui/logs-view.js";
 import { createAppsView } from "./ui/apps-view.js";
 import { createTmBootstrapView, buildBootstrapCommand } from "./ui/tm-bootstrap-view.js";
 import { createTerminalDock } from "./ui/terminal-dock.js";
@@ -38,6 +39,7 @@ const NAV_ITEMS = [
   { id: "webos", icon: "🖥️", label: "系统" },
   { id: "commands", icon: "⚡", label: "命令" },
   { id: "files", icon: "📁", label: "文件" },
+  { id: "logs", icon: "📜", label: "日志" },
   { id: "apps", icon: "🚀", label: "应用" },
   { id: "tm", icon: "🔧", label: "59997" }
 ];
@@ -148,6 +150,7 @@ async function bootstrapApp() {
           <div id="pane-webos" style="height:100%;display:none"></div>
           <div id="pane-commands" style="height:100%"></div>
           <div id="pane-files" style="height:100%;display:none"></div>
+          <div id="pane-logs" style="height:100%;display:none"></div>
           <div id="pane-apps" style="height:100%;display:none"></div>
           <div id="pane-tm" style="height:100%;display:none"></div>
         </main>
@@ -170,6 +173,7 @@ async function bootstrapApp() {
     webos: appEl.querySelector("#pane-webos"),
     commands: appEl.querySelector("#pane-commands"),
     files: appEl.querySelector("#pane-files"),
+    logs: appEl.querySelector("#pane-logs"),
     apps: appEl.querySelector("#pane-apps"),
     tm: appEl.querySelector("#pane-tm")
   };
@@ -210,6 +214,7 @@ async function bootstrapApp() {
   let terminalDock;
   let webosView;
   let filesView;
+  let logsView;
   let appsView;
   let commandView;
   let stateSyncTimer = null;
@@ -392,6 +397,7 @@ async function bootstrapApp() {
     }
     if (health.online) {
       if (filesView) filesView.resetLoaded();
+      if (logsView) logsView.resetLoaded();
       if (webosView) webosView.resetLoaded();
       refreshTailscaleStatus({ notify: true });
       pullOrSeedServerState({ toast: false });
@@ -424,6 +430,7 @@ async function bootstrapApp() {
       }
       store.setState(patch);
       if (filesView) filesView.resetLoaded();
+      if (logsView) logsView.resetLoaded();
       showToast(`🟢 自动发现自有服务端: ${found.url}`);
     } else {
       store.setState({
@@ -1108,7 +1115,10 @@ async function bootstrapApp() {
         showToast("同步失败: " + err.message);
       }
     },
-    onUpgradeOwnServer: () => upgradeOwnServer()
+    onUpgradeOwnServer: () => upgradeOwnServer(),
+    onOpenLogsCenter: () => {
+      store.setState({ activeNav: "logs", mobilePane: "workspace" });
+    }
   });
 
   commandView = createCommandView({
@@ -1136,6 +1146,18 @@ async function bootstrapApp() {
     onOpenTerminalHere: (dirPath) => {
       store.setState({ terminalCwd: dirPath, backendMode: "agent" });
       terminalDock.focusInput();
+    },
+    onWatchInLogs: (filePath, fileName) => {
+      store.setState({ activeNav: "logs", mobilePane: "workspace" });
+      if (logsView) logsView.addAndWatchPath(filePath, fileName);
+    }
+  });
+
+  logsView = createLogsView({
+    container: paneMap.logs,
+    store,
+    onJumpToSystem: () => {
+      store.setState({ activeNav: "webos", mobilePane: "workspace" });
     }
   });
 
@@ -1270,6 +1292,7 @@ async function bootstrapApp() {
     if (state.activeNav === "webos") webosView.render();
     else if (state.activeNav === "commands") commandView.render();
     else if (state.activeNav === "files") filesView.render();
+    else if (state.activeNav === "logs") logsView.render();
     else if (state.activeNav === "apps") appsView.render();
     else if (state.activeNav === "tm") tmView.render();
 

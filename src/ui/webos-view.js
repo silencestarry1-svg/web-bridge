@@ -77,7 +77,8 @@ export function createWebOsView({
   onOpenFileInEditor,
   onSyncStateNow,
   onUpgradeOwnServer,
-  onIgnitionComplete
+  onIgnitionComplete,
+  onOpenLogsCenter
 }) {
   let metrics = null;
   let ignition = null;
@@ -1282,6 +1283,7 @@ export function createWebOsView({
               <button type="button" class="btn btn-ghost btn-xs" data-tail-preset="server">server.log</button>
               <button type="button" class="btn btn-ghost btn-xs" data-tail-preset="ignition">ignition.log</button>
               <button type="button" class="btn btn-ghost btn-xs" data-tail-preset="keeper">keeper.log</button>
+              ${onOpenLogsCenter ? `<button type="button" class="btn btn-primary btn-xs" id="wos-open-logs-center">📜 进入日志与定时归档中心 →</button>` : ""}
               <button type="button" class="btn btn-secondary btn-xs" id="wos-tail-copy">📋 复制日志</button>
             </div>
           </div>
@@ -1694,6 +1696,8 @@ export function createWebOsView({
     if (tailPathEl) tailPathEl.addEventListener("keydown", (e) => { if (e.key === "Enter") startTailWatcher(); });
     if (tailQEl) tailQEl.addEventListener("keydown", (e) => { if (e.key === "Enter") startTailWatcher(); });
     const tailCopyBtn = container.querySelector("#wos-tail-copy");
+    const openLogsBtn = container.querySelector("#wos-open-logs-center");
+    if (openLogsBtn && onOpenLogsCenter) openLogsBtn.onclick = () => onOpenLogsCenter();
     if (tailCopyBtn) {
       tailCopyBtn.onclick = async () => {
         if (!tailText.trim()) return showToast("暂无日志可复制");

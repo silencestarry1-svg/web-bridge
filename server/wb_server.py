@@ -45,7 +45,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "5.1.0"
+SERVER_VERSION = "5.2.0"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -86,6 +86,7 @@ JOB_MANAGER = None
 SERVICE_MANAGER = None
 PLUGIN_MANAGER = None
 IGNITION_MANAGER = None
+LOG_WATCH_MANAGER = None
 WEBOS_RUNTIME_MOD = None
 
 
@@ -406,7 +407,7 @@ def deploy_software_items(
 
 
 def init_webos_runtime():
-    global STATE_STORE, JOB_MANAGER, SERVICE_MANAGER, PLUGIN_MANAGER, IGNITION_MANAGER, WEBOS_RUNTIME_MOD
+    global STATE_STORE, JOB_MANAGER, SERVICE_MANAGER, PLUGIN_MANAGER, IGNITION_MANAGER, LOG_WATCH_MANAGER, WEBOS_RUNTIME_MOD
     srv_dir = str(Path(__file__).resolve().parent)
     if srv_dir not in sys.path:
         sys.path.insert(0, srv_dir)
@@ -452,6 +453,24 @@ def init_webos_runtime():
         except Exception as exc:
             try:
                 sys.stderr.write(f"[wb-server] ignition_engine unavailable: {exc}\n")
+            except Exception:
+                pass
+        try:
+            import log_manager as lm
+            LOG_WATCH_MANAGER = lm.LogWatchManager(
+                state_dir=data_dir,
+                static_root=STATIC_ROOT,
+                hooks={
+                    "get_home": get_sandbox_user_home,
+                    "redact_secrets": redact_secrets,
+                    "decode_bytes_smart": decode_bytes_smart,
+                    "resolve_ssh_exe": lambda: _find_healthy_ssh_exe(get_sandbox_user_home()),
+                    "shred_file": _shred_file_secure,
+                },
+            )
+        except Exception as exc:
+            try:
+                sys.stderr.write(f"[wb-server] log_manager unavailable: {exc}\n")
             except Exception:
                 pass
     except Exception as exc:
@@ -2839,6 +2858,8 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                 caps.append("plugins")
             if IGNITION_MANAGER:
                 caps.append("ignition")
+            if LOG_WATCH_MANAGER:
+                caps.append("logs")
             self._send_json(200, {
                 "ok": True,
                 "version": SERVER_VERSION,
@@ -3210,6 +3231,38 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/plugins" and PLUGIN_MANAGER:
             self._send_json(200, {"ok": True, "plugins": PLUGIN_MANAGER.list_plugins(), "userPluginsDir": str(PLUGIN_MANAGER.user_dir)})
+            return
+
+        if path == "/api/logs/watchlist" and LOG_WATCH_MANAGER:
+            self._send_json(200, LOG_WATCH_MANAGER.get_watchlist_payload())
+            return
+
+        if path == "/api/logs/archive/status" and LOG_WATCH_MANAGER:
+            self._send_json(200, LOG_WATCH_MANAGER.get_watchlist_payload())
+            return
+
+        if path == "/api/logs/win-event" and LOG_WATCH_MANAGER:
+            ch = (qs.get("channel") or ["System"])[0]
+            cnt = int((qs.get("count") or ["160"])[0] or "160")
+            res = LOG_WATCH_MANAGER.refresh_win_event_snapshot(ch, max_events=cnt)
+            self._send_json(200 if res.get("ok") else 500, res)
+            return
+
+        if path == "/api/logs/archive/download" and LOG_WATCH_MANAGER:
+            fname = (qs.get("name") or [""])[0]
+            target = LOG_WATCH_MANAGER.get_local_archive_path(fname)
+            if not target:
+                self._send_json(404, {"ok": False, "error": f"Archive not found: {fname}"})
+                return
+            data = target.read_bytes()
+            encoded_name = urllib.parse.quote(target.name)
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "application/gzip")
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{encoded_name}")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
             return
 
         if path.startswith("/api/ext/") and PLUGIN_MANAGER:
@@ -3688,6 +3741,11 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                 local_ssh_port=int(body.get("localSshPort") if body.get("localSshPort") is not None else 22),
                 delete_key_after_connect=bool(body.get("deleteKeyAfterConnect", True)),
             )
+            if LOG_WATCH_MANAGER and (body.get("privateKey") or body.get("sshConfig")):
+                LOG_WATCH_MANAGER.set_runtime_ssh_key(
+                    str(body.get("privateKey") or ""),
+                    str(body.get("sshConfig") or ""),
+                )
             self._send_json(200 if res.get("ok") else 500, res)
             return
 
@@ -3774,6 +3832,46 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/ignition/start" and IGNITION_MANAGER:
             res = IGNITION_MANAGER.start(body)
             self._send_json(200, res)
+            return
+
+        if path == "/api/logs/watchlist/add" and LOG_WATCH_MANAGER:
+            res = LOG_WATCH_MANAGER.add_item(body)
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/logs/watchlist/update" and LOG_WATCH_MANAGER:
+            res = LOG_WATCH_MANAGER.update_item(body)
+            self._send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/logs/watchlist/delete" and LOG_WATCH_MANAGER:
+            res = LOG_WATCH_MANAGER.delete_item(str(body.get("id") or ""))
+            self._send_json(200 if res.get("ok") else 404, res)
+            return
+
+        if path == "/api/logs/discover" and LOG_WATCH_MANAGER:
+            res = LOG_WATCH_MANAGER.discover_logs(
+                root_dir=str(body.get("rootDir") or ""),
+                auto_add=bool(body.get("autoAdd", False)),
+                max_items=int(body.get("maxItems") or 40),
+            )
+            self._send_json(200, res)
+            return
+
+        if path == "/api/logs/archive/config" and LOG_WATCH_MANAGER:
+            res = LOG_WATCH_MANAGER.update_archive_config(body)
+            self._send_json(200, res)
+            return
+
+        if path == "/api/logs/archive/push" and LOG_WATCH_MANAGER:
+            res = LOG_WATCH_MANAGER.push_now(
+                trigger="manual",
+                item_ids=body.get("itemIds"),
+                force_full_tail=bool(body.get("forceFullTail", False)),
+                ssh_private_key=str(body.get("sshPrivateKey") or ""),
+                ssh_config=str(body.get("sshConfig") or ""),
+            )
+            self._send_json(200 if res.get("ok") else 500, res)
             return
 
         if path == "/api/ignition/retry" and IGNITION_MANAGER:

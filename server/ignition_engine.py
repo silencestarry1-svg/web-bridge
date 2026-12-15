@@ -575,7 +575,7 @@ class IgnitionOrchestrator:
                         break
                     time.sleep(0.3)
 
-                up_args = [ts_exe, f"--socket={sock_path}", "up", "--qr=false", "--timeout=12s"]
+                up_args = [ts_exe, f"--socket={sock_path}", "up", "--qr=false", "--accept-dns=false", "--timeout=12s"]
                 ts_key = str(deploy_profile.get("tsAuthKey") or "").strip()
                 ts_host = str(deploy_profile.get("tsHostname") or "").strip()
                 if ts_key:
@@ -712,15 +712,17 @@ class IgnitionOrchestrator:
                     break
                 time.sleep(0.5)
 
-            # Pure CLI `tailscale up` (passes AuthKey via temporary file: path so key never leaks in CLI args!)
+            # Pure CLI `tailscale up` (passes AuthKey via temporary file: path so key never leaks in CLI args!
+            # --accept-dns=false preserves the cloud sandbox's native datacenter DNS so platform heartbeats never break;
+            # remote PCs can STILL connect to this sandbox by 100.x IP or MagicDNS hostname!)
             ts_key = str(deploy_profile.get("tsAuthKey") or "").strip()
             ts_host = str(deploy_profile.get("tsHostname") or "").strip()
-            up_cmd = [ts_exe, "up", "--unattended", "--qr=false"]
+            up_cmd = [ts_exe, "up", "--unattended", "--qr=false", "--accept-dns=false"]
             tmp_key_file = None
             try:
                 if ts_key:
-                    self._update_stage(sid, detail="正在通过终端 CLI 使用 AuthKey 无交互自动入网...")
-                    self._log("Tailscale", "正在执行纯终端无交互入网: tailscale up --auth-key=file:*** --unattended ...")
+                    self._update_stage(sid, detail="正在通过终端 CLI 使用 AuthKey 无交互自动入网（保留原生 DNS）...")
+                    self._log("Tailscale", "正在执行纯终端无交互入网: tailscale up --auth-key=file:*** --unattended --accept-dns=false ...")
                     tmp_key_file = self.data_dir / f".ts-key-{uuid.uuid4().hex[:6]}"
                     tmp_key_file.write_text(ts_key, encoding="utf-8")
                     up_cmd.extend([f"--auth-key=file:{tmp_key_file}", "--timeout=35s"])

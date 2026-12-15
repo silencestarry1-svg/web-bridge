@@ -600,7 +600,7 @@ if ((Get-Service Tailscale -ErrorAction SilentlyContinue).Status -ne 'Running') 
 
 function Connect-Tailscale([string]$Key = '', [string]$HostName = '', [switch]$AcceptRoutes, [switch]$EnableSsh) {
     $ts = Get-TailscaleExe
-    $cliArgs = @('up')
+    $cliArgs = @('up', '--accept-dns=false')
     if ($Key.Trim()) { $cliArgs += @('--auth-key', $Key.Trim(), '--unattended') }
     if ($HostName.Trim()) { $cliArgs += @('--hostname', $HostName.Trim()) }
     if ($AcceptRoutes) { $cliArgs += '--accept-routes' }

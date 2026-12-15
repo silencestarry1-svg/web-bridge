@@ -1236,7 +1236,10 @@ function renderReconTab() {
         </div>
       </div>
       <div class="wbm-port-grid">
-        ${portResults
+        ${
+          portResults.length === 0
+            ? `<div style="grid-column:1/-1;font-size:12px;color:var(--m-muted);padding:10px;background:#f8fafc;border:1px dashed var(--m-border-strong);border-radius:8px">点击右上角「🔍 开始扫描」按需探测本机常见端口（进页默认不主动扫 14 个端口，减少沙箱环境噪音）。</div>`
+            : portResults
           .map(
             (r) => `
           <div class="wbm-port-tile ${esc(r.status)}">
@@ -1257,7 +1260,8 @@ function renderReconTab() {
           </div>
         `
           )
-          .join("")}
+          .join("")
+        }
       </div>
     </div>
   `;
@@ -1844,8 +1848,7 @@ if (navigator.storage && typeof navigator.storage.estimate === "function") {
   }).catch(() => {});
 }
 
-// Run Stage 0 sequential backend discovery (:18999 -> :18998 -> :59997 -> stay in Stage 0),
-// plus lightweight mirror speed probe + local port scan in parallel!
+// Run Stage 0 sequential backend discovery (:18999 -> :18998 -> :59997 -> stay in Stage 0)
+// and lightweight mirror probe; keep 14-port localhost scan strictly manual-on-click to minimize noise!
 runStage0DiscoverySequence();
 runMirrorProbe();
-runPortScan();

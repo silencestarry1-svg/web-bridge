@@ -45,7 +45,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "4.6.3"
+SERVER_VERSION = "4.6.4"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998

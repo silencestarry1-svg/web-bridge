@@ -769,7 +769,10 @@ async function bootstrapApp() {
                   exitCode: kRes.info.opPhase === "failed" ? 1 : 0,
                   durationMs: 0,
                   timestamp: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
-                  title: `🛡️ Stage 1 守护 (:${keeperPort}) 正在部署 WebOS (:${port}) [${kRes.info.opPhase || "running"}]`,
+                  title:
+                    kRes.info.opPhase === "uninstalling_defender"
+                      ? `🧹 Stage 1 守护 (:${keeperPort}) 正在执行 uninstall.ps1 并等待结束...`
+                      : `🛡️ Stage 1 守护 (:${keeperPort}) 正在部署 WebOS (:${port}) [${kRes.info.opPhase || "running"}]`,
                   apiLabel: `Keeper :${keeperPort}`,
                   baseUrl: kRes.baseUrl,
                   cwd: "",

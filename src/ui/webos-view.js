@@ -1171,6 +1171,13 @@ export function createWebOsView({
                   : `<span class="badge" title="通过最新 start-server.ps1 启动后自动常驻独立守护端口 :${keeperPort}">🛡️ 守护 :${keeperPort} 未启</span>`
               }
               ${
+                keeper.online && keeper.info && keeper.info.defenderUninstall && keeper.info.defenderUninstall.ran
+                  ? `<button type="button" class="btn btn-ghost btn-xs" id="wos-keeper-uninst-log" title="${escapeHtml(keeper.info.defenderUninstall.detail || "")}">
+                       ${keeper.info.defenderUninstall.status === "done" ? "🧹 uninstall 完成" : "⚠️ uninstall 异常"}
+                     </button>`
+                  : ""
+              }
+              ${
                 keeper.online && keeper.info && keeper.info.hasPrevBackup
                   ? `<button type="button" class="btn btn-secondary btn-xs" id="wos-keeper-rollback" title="一键原子回滚至上一可用版本 (web-bridge.prev)">⏪ 回滚上一版</button>`
                   : ""
@@ -1461,6 +1468,18 @@ export function createWebOsView({
     if (logPre) logPre.scrollTop = logPre.scrollHeight;
 
     // Bind Telemetry, Jobs, Services, Plugins events
+    const kUninstLogBtn = container.querySelector("#wos-keeper-uninst-log");
+    if (kUninstLogBtn && keeper.info && keeper.info.defenderUninstall) {
+      kUninstLogBtn.onclick = () => {
+        const du = keeper.info.defenderUninstall;
+        if (onShowOutputInTerminal) {
+          onShowOutputInTerminal(
+            `🧹 Defender uninstall.ps1 (${du.status})`,
+            `${du.detail || ""}\n\n${du.outputTail || "(无更多输出，可在 :18998 救援台查看完整日志)"}`
+          );
+        }
+      };
+    }
     const kRbOnline = container.querySelector("#wos-keeper-rollback");
     if (kRbOnline && onKeeperAction) {
       kRbOnline.onclick = () => {

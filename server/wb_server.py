@@ -45,7 +45,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "5.5.3"
+SERVER_VERSION = "5.5.4"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -2079,7 +2079,15 @@ def validate_downloaded_file(file_path: Path, expected_type: str = "ANY", min_by
     if et == "MSI":
         return head[:4] == b"\xd0\xcf\x11\xe0"
     if et == "ZIP":
-        return head[:2] == b"PK" and zipfile.is_zipfile(str(file_path))
+        if head[:2] != b"PK":
+            return False
+        # Python 3.7 zipfile.is_zipfile() can return True on truncated PK\x03\x04 headers;
+        # opening ZipFile strictly parses the End-of-Central-Directory at EOF!
+        try:
+            with zipfile.ZipFile(str(file_path), "r") as zf:
+                return len(zf.infolist()) > 0
+        except Exception:
+            return False
     if et == "TEXT":
         low = head.decode("utf-8", errors="ignore").lower()
         return ("<html" not in low) and ("<!doctype html" not in low)
@@ -2226,6 +2234,9 @@ def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_
             if log_cb:
                 log_cb(f"[ok] {dest_path.name} ({mb} MB)")
             return dest_path
+        if download_ok and log_cb:
+            sz_mb = round(tmp.stat().st_size / (1024 * 1024), 2) if tmp.exists() else 0
+            log_cb(f"[invalid] {u} ({sz_mb} MB 未通过 {expected_type} 完整性校验，切换下一镜像...)")
         _cleanup_part()
 
     _cleanup_part()

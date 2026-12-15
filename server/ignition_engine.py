@@ -1109,8 +1109,25 @@ class IgnitionOrchestrator:
                 )
                 tools_openssh_dir.mkdir(parents=True, exist_ok=True)
                 self._log("SSHD", f"📦 正在解压 Win32-OpenSSH -> {tools_openssh_dir} ...")
-                with zipfile.ZipFile(str(zip_dest), "r") as zf:
-                    zf.extractall(str(tools_openssh_dir))
+                try:
+                    with zipfile.ZipFile(str(zip_dest), "r") as zf:
+                        zf.extractall(str(tools_openssh_dir))
+                except zipfile.BadZipFile:
+                    try:
+                        zip_dest.unlink()
+                    except OSError:
+                        pass
+                    self._log("SSHD", "⚠️ 检测到压缩包损坏，已自动清理并切换镜像重新下载...")
+                    dl_fn(
+                        mirror_urls[1:] + mirror_urls[:1],
+                        zip_dest,
+                        expected_type="ZIP",
+                        min_bytes=4000000,
+                        log_cb=lambda m: self._log("SSHD", m),
+                        cancel_ev=self.cancel_ev,
+                    )
+                    with zipfile.ZipFile(str(zip_dest), "r") as zf:
+                        zf.extractall(str(tools_openssh_dir))
                 found_bins = sorted(tools_openssh_dir.rglob("sshd.exe"))
                 if not found_bins:
                     raise RuntimeError("解压 OpenSSH-Win64.zip 后未找到 sshd.exe")

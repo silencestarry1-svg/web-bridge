@@ -601,7 +601,9 @@ export function buildVaultDataFromState(state, { includeGithubToken = true, gith
     ignitionConfig: {
       enableKernel: ic.enableKernel !== false,
       enableTailscale: ic.enableTailscale !== false,
+      tailscaleMode: ic.tailscaleMode || "userspace",
       enableSshd: ic.enableSshd !== false,
+      enableReverseTunnel: Boolean(ic.enableReverseTunnel),
       enableSoftware: ic.enableSoftware !== false,
       enableWebos: ic.enableWebos !== false,
       exposeTailscaleServe: Boolean(ic.exposeTailscaleServe),

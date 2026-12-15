@@ -45,7 +45,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "5.4.3"
+SERVER_VERSION = "5.5.0"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -1241,6 +1241,12 @@ def get_userspace_tailscale_socket() -> str:
     return str(get_sandbox_user_home() / ".web-bridge" / "tailscale" / "tailscaled.sock")
 
 
+def get_service_tailscale_socket() -> str:
+    if os.name == "nt":
+        return "\\\\.\\pipe\\ProtectedPrefix\\Administrators\\Tailscale\\tailscaled"
+    return "/var/run/tailscale/tailscaled.sock"
+
+
 def _ts_pipe_present(sock_path: str) -> bool:
     if not sock_path:
         return False
@@ -1258,34 +1264,23 @@ def _get_active_ts_prefix() -> tuple:
     if not ts:
         return "", "none", []
     us_sock = get_userspace_tailscale_socket()
-    us_ready = _ts_pipe_present(us_sock)
-    # Try system service first; if userspace named pipe is active and service isn't running, prefer userspace
-    try:
-        out = subprocess.check_output(
-            [ts, "status", "--json"],
-            stderr=subprocess.DEVNULL,
-            env=get_process_env(),
-            timeout=2.5,
-            creationflags=0x08000000 if os.name == "nt" else 0,
-        )
-        d = json.loads(decode_console_line(out))
-        if d.get("BackendState") and d.get("BackendState") != "Stopped":
-            return ts, "service", [ts]
-    except Exception:
-        pass
-    if us_ready:
+    svc_sock = get_service_tailscale_socket()
+    # 0ms named-pipe check: prefer live Userspace pipe immediately (zero 3.5s service-pipe timeout!)
+    if _ts_pipe_present(us_sock):
         return ts, "userspace", [ts, f"--socket={us_sock}"]
-    return ts, "service", [ts]
+    if _ts_pipe_present(svc_sock):
+        return ts, "service", [ts]
+    return ts, "stopped", [ts]
 
 
 def find_tailscale_exe() -> str:
     home = get_sandbox_user_home()
     candidates = [
+        str(home / "Tools" / "tailscale" / "tailscale.exe"),
         os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"Tailscale\tailscale.exe"),
         os.path.join(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), r"Tailscale\tailscale.exe"),
         str(home / "scoop" / "apps" / "tailscale" / "current" / "tailscale.exe"),
         str(home / "scoop" / "shims" / "tailscale.exe"),
-        str(home / "Tools" / "tailscale" / "tailscale.exe"),
     ]
     for c in candidates:
         if c and os.path.isfile(c):
@@ -1296,9 +1291,9 @@ def find_tailscale_exe() -> str:
 def find_tailscaled_exe() -> str:
     home = get_sandbox_user_home()
     candidates = [
+        str(home / "Tools" / "tailscale" / "tailscaled.exe"),
         str(home / "scoop" / "apps" / "tailscale" / "current" / "tailscaled.exe"),
         str(home / "scoop" / "shims" / "tailscaled.exe"),
-        str(home / "Tools" / "tailscale" / "tailscaled.exe"),
         os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), r"Tailscale\tailscaled.exe"),
     ]
     for c in candidates:
@@ -1323,13 +1318,16 @@ def get_tailscale_status(listen_port: int = 18999) -> dict:
             "version": "",
         }
     data = None
-    mode = "service"
+    mode = "stopped"
     last_err = ""
-    # Try system service socket first (Admin/Wintun mode), then fall back to non-admin userspace named pipe
+    # Fast 0ms named-pipe presence check: never hang 3.5s probing an absent Windows service pipe!
     us_sock = get_userspace_tailscale_socket()
-    attempts = [("service", [ts, "status", "--json"])]
+    svc_sock = get_service_tailscale_socket()
+    attempts = []
     if _ts_pipe_present(us_sock):
         attempts.append(("userspace", [ts, f"--socket={us_sock}", "status", "--json"]))
+    if _ts_pipe_present(svc_sock):
+        attempts.append(("service", [ts, "status", "--json"]))
     for m_name, cmd in attempts:
         try:
             out = subprocess.check_output(
@@ -1389,6 +1387,7 @@ def get_tailscale_status(listen_port: int = 18999) -> dict:
         "installed": True,
         "mode": mode,
         "socks5": "127.0.0.1:1055" if mode == "userspace" else "",
+        "httpProxy": "127.0.0.1:1056" if mode == "userspace" else "",
         "backendState": data.get("BackendState") or "",
         "version": data.get("Version") or "",
         "authUrl": data.get("AuthURL") or "",
@@ -1452,6 +1451,10 @@ def tailscale_up(auth_key: str = "", hostname: str = "", accept_routes: bool = F
     ts, mode, prefix = _get_active_ts_prefix()
     if not ts:
         return {"ok": False, "error": "Tailscale CLI not found"}
+    # Auto-prefer userspace when Windows service pipe is absent and portable tailscaled.exe exists
+    if not use_userspace and mode == "stopped" and not _ts_pipe_present(get_service_tailscale_socket()):
+        if find_tailscaled_exe():
+            use_userspace = True
     if use_userspace:
         us_sock = get_userspace_tailscale_socket()
         if not _ts_pipe_present(us_sock):
@@ -1461,20 +1464,20 @@ def tailscale_up(auth_key: str = "", hostname: str = "", accept_routes: bool = F
             home = get_sandbox_user_home()
             state_dir = home / ".web-bridge" / "tailscale"
             state_dir.mkdir(parents=True, exist_ok=True)
+            esc_q = lambda s: str(s).replace("'", "''")
             tsd_cmd = (
-                f"& '{tsd.replace(chr(39), chr(39)*2)}' -windows-mode=dev -tun=userspace-networking "
-                f"-statedir='{str(state_dir).replace(chr(39), chr(39)*2)}' "
-                f"-socket='{us_sock.replace(chr(39), chr(39)*2)}' "
-                "-socks5-server=127.0.0.1:1055 -outbound-http-proxy-listen=127.0.0.1:1056 -port=0"
+                f"& '{esc_q(tsd)}' '--windows-mode=dev' '--tun=userspace-networking' "
+                f"'--statedir={esc_q(state_dir)}' '--socket={esc_q(us_sock)}' "
+                "'--socks5-server=127.0.0.1:1055' '--outbound-http-proxy-listen=127.0.0.1:1056' '--port=0'"
             )
             SERVICE_MANAGER.start_service(
                 {"id": "tailscale-userspace", "name": "Tailscale Userspace (免驱动)", "command": tsd_cmd, "port": 1055},
                 str(home),
             )
-            for _ in range(25):
+            for _ in range(40):
                 if _ts_pipe_present(us_sock):
                     break
-                time.sleep(0.25)
+                time.sleep(0.2)
         prefix = [ts, f"--socket={us_sock}"]
         mode = "userspace"
     elif mode == "service" and os.name == "nt":
@@ -3359,6 +3362,11 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/tailscale/status":
             listen_port = self.server.server_port
             self._send_json(200, get_tailscale_status(listen_port))
+            return
+
+        if path == "/api/tailscale/netcheck":
+            res = tailscale_netcheck()
+            self._send_json(200 if res.get("ok") else 500, res)
             return
 
         if path == "/api/ssh/reverse-tunnel":

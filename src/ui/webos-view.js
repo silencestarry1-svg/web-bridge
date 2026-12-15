@@ -734,9 +734,9 @@ export function createWebOsView({
           <div class="param-field">
             <label for="bp-ts-mode">Tailscale 运行模式</label>
             <select id="bp-ts-mode" style="height:34px;border:1px solid var(--border-strong);border-radius:6px;padding:0 8px">
-              <option value="auto" ${(ic.tailscaleMode || "auto") === "auto" ? "selected" : ""}>自动（管理员服务/无权免驱动）</option>
-              <option value="userspace" ${ic.tailscaleMode === "userspace" ? "selected" : ""}>Userspace 免驱动（零 Wintun 网卡）</option>
-              <option value="service" ${ic.tailscaleMode === "service" ? "selected" : ""}>系统服务（Wintun 虚拟网卡）</option>
+              <option value="userspace" ${(ic.tailscaleMode || "userspace") === "userspace" ? "selected" : ""}>Userspace 免驱动（默认 · 零 Wintun 与服务）</option>
+              <option value="auto" ${ic.tailscaleMode === "auto" ? "selected" : ""}>自动（管理员服务 / 无权免驱动）</option>
+              <option value="service" ${ic.tailscaleMode === "service" ? "selected" : ""}>系统服务（安装 Wintun 虚拟网卡）</option>
             </select>
           </div>
         </div>

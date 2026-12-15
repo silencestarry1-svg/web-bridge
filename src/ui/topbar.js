@@ -127,7 +127,7 @@ export function createTopbar({
                          : ""
                      }
                      <code style="background:#fff;padding:2px 6px;border-radius:4px;border:1px solid #a7f3d0;user-select:all">${escapeHtml(selfAgentUrl)}</code>
-                     ${ts.mode === "userspace" ? ` · <span class="badge badge-blue">SOCKS5 127.0.0.1:1055</span>` : ""}
+                     ${ts.mode === "userspace" ? ` · <span class="badge badge-blue">SOCKS5 :1055 / HTTP :1056</span>` : ""}
                    </div>
                    <div style="display:flex;gap:6px;flex-wrap:wrap">
                      <button type="button" class="btn btn-success btn-xs" id="tsm-copy-url">📋 复制 ${selfDnsUrl ? "MagicDNS" : "远程"}地址</button>
@@ -348,7 +348,7 @@ export function createTopbar({
               hostname: dp.tsHostname || "",
               acceptRoutes: Boolean(dp.tsAcceptRoutes),
               acceptDns: false,
-              userspace: (s.ignitionConfig && s.ignitionConfig.tailscaleMode) === "userspace"
+              userspace: ((s.ignitionConfig && s.ignitionConfig.tailscaleMode) || "userspace") === "userspace"
             });
             showToast(res && res.ok ? "✅ Tailscale 已启动入网" : "启动提示: " + ((res && (res.output || res.error)) || ""), 3200);
             if (typeof onRefreshTailscale === "function") await onRefreshTailscale({ notify: false });

@@ -34,6 +34,7 @@ from pathlib import Path
 DEFAULT_IGNITION_CONFIG = {
     "enableKernel": True,
     "enableTailscale": True,
+    "tailscaleMode": "userspace",  # userspace (zero Wintun/service, cloud-sandbox safe) | auto | service
     "enableSshd": True,
     "enableReverseTunnel": False,
     "enableSoftware": True,
@@ -51,7 +52,7 @@ DEFAULT_IGNITION_CONFIG = {
 
 STAGE_DEFS = [
     ("kernel", "Stage 1 · 内核与 CLI 就绪", "同步 wb.ps1、放行防火墙并注入环境变量"),
-    ("tailscale", "Stage 2A · Tailscale 组网", "自动安装/启动服务、入网并获取 100.x IP"),
+    ("tailscale", "Stage 2A · Tailscale 组网", "默认 Userspace 免驱动（零 Wintun 网卡与服务），自动入网获取 100.x IP"),
     ("sshd", "Stage 2B · SSHD 与公钥授权", "启用 OpenSSH 服务、开 22 端口并写入公钥与 config"),
     ("software", "Stage 2C · 常用软件并发装机", "多线程下载安装所选软件并自动写入环境配置"),
     ("webos", "Stage 3 · 扩展插件与稳态体检", "热加载插件、拉起托管服务并输出全栈就绪报告"),
@@ -533,19 +534,19 @@ class IgnitionOrchestrator:
                 return
 
             has_admin = bool(self.hooks.get("is_admin", lambda: True)())
-            ts_mode_pref = str(cfg.get("tailscaleMode") or "auto").strip().lower()
+            ts_mode_pref = str(cfg.get("tailscaleMode") or "userspace").strip().lower()
             use_userspace = (ts_mode_pref == "userspace") or (ts_mode_pref == "auto" and not has_admin)
 
             # ── Userspace Networking Mode (Zero Wintun kernel driver, Zero Windows Service!) ──
             if use_userspace:
-                reason_txt = "蓝图已选 Userspace 免驱动模式（不安装 Wintun 虚拟网卡与系统服务）" if has_admin else "检测到当前为非管理员权限，自动切换至 Tailscale Userspace 免驱动模式"
+                reason_txt = "Userspace 免驱动模式（零 Wintun 虚拟网卡 · 零系统服务 · 云沙箱稳态默认）" if has_admin else "检测到当前为非管理员权限，自动切换至 Tailscale Userspace 免驱动模式"
                 self._log("Tailscale", f"🔒 {reason_txt}...")
                 self._update_stage(sid, detail="Userspace 免驱动模式 · 准备便携版 tailscaled...")
                 home = self.hooks["get_sandbox_user_home"]()
                 ts_exe = self.hooks["find_tailscale_exe"]()
                 tsd_exe = self.hooks["find_tailscaled_exe"]()
                 if not ts_exe or not tsd_exe:
-                    # Fast portable MSI administrative extract (extracts tailscale.exe + tailscaled.exe with ZERO driver/service install!)
+                    # Fast portable MSI administrative extract (unpacks tailscale.exe + tailscaled.exe with ZERO driver/service/registry install!)
                     try:
                         dl_dir = self.hooks["get_downloads_dir"]()
                         msi_path = dl_dir / "tailscale-setup-latest-amd64.msi"
@@ -557,44 +558,43 @@ class IgnitionOrchestrator:
                             log_cb=lambda m: self._log("Tailscale", m),
                             cancel_ev=self.cancel_ev,
                         )
+                        if self.cancel_ev.is_set():
+                            raise RuntimeError("cancelled")
                         extract_root = home / "Tools" / "tailscale-extract"
                         tools_ts = home / "Tools" / "tailscale"
+                        shutil.rmtree(str(extract_root), ignore_errors=True)
                         extract_root.mkdir(parents=True, exist_ok=True)
                         tools_ts.mkdir(parents=True, exist_ok=True)
-                        self._log("Tailscale", f"📦 正在免安装解包 Tailscale 二进制 (msiexec /a，零驱动零服务) -> {tools_ts} ...")
-                        subprocess.run(
-                            ["msiexec.exe", "/a", str(msi_path), "/qn", f"TARGETDIR={extract_root}"],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=90,
+                        self._log("Tailscale", f"📦 正在免安装解包 Tailscale 便携二进制 (msiexec /a，零驱动零服务) -> {tools_ts} ...")
+                        ext_proc = subprocess.run(
+                            ["msiexec.exe", "/a", str(msi_path), "/qn", f"TARGETDIR={str(extract_root)}"],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            timeout=120,
                             creationflags=0x08000000 if os.name == "nt" else 0,
                         )
+                        extracted = []
                         for bin_name in ("tailscale.exe", "tailscaled.exe"):
                             found_b = next(extract_root.rglob(bin_name), None)
                             if found_b and found_b.is_file():
-                                shutil.copy2(str(found_b), str(tools_ts / bin_name))
+                                dst_b = tools_ts / bin_name
+                                shutil.copy2(str(found_b), str(dst_b))
+                                extracted.append(f"{bin_name} ({dst_b.stat().st_size / (1024*1024):.1f} MB)")
                         shutil.rmtree(str(extract_root), ignore_errors=True)
+                        if extracted:
+                            self._log("Tailscale", f"✅ 便携解包成功 (msiexec rc={ext_proc.returncode}): {', '.join(extracted)}")
+                        else:
+                            self._log("Tailscale", f"⚠️ msiexec /a (rc={ext_proc.returncode}) 未找到可执行文件")
                         ts_exe = self.hooks["find_tailscale_exe"]()
                         tsd_exe = self.hooks["find_tailscaled_exe"]()
                     except Exception as exc:
-                        self._log("Tailscale", f"⚠️ MSI 免安装解包失败 ({exc})，尝试 Scoop 用户级便携安装...")
-                if not ts_exe or not tsd_exe:
-                    mirror = str(cfg.get("softwareMirror") if cfg.get("softwareMirror") is not None else "https://ghfast.top/")
-                    self._log("Tailscale", "正在通过用户级 Scoop 安装便携版 Tailscale (无需管理员权限)...")
-                    self._run_ps_prelude(
-                        f"$s = Ensure-ScoopBucketsReady -BucketNames @('main','extras') -PreferredMirror '{mirror.replace(chr(39), chr(39)*2)}'; "
-                        "$ErrorActionPreference='Continue'; & $s install --no-update-scoop extras/tailscale 2>&1 | Out-String | Write-Output",
-                        "Tailscale",
-                        timeout_sec=420,
-                    )
-                    ts_exe = self.hooks["find_tailscale_exe"]()
-                    tsd_exe = self.hooks["find_tailscaled_exe"]()
+                        self._log("Tailscale", f"❌ MSI 便携解包失败: {exc}")
                 if not ts_exe or not tsd_exe:
                     self._update_stage(
                         sid,
                         status="blocked",
                         finishedAt=int(time.time() * 1000),
-                        detail="未能获取便携版 Tailscale，已保留本地 WebOS 可用",
+                        detail="未能解包便携版 Tailscale（未安装任何驱动/服务），已保留本地 WebOS 可用",
                         meta={"mode": "blocked"},
                     )
                     return
@@ -602,35 +602,52 @@ class IgnitionOrchestrator:
                 state_dir = home / ".web-bridge" / "tailscale"
                 state_dir.mkdir(parents=True, exist_ok=True)
                 sock_path = self.hooks["get_userspace_tailscale_socket"]()
+                # Write handy `ts.cmd` CLI wrapper so user terminals automatically target the userspace named pipe
+                try:
+                    bin_dir = home / "Tools" / "bin"
+                    bin_dir.mkdir(parents=True, exist_ok=True)
+                    (bin_dir / "ts.cmd").write_text(
+                        f'@echo off\r\n"{ts_exe}" --socket={sock_path} %*\r\n',
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
                 svc_mgr = self.hooks.get("service_manager")
                 if svc_mgr:
+                    esc_q = lambda s: str(s).replace("'", "''")
+                    # Every Go flag MUST be single-quoted for PowerShell 5.1 (otherwise 127.0.0.1 splits on '.')!
                     tsd_cmd = (
-                        f"& '{tsd_exe.replace(chr(39), chr(39)*2)}' -windows-mode=dev -tun=userspace-networking "
-                        f"-statedir='{str(state_dir).replace(chr(39), chr(39)*2)}' "
-                        f"-socket='{sock_path.replace(chr(39), chr(39)*2)}' "
-                        "-socks5-server=127.0.0.1:1055 -outbound-http-proxy-listen=127.0.0.1:1056 -port=0"
+                        f"& '{esc_q(tsd_exe)}' '--windows-mode=dev' '--tun=userspace-networking' "
+                        f"'--statedir={esc_q(state_dir)}' '--socket={esc_q(sock_path)}' "
+                        "'--socks5-server=127.0.0.1:1055' '--outbound-http-proxy-listen=127.0.0.1:1056' '--port=0'"
                     )
                     svc_mgr.start_service(
                         {"id": "tailscale-userspace", "name": "Tailscale Userspace (免驱动)", "command": tsd_cmd, "port": 1055},
                         str(home),
                     )
                     self._log("Tailscale", "🚀 已启动用户态 tailscaled（零 Wintun 驱动 · SOCKS5 :1055 · HTTP :1056）")
-                for _ in range(25):
+                pipe_ready = False
+                for _ in range(40):
                     if os.name == "nt" and sock_path.startswith("\\\\.\\pipe\\"):
                         pn = sock_path[len("\\\\.\\pipe\\"):].lower()
                         try:
                             if any(n.lower() == pn for n in os.listdir("\\\\.\\pipe")):
+                                pipe_ready = True
                                 break
                         except OSError:
                             pass
                     elif os.path.exists(sock_path):
+                        pipe_ready = True
                         break
-                    time.sleep(0.25)
+                    time.sleep(0.2)
+                if not pipe_ready:
+                    self._log("Tailscale", "⚠️ 用户态 Named Pipe 启动超时，请查看 Stage 3 托管服务 tailscale-userspace 日志")
 
                 up_args = [ts_exe, f"--socket={sock_path}", "up", "--qr=false", "--accept-dns=false"]
                 ts_key = str(deploy_profile.get("tsAuthKey") or "").strip()
                 ts_host = str(deploy_profile.get("tsHostname") or "").strip()
                 tmp_us_key = None
+                up_out = ""
                 try:
                     if ts_key:
                         tmp_us_key = self.data_dir / f".ts-us-key-{uuid.uuid4().hex[:6]}"
@@ -642,6 +659,7 @@ class IgnitionOrchestrator:
                         up_args.append(f"--hostname={ts_host}")
                     if deploy_profile.get("tsAcceptRoutes"):
                         up_args.append("--accept-routes")
+                    self._log("Tailscale", "正在执行无驱动终端入网: tailscale --socket=... up --accept-dns=false ...")
                     up_proc = subprocess.run(
                         up_args,
                         stdout=subprocess.PIPE,
@@ -662,30 +680,53 @@ class IgnitionOrchestrator:
 
                 after_us = ts_fn()
                 ip_us = str(after_us.get("selfIp") or "")
+                short_us = str(after_us.get("selfShortName") or "")
+                dns_us = str(after_us.get("selfDnsName") or "")
+                magic_us = str(after_us.get("magicDnsSuffix") or "")
                 auth_us = str(after_us.get("authUrl") or "")
                 if not auth_us:
                     m = AUTH_URL_RE.search(up_out or "")
                     if m:
                         auth_us = m.group(0)
                 if ip_us.startswith("100.") and after_us.get("backendState") == "Running":
-                    # Auto-expose :18999 over Tailscale Serve in userspace mode so remote peers can reach WebOS directly!
-                    try:
-                        subprocess.run(
-                            [ts_exe, f"--socket={sock_path}", "serve", "--http=80", "--bg", f"http://127.0.0.1:{listen_port}"],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            timeout=12,
-                            creationflags=0x08000000 if os.name == "nt" else 0,
-                        )
-                        self._log("Tailscale", f"🌐 Userspace Serve 已暴露 http://{ip_us}/ -> 127.0.0.1:{listen_port}")
-                    except Exception:
-                        pass
+                    webos_url = f"http://{ip_us}:{listen_port}/"
+                    dns_url = f"http://{short_us}:{listen_port}/" if (short_us and magic_us) else ""
+                    self._log(
+                        "Tailscale",
+                        f"✅ Tailscale Userspace 免驱动组网成功: {webos_url}"
+                        + (f" ({dns_url})" if dns_url else "")
+                        + " | 零 Wintun 驱动 · SOCKS5 127.0.0.1:1055 · HTTP 127.0.0.1:1056",
+                    )
+                    if cfg.get("exposeTailscaleServe"):
+                        try:
+                            srv_p = subprocess.run(
+                                [ts_exe, f"--socket={sock_path}", "serve", "--http=80", "--bg", f"http://127.0.0.1:{listen_port}"],
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT,
+                                timeout=12,
+                                creationflags=0x08000000 if os.name == "nt" else 0,
+                            )
+                            srv_out = self.hooks["decode_console_line"](srv_p.stdout or b"").strip()
+                            self._log("Tailscale", f"🌐 Tailscale Serve (rc={srv_p.returncode}): {srv_out or 'OK'}")
+                        except Exception as exc:
+                            self._log("Tailscale", f"⚠️ Tailscale Serve 跳过: {exc}")
                     self._update_stage(
                         sid,
                         status="done",
                         finishedAt=int(time.time() * 1000),
-                        detail=f"Userspace 免驱动已在线 · {ip_us} (SOCKS5 :1055)",
-                        meta={"ip": ip_us, "mode": "userspace", "socks5": "127.0.0.1:1055", "webosUrl": f"http://{ip_us}/", "authUrl": "", "backendState": "Running"},
+                        detail=f"Userspace 免驱动已在线 · {ip_us}（零驱动 · SOCKS5 :1055）",
+                        meta={
+                            "ip": ip_us,
+                            "shortName": short_us,
+                            "dnsName": dns_us,
+                            "mode": "userspace",
+                            "socks5": "127.0.0.1:1055",
+                            "httpProxy": "127.0.0.1:1056",
+                            "webosUrl": webos_url,
+                            "dnsUrl": dns_url,
+                            "authUrl": "",
+                            "backendState": "Running",
+                        },
                     )
                 elif auth_us:
                     self._log("Tailscale", f"🔗 Userspace 待网页授权登录: {auth_us}")

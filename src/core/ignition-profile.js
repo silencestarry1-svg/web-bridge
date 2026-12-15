@@ -8,7 +8,7 @@
 export const DEFAULT_IGNITION_CONFIG = {
   enableKernel: true,
   enableTailscale: true,
-  tailscaleMode: "auto", // auto | service | userspace
+  tailscaleMode: "userspace", // userspace (default: zero Wintun/service) | auto | service
   enableSshd: true,
   enableReverseTunnel: false,
   enableSoftware: true,
@@ -47,7 +47,7 @@ export function buildIgnitionPayload(state, overrides = {}) {
     config: {
       enableKernel: Boolean(ic.enableKernel),
       enableTailscale: Boolean(ic.enableTailscale),
-      tailscaleMode: ic.tailscaleMode || "auto",
+      tailscaleMode: ic.tailscaleMode || "userspace",
       enableSshd: Boolean(ic.enableSshd),
       enableReverseTunnel: Boolean(ic.enableReverseTunnel),
       enableSoftware: Boolean(ic.enableSoftware),

@@ -566,13 +566,16 @@ class IgnitionOrchestrator:
                         extract_root.mkdir(parents=True, exist_ok=True)
                         tools_ts.mkdir(parents=True, exist_ok=True)
                         self._log("Tailscale", f"📦 正在免安装解包 Tailscale 便携二进制 (msiexec /a，零驱动零服务) -> {tools_ts} ...")
-                        ext_proc = subprocess.run(
-                            ["msiexec.exe", "/a", str(msi_path), "/qn", f"TARGETDIR={str(extract_root)}"],
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT,
-                            timeout=120,
-                            creationflags=0x08000000 if os.name == "nt" else 0,
-                        )
+                        with self.hooks["msi_lock"]:
+                            if self.cancel_ev.is_set():
+                                raise RuntimeError("cancelled")
+                            ext_proc = subprocess.run(
+                                ["msiexec.exe", "/a", str(msi_path), "/qn", f"TARGETDIR={str(extract_root)}"],
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT,
+                                timeout=120,
+                                creationflags=0x08000000 if os.name == "nt" else 0,
+                            )
                         extracted = []
                         for bin_name in ("tailscale.exe", "tailscaled.exe"):
                             found_b = next(extract_root.rglob(bin_name), None)
@@ -644,6 +647,8 @@ class IgnitionOrchestrator:
                     self._log("Tailscale", "⚠️ 用户态 Named Pipe 启动超时，请查看 Stage 3 托管服务 tailscale-userspace 日志")
 
                 up_args = [ts_exe, f"--socket={sock_path}", "up", "--qr=false", "--accept-dns=false"]
+                if os.name == "nt":
+                    up_args.append("--unattended")
                 ts_key = str(deploy_profile.get("tsAuthKey") or "").strip()
                 ts_host = str(deploy_profile.get("tsHostname") or "").strip()
                 tmp_us_key = None

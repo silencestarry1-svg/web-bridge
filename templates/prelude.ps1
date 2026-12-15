@@ -99,7 +99,7 @@ function Invoke-RobustDownload {
     }
     if (Test-DownloadedFile -FilePath $DestPath -ExpectedType $ExpectedType -MinBytes $MinBytes) {
         $mb = [math]::Round((Get-Item -LiteralPath $DestPath).Length / 1MB, 2)
-        Write-Output "[reuse] $DestPath ($mb MB)"
+        Write-Host "[reuse] $DestPath ($mb MB)"
         return $DestPath
     }
 
@@ -109,29 +109,32 @@ function Invoke-RobustDownload {
 
     foreach ($u in $Urls) {
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-        Write-Output ">>> downloading: $u"
+        Write-Host ">>> downloading: $u"
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
+        $dlOk = $false
         try {
-            & curl.exe -fsSL --ssl-no-revoke --connect-timeout 15 --max-time 300 --retry 1 -A $ua $u -o $tmp 2>$null
+            & curl.exe -fsSL --ssl-no-revoke --connect-timeout 15 --max-time 600 --retry 2 --retry-delay 2 -A $ua $u -o $tmp 2>$null
+            if ($LASTEXITCODE -eq 0) { $dlOk = $true }
         } catch {}
         $ErrorActionPreference = $prevEap
 
-        if (-not (Test-DownloadedFile -FilePath $tmp -ExpectedType $ExpectedType -MinBytes $MinBytes)) {
+        if (-not $dlOk) {
             Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
             try {
                 $wc = New-Object System.Net.WebClient
                 $wc.Headers.Add('User-Agent', $ua)
                 $wc.DownloadFile($u, $tmp)
+                $dlOk = $true
             } catch {
                 $errors += "$u -> $($_.Exception.Message)"
             }
         }
 
-        if (Test-DownloadedFile -FilePath $tmp -ExpectedType $ExpectedType -MinBytes $MinBytes) {
+        if ($dlOk -and (Test-DownloadedFile -FilePath $tmp -ExpectedType $ExpectedType -MinBytes $MinBytes)) {
             Move-Item -LiteralPath $tmp -Destination $DestPath -Force
             $mb = [math]::Round((Get-Item -LiteralPath $DestPath).Length / 1MB, 2)
-            Write-Output "[ok] $DestPath ($mb MB)"
+            Write-Host "[ok] $DestPath ($mb MB)"
             return $DestPath
         }
         $errors += "$u -> empty or invalid payload"
@@ -160,7 +163,7 @@ function Start-GuiOrLauncher([string]$FilePath, [string[]]$ArgumentList = @()) {
             Start-Process @spArgs
             return $true
         } catch {
-            Write-Output "[hint] auto launch blocked by session policy, run it manually: $FilePath"
+            Write-Host "[hint] auto launch blocked by session policy, run it manually: $FilePath"
             return $false
         }
     }
@@ -211,7 +214,7 @@ function Ensure-ScoopChinaReady([string]$PreferredMirror = 'https://ghfast.top/'
 
     if (-not (Test-Path -LiteralPath $scoopPs1)) {
         if (Test-Path -LiteralPath $scoopDir) {
-            Write-Output "[clean] leftover scoop dir: $scoopDir"
+            Write-Host "[clean] leftover scoop dir: $scoopDir"
             Remove-Item -LiteralPath $scoopDir -Recurse -Force -ErrorAction SilentlyContinue
         }
 
@@ -234,9 +237,9 @@ function Ensure-ScoopChinaReady([string]$PreferredMirror = 'https://ghfast.top/'
 
         $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         if ($isAdmin) {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $instScript -ScoopDir $scoopDir -RunAsAdmin 2>&1 | Out-String | Write-Output
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $instScript -ScoopDir $scoopDir -RunAsAdmin 2>&1 | Out-String | Write-Host
         } else {
-            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $instScript -ScoopDir $scoopDir 2>&1 | Out-String | Write-Output
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $instScript -ScoopDir $scoopDir 2>&1 | Out-String | Write-Host
         }
     }
 
@@ -290,18 +293,24 @@ function Invoke-ElevatedBlock([string]$ScriptContent) {
 
 function Ensure-ScoopBucketsReady([string[]]$BucketNames = @('main','extras','versions','java'), [string]$PreferredMirror = 'https://ghfast.top/') {
     $scoopPs1 = Ensure-ScoopChinaReady -PreferredMirror $PreferredMirror -EnableGhProxy ([bool]$PreferredMirror)
-    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-        & $scoopPs1 install --no-update-scoop 7zip git 2>&1 | Out-String | Write-Output
+    $uHome = Get-SandboxUserHome
+    $gitCmd = Join-Path $uHome 'scoop\apps\git\current\cmd'
+    if (Test-Path -LiteralPath $gitCmd) {
+        if ($env:PATH -notlike "*$gitCmd*") { $env:PATH = "$gitCmd;$env:PATH" }
     }
-    $existing = (& $scoopPs1 bucket list | Out-String)
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+        & $scoopPs1 install --no-update-scoop 7zip git 2>&1 | Out-String | Write-Host
+        if (Test-Path -LiteralPath $gitCmd) { $env:PATH = "$gitCmd;$env:PATH" }
+    }
+    $existing = (& $scoopPs1 bucket list 2>&1 | Out-String)
     foreach ($rawName in $BucketNames) {
         $name = if ($rawName.ToLowerInvariant() -eq 'version') { 'versions' } else { $rawName.ToLowerInvariant() }
         if ($existing -notmatch ("(?m)^\s*" + [regex]::Escape($name) + "\b")) {
             $njuUrl = "https://mirror.nju.edu.cn/git/scoop-$name.git"
-            Write-Output ">>> bucket add [$name] -> $njuUrl"
-            & $scoopPs1 bucket add $name $njuUrl 2>&1 | Out-String | Write-Output
+            Write-Host ">>> bucket add [$name] -> $njuUrl"
+            & $scoopPs1 bucket add $name $njuUrl 2>&1 | Out-String | Write-Host
         } else {
-            Write-Output "[exists] bucket: $name"
+            Write-Host "[exists] bucket: $name"
         }
     }
     return $scoopPs1
@@ -338,6 +347,7 @@ function Get-KnownAppTable {
     return @(
         [pscustomobject]@{ Id = 'wezterm';     Name = 'WezTerm';          Paths = @((Join-Path $pf 'WezTerm\wezterm.exe'), (Join-Path $shim 'wezterm.exe')) }
         [pscustomobject]@{ Id = 'nvim';        Name = 'Neovim';           Paths = @((Join-Path $pf 'Neovim\bin\nvim.exe'), (Join-Path $shim 'nvim.exe')) }
+        [pscustomobject]@{ Id = 'sublime-text';Name = 'Sublime Text';     Paths = @((Join-Path $apps 'sublime-text\current\sublime_text.exe'), (Join-Path $shim 'subl.exe'), (Join-Path $pf 'Sublime Text\sublime_text.exe'), (Join-Path $h 'Tools\sublime-text\sublime_text.exe')) }
         [pscustomobject]@{ Id = 'yazi';        Name = 'Yazi';             Paths = @((Join-Path $shim 'yazi.exe'), (Join-Path $h 'Tools\yazi\*\yazi.exe')) }
         [pscustomobject]@{ Id = 'neohtop';     Name = 'NeoHtop';          Paths = @((Join-Path $local 'Programs\neohtop\NeoHtop.exe'), (Join-Path $pf 'NeoHtop\NeoHtop.exe'), (Join-Path $shim 'neohtop.exe')) }
         [pscustomobject]@{ Id = 'qutebrowser'; Name = 'qutebrowser';      Paths = @((Join-Path $pf 'qutebrowser\qutebrowser.exe'), (Join-Path $local 'Programs\qutebrowser\qutebrowser.exe'), (Join-Path $h 'Tools\qutebrowser\qutebrowser.exe'), (Join-Path $h 'Tools\qutebrowser\*\qutebrowser.exe'), (Join-Path $apps 'qutebrowser\current\qutebrowser.exe'), (Join-Path $shim 'qutebrowser.exe')) }
@@ -386,6 +396,12 @@ function Apply-SoftwarePostConfig([string]$Id, [object]$Profile, [string]$Instal
             [Environment]::SetEnvironmentVariable('EDITOR', 'nvim', 'User')
             $env:EDITOR = 'nvim'
             Write-Output '[config] neovim -> PATH + EDITOR=nvim'
+        }
+        'sublime-text' {
+            $stDir = Join-Path $h 'scoop\apps\sublime-text\current'
+            if (-not (Test-Path -LiteralPath $stDir)) { $stDir = Join-Path $h 'Tools\sublime-text' }
+            if (Test-Path -LiteralPath $stDir) { Add-SandboxUserPath @($stDir) }
+            Write-Output "[config] sublime-text -> PATH ($stDir)"
         }
         'qutebrowser' {
             $qb = if ($InstalledPath) { $InstalledPath } else { Resolve-KnownApp 'qutebrowser' }

@@ -45,7 +45,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "5.5.0"
+SERVER_VERSION = "5.5.1"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -592,6 +592,12 @@ def scan_known_apps():
             os.path.join(pf, r"Neovim\bin\nvim.exe"),
             str(apps_dir / "neovim" / "current" / "bin" / "nvim.exe"),
             str(shims / "nvim.exe"),
+        ]),
+        ("sublime-text", "Sublime Text", "Editor", [
+            str(apps_dir / "sublime-text" / "current" / "sublime_text.exe"),
+            str(shims / "subl.exe"),
+            os.path.join(pf, r"Sublime Text\sublime_text.exe"),
+            str(home / "Tools" / "sublime-text" / "sublime_text.exe"),
         ]),
         ("yazi", "Yazi File Manager", "Tools", [
             str(shims / "yazi.exe"),
@@ -1494,7 +1500,9 @@ def tailscale_up(auth_key: str = "", hostname: str = "", accept_routes: bool = F
             pass
 
     cmd = list(prefix) + ["up", "--qr=false", f"--accept-dns={'true' if accept_dns else 'false'}"]
-    if mode == "service":
+    # On Windows, --unattended is REQUIRED for BOTH service AND userspace (-windows-mode=dev) modes,
+    # otherwise tailscaled disconnects the tunnel the instant tailscale.exe exits!
+    if os.name == "nt":
         cmd.append("--unattended")
     tmp_kf = None
     try:
@@ -2071,7 +2079,7 @@ def validate_downloaded_file(file_path: Path, expected_type: str = "ANY", min_by
     if et == "MSI":
         return head[:4] == b"\xd0\xcf\x11\xe0"
     if et == "ZIP":
-        return head[:2] == b"PK"
+        return head[:2] == b"PK" and zipfile.is_zipfile(str(file_path))
     if et == "TEXT":
         low = head.decode("utf-8", errors="ignore").lower()
         return ("<html" not in low) and ("<!doctype html" not in low)
@@ -2108,69 +2116,91 @@ def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_
         if log_cb:
             log_cb(f"downloading: {u}")
         curl_rc = None
+        download_ok = False
         if curl:
-            proc = None
-            try:
-                proc = subprocess.Popen(
-                    [
+            for attempt in range(2):
+                proc = None
+                try:
+                    c_args = [
                         curl,
                         "-fsSL",
                         "--ssl-no-revoke",
                         "--connect-timeout",
-                        "8",
+                        "12",
                         "--speed-limit",
-                        "20480",
+                        "15360",
                         "--speed-time",
-                        "15",
+                        "25",
                         "--max-time",
-                        "180",
+                        "600",
+                        "--retry",
+                        "2",
+                        "--retry-delay",
+                        "2",
                         "-A",
                         ua,
-                        u,
-                        "-o",
-                        str(tmp),
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    stdin=subprocess.DEVNULL,
-                    creationflags=0x08000000 if os.name == "nt" else 0,
-                )
-                deadline = time.time() + 190.0
-                while True:
-                    rc_now = proc.poll()
-                    if rc_now is not None:
-                        curl_rc = rc_now
+                    ]
+                    if attempt > 0 and tmp.exists() and tmp.stat().st_size > 1024 * 1024:
+                        c_args.extend(["-C", "-"])
+                        if log_cb:
+                            log_cb(f"[resume] {dest_path.name} from {round(tmp.stat().st_size/(1024*1024),2)} MB...")
+                    c_args.extend([u, "-o", str(tmp)])
+                    proc = subprocess.Popen(
+                        c_args,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        stdin=subprocess.DEVNULL,
+                        creationflags=0x08000000 if os.name == "nt" else 0,
+                    )
+                    deadline = time.time() + 620.0
+                    while True:
+                        rc_now = proc.poll()
+                        if rc_now is not None:
+                            curl_rc = rc_now
+                            break
+                        if cancel_ev is not None and cancel_ev.is_set():
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=3)
+                            except Exception:
+                                pass
+                            _cleanup_part()
+                            raise RuntimeError("cancelled")
+                        if time.time() > deadline:
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=3)
+                            except Exception:
+                                pass
+                            curl_rc = 28
+                            errors.append(f"{u} (curl: timeout)")
+                            break
+                        time.sleep(0.15)
+                    if curl_rc == 0:
+                        download_ok = True
                         break
-                    if cancel_ev is not None and cancel_ev.is_set():
-                        try:
-                            proc.kill()
-                            proc.wait(timeout=3)
-                        except Exception:
-                            pass
-                        _cleanup_part()
-                        raise RuntimeError("cancelled")
-                    if time.time() > deadline:
-                        try:
-                            proc.kill()
-                            proc.wait(timeout=3)
-                        except Exception:
-                            pass
-                        curl_rc = 28
-                        errors.append(f"{u} (curl: timeout)")
+                    # Only retry with -C - if partial transfer occurred (rc 18/28/56) and >1MB downloaded
+                    if not (curl_rc in (18, 28, 56) and tmp.exists() and tmp.stat().st_size > 1024 * 1024):
+                        errors.append(f"{u} (curl exit={curl_rc})")
                         break
-                    time.sleep(0.15)
-            except RuntimeError:
-                raise
-            except Exception as exc:
-                errors.append(f"{u} (curl: {exc})")
+                except RuntimeError:
+                    raise
+                except Exception as exc:
+                    errors.append(f"{u} (curl: {exc})")
+                    break
+        # Never keep a truncated partial download from a failed curl attempt!
+        if not download_ok:
+            _cleanup_part()
         # Skip redundant urllib retry on the same stalled/timed-out mirror (curl exit 28/7) to fail over fast
-        if (not validate_downloaded_file(tmp, expected_type, min_bytes)) and (curl_rc not in (28, 7)):
+        if (not download_ok) and (curl_rc not in (28, 7)):
             if cancel_ev is not None and cancel_ev.is_set():
                 _cleanup_part()
                 raise RuntimeError("cancelled")
             try:
                 req = urllib.request.Request(u, headers={"User-Agent": ua})
-                with urllib.request.urlopen(req, timeout=18) as resp, open(str(tmp), "wb") as out_f:
+                with urllib.request.urlopen(req, timeout=25) as resp, open(str(tmp), "wb") as out_f:
+                    expected_len = int(resp.headers.get("Content-Length") or "0")
+                    got = 0
                     while True:
                         if cancel_ev is not None and cancel_ev.is_set():
                             raise RuntimeError("cancelled")
@@ -2178,17 +2208,25 @@ def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_
                         if not chunk:
                             break
                         out_f.write(chunk)
+                        got += len(chunk)
+                if expected_len <= 0 or got >= expected_len:
+                    download_ok = True
+                else:
+                    errors.append(f"{u} (urllib: truncated {got}/{expected_len})")
+                    _cleanup_part()
             except RuntimeError:
                 _cleanup_part()
                 raise
             except Exception as exc:
                 errors.append(f"{u} (urllib: {exc})")
-        if validate_downloaded_file(tmp, expected_type, min_bytes):
+                _cleanup_part()
+        if download_ok and validate_downloaded_file(tmp, expected_type, min_bytes):
             os.replace(str(tmp), str(dest_path))
             mb = round(dest_path.stat().st_size / (1024 * 1024), 2)
             if log_cb:
                 log_cb(f"[ok] {dest_path.name} ({mb} MB)")
             return dest_path
+        _cleanup_part()
 
     _cleanup_part()
     raise RuntimeError("all mirrors failed: " + "; ".join(errors[:3]))

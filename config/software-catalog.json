@@ -4,7 +4,7 @@
     {
       "id": "starter",
       "name": "⚡ 开局常用",
-      "items": ["lightwan", "wezterm", "neovim", "7zip", "git", "python"]
+      "items": ["lightwan", "wezterm", "neovim", "sublime-text", "7zip", "git", "python"]
     },
     {
       "id": "remote",
@@ -19,7 +19,7 @@
     {
       "id": "tools",
       "name": "🧰 效率终端工具",
-      "items": ["wezterm", "neovim", "yazi", "neohtop"]
+      "items": ["wezterm", "neovim", "sublime-text", "yazi", "neohtop"]
     }
   ],
   "items": [
@@ -110,6 +110,23 @@
       "scoop": {
         "bucket": "main",
         "pkg": "neovim"
+      }
+    },
+    {
+      "id": "sublime-text",
+      "name": "Sublime Text",
+      "category": "终端与编辑",
+      "description": "轻量极速代码与大日志编辑器 (Sublime Text 4)",
+      "defaultChecked": false,
+      "autoLaunch": false,
+      "launchExe": "",
+      "launchArgs": "",
+      "configHint": "Scoop 便携安装并自动注册 subl 命令至 PATH",
+      "postScript": "",
+      "direct": null,
+      "scoop": {
+        "bucket": "extras",
+        "pkg": "sublime-text"
       }
     },
     {

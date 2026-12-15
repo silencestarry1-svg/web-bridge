@@ -1,5 +1,5 @@
 {
-  "version": "4.5.2",
+  "version": "4.6.0",
   "updatedAt": "2026-12-14",
   "prelude": "./prelude.ps1",
   "groups": [

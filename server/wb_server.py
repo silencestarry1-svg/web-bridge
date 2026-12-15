@@ -21,6 +21,7 @@ import base64
 import concurrent.futures
 import ctypes
 import glob
+import gzip
 import http.server
 import json
 import mimetypes
@@ -33,6 +34,7 @@ import socketserver
 import string
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -43,7 +45,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "4.5.2"
+SERVER_VERSION = "4.6.0"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -1618,6 +1620,341 @@ def write_host_clipboard(text: str):
             pass
 
 
+def _find_7z_exe() -> str:
+    home = get_sandbox_user_home()
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    cands = [
+        os.path.join(pf, r"7-Zip\7z.exe"),
+        os.path.join(pf86, r"7-Zip\7z.exe"),
+        str(home / "scoop" / "shims" / "7z.exe"),
+        str(home / "scoop" / "apps" / "7zip" / "current" / "7z.exe"),
+    ]
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return shutil.which("7z.exe") or shutil.which("7z") or ""
+
+
+def _strip_archive_stem(filename: str) -> str:
+    low = filename.lower()
+    for suf in (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz", ".whl", ".jar", ".apk"):
+        if low.endswith(suf) and len(filename) > len(suf):
+            return filename[: len(filename) - len(suf)]
+    return Path(filename).stem or "extracted"
+
+
+def _decode_zip_member_name(info: zipfile.ZipInfo) -> str:
+    name = info.filename
+    # Windows GBK ZIPs lack UTF-8 flag (bit 11 = 0x800), causing Python to decode raw bytes as cp437
+    if (info.flag_bits & 0x800) == 0:
+        try:
+            raw = name.encode("cp437")
+            try:
+                name = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                name = raw.decode("gb18030")
+        except Exception:
+            pass
+    return name.replace("\\", "/")
+
+
+def _safe_extract_target(dest_root: Path, member_rel: str) -> Path:
+    rel = str(member_rel or "").replace("\\", "/").lstrip("/")
+    # Reject Windows drive letters or parent traversal
+    parts = [p for p in rel.split("/") if p and p != "."]
+    if not parts or any(p == ".." or ":" in p for p in parts):
+        raise ValueError(f"Unsafe archive entry path blocked: {member_rel}")
+    target = (dest_root / Path(*parts)).resolve()
+    root_res = dest_root.resolve()
+    try:
+        target.relative_to(root_res)
+    except ValueError:
+        raise ValueError(f"Archive path traversal blocked: {member_rel}")
+    return target
+
+
+def compress_paths(raw_paths, output_path: str = "", fmt: str = "zip", password: str = "") -> dict:
+    if not isinstance(raw_paths, list) or not raw_paths:
+        raise ValueError("请至少选择一个要压缩的文件或文件夹")
+    sources = []
+    for rp in raw_paths:
+        s = str(rp or "").strip()
+        if not s:
+            continue
+        p = Path(s)
+        if not p.exists():
+            raise FileNotFoundError(f"路径不存在: {s}")
+        sources.append(p)
+    if not sources:
+        raise ValueError("未找到有效的压缩源路径")
+
+    fmt_norm = str(fmt or "zip").strip().lower().lstrip(".")
+    if fmt_norm in ("tgz", "targz"):
+        fmt_norm = "tar.gz"
+    if fmt_norm not in ("zip", "tar.gz", "7z"):
+        raise ValueError(f"不支持的压缩格式: {fmt_norm}（支持 zip / tar.gz / 7z）")
+
+    ext_map = {"zip": ".zip", "tar.gz": ".tar.gz", "7z": ".7z"}
+    want_ext = ext_map[fmt_norm]
+
+    if output_path and str(output_path).strip():
+        out_p = Path(str(output_path).strip())
+        if not str(out_p.name).lower().endswith(want_ext):
+            out_p = out_p.with_name(out_p.name + want_ext)
+    else:
+        parent = sources[0].parent
+        if len(sources) == 1:
+            base_name = sources[0].name if sources[0].is_dir() else (sources[0].stem or sources[0].name)
+            out_p = parent / f"{base_name}{want_ext}"
+        else:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            out_p = parent / f"archive-{stamp}{want_ext}"
+
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_resolved = out_p.resolve()
+    pwd = str(password or "").strip()
+    t0 = time.monotonic()
+    files_packed = 0
+    engine = ""
+
+    seven_z = _find_7z_exe()
+    if fmt_norm == "7z" or (fmt_norm == "zip" and pwd):
+        if not seven_z:
+            need_why = "创建 .7z 压缩包" if fmt_norm == "7z" else "创建带密码的加密 ZIP"
+            raise RuntimeError(f"{need_why}需要 7-Zip；可前往「🚀 应用 → 装机配置表」一键安装 7-Zip")
+        if out_p.exists():
+            out_p.unlink()
+        cmd = [seven_z, "a", f"-t{'7z' if fmt_norm == '7z' else 'zip'}", "-y"]
+        if pwd:
+            cmd.append(f"-p{pwd}")
+            if fmt_norm == "7z":
+                cmd.append("-mhe=on")
+        cmd.append(str(out_p))
+        cmd.extend(str(s) for s in sources)
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=600,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        if proc.returncode != 0:
+            err_txt = decode_console_line(proc.stdout or b"").strip()[-400:]
+            raise RuntimeError(f"7z 压缩失败 (exit={proc.returncode}): {err_txt}")
+        engine = "7z"
+        files_packed = len(sources)
+    elif fmt_norm == "tar.gz":
+        tmp_out = out_p.with_name(out_p.name + ".wbtmp")
+        try:
+            with tarfile.open(str(tmp_out), "w:gz") as tf:
+                for src in sources:
+                    if src.resolve() == out_resolved:
+                        continue
+                    if src.is_file():
+                        tf.add(str(src), arcname=src.name)
+                        files_packed += 1
+                    elif src.is_dir():
+                        for root, dirs, files in os.walk(str(src)):
+                            rel_root = os.path.relpath(root, str(src.parent))
+                            if not files and not dirs:
+                                tf.add(root, arcname=rel_root, recursive=False)
+                            for fn in files:
+                                fp = Path(root) / fn
+                                if fp.resolve() in (out_resolved, tmp_out.resolve()):
+                                    continue
+                                tf.add(str(fp), arcname=os.path.join(rel_root, fn))
+                                files_packed += 1
+            os.replace(str(tmp_out), str(out_p))
+        finally:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+        engine = "python-tar"
+    else:
+        tmp_out = out_p.with_name(out_p.name + ".wbtmp")
+        try:
+            with zipfile.ZipFile(str(tmp_out), "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                for src in sources:
+                    if src.resolve() == out_resolved:
+                        continue
+                    if src.is_file():
+                        zf.write(str(src), arcname=src.name)
+                        files_packed += 1
+                    elif src.is_dir():
+                        for root, dirs, files in os.walk(str(src)):
+                            rel_root = os.path.relpath(root, str(src.parent)).replace("\\", "/")
+                            if not files and not dirs:
+                                zf.writestr(rel_root.rstrip("/") + "/", b"")
+                            for fn in files:
+                                fp = Path(root) / fn
+                                if fp.resolve() in (out_resolved, tmp_out.resolve()):
+                                    continue
+                                arc = f"{rel_root}/{fn}" if rel_root != "." else fn
+                                zf.write(str(fp), arcname=arc)
+                                files_packed += 1
+            os.replace(str(tmp_out), str(out_p))
+        finally:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+        engine = "python-zip"
+
+    size = out_p.stat().st_size if out_p.is_file() else 0
+    return {
+        "ok": True,
+        "path": str(out_p),
+        "name": out_p.name,
+        "format": fmt_norm,
+        "size": size,
+        "itemsCount": len(sources),
+        "filesPacked": files_packed,
+        "engine": engine,
+        "durationMs": int((time.monotonic() - t0) * 1000),
+    }
+
+
+def extract_archive(raw_path: str, dest_dir: str = "", password: str = "", into_subdir: bool = True) -> dict:
+    src = Path(str(raw_path or "").strip())
+    if not src.is_file():
+        raise FileNotFoundError(f"压缩包不存在: {raw_path}")
+
+    if dest_dir and str(dest_dir).strip():
+        dest = Path(str(dest_dir).strip())
+    elif into_subdir:
+        dest = src.parent / _strip_archive_stem(src.name)
+    else:
+        dest = src.parent
+    dest.mkdir(parents=True, exist_ok=True)
+
+    low = src.name.lower()
+    pwd = str(password or "").strip()
+    t0 = time.monotonic()
+    seven_z = _find_7z_exe()
+    files_extracted = 0
+    engine = ""
+
+    def _run_7z_extract():
+        cmd = [seven_z, "x", str(src), f"-o{str(dest)}", "-y"]
+        if pwd:
+            cmd.append(f"-p{pwd}")
+        else:
+            cmd.append("-p-")
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=600,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        if proc.returncode != 0:
+            err_txt = decode_console_line(proc.stdout or b"").strip()[-400:]
+            raise RuntimeError(f"7z 解压失败 (exit={proc.returncode}): {err_txt}")
+        # Count extracted files in dest for feedback
+        cnt = 0
+        for _, _, fs in os.walk(str(dest)):
+            cnt += len(fs)
+        return cnt
+
+    is_zip = low.endswith((".zip", ".whl", ".jar", ".apk"))
+    is_tar = low.endswith((".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz"))
+    is_single_gz = low.endswith(".gz") and not is_tar
+
+    if is_zip:
+        if pwd and seven_z:
+            files_extracted = _run_7z_extract()
+            engine = "7z"
+        else:
+            try:
+                with zipfile.ZipFile(str(src), "r") as zf:
+                    pwd_bytes = pwd.encode("utf-8") if pwd else None
+                    for info in zf.infolist():
+                        member_name = _decode_zip_member_name(info)
+                        if not member_name or member_name.endswith("/"):
+                            if member_name.strip("/"):
+                                _safe_extract_target(dest, member_name.rstrip("/")).mkdir(parents=True, exist_ok=True)
+                            continue
+                        out_f = _safe_extract_target(dest, member_name)
+                        out_f.parent.mkdir(parents=True, exist_ok=True)
+                        with zf.open(info, "r", pwd=pwd_bytes) as src_fh, open(str(out_f), "wb") as dst_fh:
+                            shutil.copyfileobj(src_fh, dst_fh)
+                        files_extracted += 1
+                engine = "python-zip"
+            except (NotImplementedError, RuntimeError) as exc:
+                if seven_z:
+                    files_extracted = _run_7z_extract()
+                    engine = "7z"
+                else:
+                    msg = str(exc)
+                    if "encrypted" in msg.lower() or "password" in msg.lower():
+                        raise RuntimeError("该 ZIP 已加密，请填写正确密码（若为 AES 加密请先安装 7-Zip）")
+                    raise RuntimeError(f"ZIP 解压失败: {msg}")
+    elif is_tar:
+        with tarfile.open(str(src), "r:*") as tf:
+            for member in tf.getmembers():
+                if not member.name or member.name in (".", "./"):
+                    continue
+                if member.issym() or member.islnk():
+                    continue
+                out_f = _safe_extract_target(dest, member.name)
+                if member.isdir():
+                    out_f.mkdir(parents=True, exist_ok=True)
+                elif member.isfile():
+                    out_f.parent.mkdir(parents=True, exist_ok=True)
+                    src_fh = tf.extractfile(member)
+                    if src_fh is not None:
+                        with src_fh, open(str(out_f), "wb") as dst_fh:
+                            shutil.copyfileobj(src_fh, dst_fh)
+                        files_extracted += 1
+        engine = "python-tar"
+    elif is_single_gz:
+        out_name = _strip_archive_stem(src.name)
+        out_f = dest / out_name
+        with gzip.open(str(src), "rb") as src_fh, open(str(out_f), "wb") as dst_fh:
+            shutil.copyfileobj(src_fh, dst_fh)
+        files_extracted = 1
+        engine = "python-gzip"
+    elif seven_z:
+        files_extracted = _run_7z_extract()
+        engine = "7z"
+    else:
+        # Fallback to Windows 10/11 built-in bsdtar (tar.exe) when 7-Zip is not installed
+        tar_bin = shutil.which("tar.exe") or shutil.which("tar")
+        if tar_bin and not pwd:
+            proc = subprocess.run(
+                [tar_bin, "-xf", str(src), "-C", str(dest)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=300,
+                creationflags=0x08000000 if os.name == "nt" else 0,
+            )
+            if proc.returncode == 0:
+                for _, _, fs in os.walk(str(dest)):
+                    files_extracted += len(fs)
+                engine = "bsdtar"
+            else:
+                raise RuntimeError(
+                    f"暂不支持免依赖解压 {src.suffix} 格式（本机未安装 7-Zip）；请前往「🚀 应用 → 装机配置表」一键安装 7-Zip 后再解压"
+                )
+        else:
+            raise RuntimeError(
+                f"解压 {src.suffix} 格式需要 7-Zip；请前往「🚀 应用 → 装机配置表」一键安装 7-Zip 后再解压"
+            )
+
+    return {
+        "ok": True,
+        "source": str(src),
+        "destDir": str(dest),
+        "filesExtracted": files_extracted,
+        "engine": engine,
+        "durationMs": int((time.monotonic() - t0) * 1000),
+    }
+
+
 def _github_api_request(method: str, url: str, token: str, payload=None):
     """Call GitHub REST API with urllib + curl.exe fallback (handles old Win10 TLS chains cleanly)."""
     headers = {
@@ -1962,7 +2299,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/health":
             home = get_sandbox_user_home()
             ign_snap = IGNITION_MANAGER.get_snapshot() if IGNITION_MANAGER else None
-            caps = ["fs", "terminal", "processes", "apps", "apps-system", "deploy", "clipboard", "tailscale", "upgrade", "vault-sync"]
+            caps = ["fs", "fs-archive", "terminal", "processes", "apps", "apps-system", "deploy", "clipboard", "tailscale", "upgrade", "vault-sync"]
             if STATE_STORE:
                 caps.append("state")
             if JOB_MANAGER:
@@ -2657,6 +2994,32 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             else:
                 target.unlink()
             self._send_json(200, {"ok": True, "deleted": raw_path})
+            return
+
+        if path == "/api/fs/compress":
+            try:
+                res = compress_paths(
+                    raw_paths=body.get("paths") or [],
+                    output_path=str(body.get("outputPath") or ""),
+                    fmt=str(body.get("format") or "zip"),
+                    password=str(body.get("password") or ""),
+                )
+                self._send_json(200, res)
+            except (ValueError, FileNotFoundError) as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/api/fs/extract":
+            try:
+                res = extract_archive(
+                    raw_path=str(body.get("path") or ""),
+                    dest_dir=str(body.get("destDir") or ""),
+                    password=str(body.get("password") or ""),
+                    into_subdir=bool(body.get("intoSubdir", True)),
+                )
+                self._send_json(200, res)
+            except (ValueError, FileNotFoundError) as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
             return
 
         if path == "/api/launch":

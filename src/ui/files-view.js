@@ -9,6 +9,33 @@ const TEXT_EXTS = new Set([
 
 const RUNNABLE_EXTS = new Set([".ps1", ".py", ".bat", ".cmd", ".exe"]);
 
+const ARCHIVE_EXTS = new Set([
+  ".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst", ".whl", ".jar", ".apk"
+]);
+
+function isArchiveName(name = "", ext = "") {
+  const low = String(name || "").toLowerCase();
+  if (low.endsWith(".tar.gz") || low.endsWith(".tar.bz2") || low.endsWith(".tar.xz") || low.endsWith(".tar.zst")) {
+    return true;
+  }
+  return ARCHIVE_EXTS.has(String(ext || "").toLowerCase());
+}
+
+function stripArchiveStem(name = "") {
+  const low = String(name || "").toLowerCase();
+  for (const suf of [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz", ".zst", ".whl", ".jar", ".apk"]) {
+    if (low.endsWith(suf) && name.length > suf.length) {
+      return name.slice(0, name.length - suf.length);
+    }
+  }
+  const idx = name.lastIndexOf(".");
+  return idx > 0 ? name.slice(0, idx) : name || "extracted";
+}
+
+function joinWinPath(dir, child) {
+  return String(dir || "").replace(/[\\/]+$/, "") + "\\" + String(child || "").replace(/^[\\/]+/, "");
+}
+
 export function createFilesView({ container, store, onRunInTerminal, onOpenTerminalHere }) {
   let listing = null; // { path, parent, entries }
   let drivesInfo = { drives: [], bookmarks: [] };
@@ -16,6 +43,7 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
   let errorMsg = "";
   let filterText = "";
   let loadedOnce = false;
+  let selectedPaths = new Set();
 
   async function refreshDrives() {
     const s = store.getState();
@@ -41,6 +69,7 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
       if (!drivesInfo.drives.length) await refreshDrives();
       const data = await agentGet(s.agentBaseUrl, s.agentToken, "/api/fs/list", { path: dir });
       listing = data;
+      selectedPaths = new Set();
       loadedOnce = true;
       store.setState({ fsPath: data.path }, { persist: true, notify: false });
     } catch (err) {
@@ -146,6 +175,193 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
     }
   }
 
+  function openCompressModal(targetEntries, curPath) {
+    const s = store.getState();
+    const list = Array.isArray(targetEntries) ? targetEntries : [];
+    if (!list.length) {
+      showToast("请先勾选要压缩的文件或文件夹");
+      return;
+    }
+    const single = list.length === 1 ? list[0] : null;
+    const defaultBase = single
+      ? single.isDir
+        ? single.name
+        : single.name.includes(".")
+        ? single.name.slice(0, single.name.lastIndexOf(".")) || single.name
+        : single.name
+      : `archive-${new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14)}`;
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "wb-modal-backdrop";
+    backdrop.innerHTML = `
+      <div class="wb-modal" style="max-width:500px">
+        <h3 style="margin:0 0 6px">🗜️ 压缩打包 (${list.length} 项)</h3>
+        <div style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;max-height:54px;overflow:auto">
+          已选：${list
+            .slice(0, 8)
+            .map((e) => `<code>${escapeHtml(e.name)}</code>`)
+            .join("、")}${list.length > 8 ? ` 等共 ${list.length} 项` : ""}
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 140px;gap:8px">
+          <div class="wb-form-row">
+            <label>输出压缩包名称</label>
+            <input type="text" id="cmp-name" value="${escapeHtml(defaultBase + ".zip")}" spellcheck="false" />
+          </div>
+          <div class="wb-form-row">
+            <label>压缩格式</label>
+            <select id="cmp-fmt">
+              <option value="zip" selected>ZIP (.zip · 通用)</option>
+              <option value="tar.gz">TAR.GZ (.tar.gz)</option>
+              <option value="7z">7Z (.7z · 需7-Zip)</option>
+            </select>
+          </div>
+        </div>
+        <div class="wb-form-row">
+          <label>压缩密码（可选，设置密码需本机已安装 7-Zip）</label>
+          <input type="password" id="cmp-pwd" autocomplete="off" placeholder="留空表示不加密" />
+        </div>
+        <div id="cmp-status" style="font-size:12px;margin:6px 0;min-height:18px;color:var(--text-secondary)"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px">
+          <button type="button" class="btn btn-ghost btn-sm" id="cmp-cancel">取消</button>
+          <button type="button" class="btn btn-primary btn-sm" id="cmp-go">🗜️ 开始压缩</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(backdrop);
+
+    const close = () => backdrop.remove();
+    backdrop.querySelector("#cmp-cancel").onclick = close;
+    backdrop.onclick = (e) => {
+      if (e.target === backdrop) close();
+    };
+
+    const nameEl = backdrop.querySelector("#cmp-name");
+    const fmtEl = backdrop.querySelector("#cmp-fmt");
+    const pwdEl = backdrop.querySelector("#cmp-pwd");
+    const statusEl = backdrop.querySelector("#cmp-status");
+    const goBtn = backdrop.querySelector("#cmp-go");
+
+    fmtEl.onchange = () => {
+      const ext = fmtEl.value === "tar.gz" ? ".tar.gz" : fmtEl.value === "7z" ? ".7z" : ".zip";
+      const curName = nameEl.value.trim() || defaultBase;
+      const stem = curName.replace(/\.(?:tar\.gz|zip|7z)$/i, "");
+      nameEl.value = (stem || defaultBase) + ext;
+    };
+
+    goBtn.onclick = async () => {
+      const outName = nameEl.value.trim();
+      if (!outName) {
+        showToast("请输入输出压缩包名称");
+        return;
+      }
+      const outputPath = /^[a-zA-Z]:[\\/]/.test(outName) ? outName : joinWinPath(curPath, outName);
+      goBtn.disabled = true;
+      statusEl.style.color = "var(--text-secondary)";
+      statusEl.textContent = "⏳ 正在后台打包压缩，请稍候...";
+      try {
+        const res = await agentPost(s.agentBaseUrl, s.agentToken, "/api/fs/compress", {
+          paths: list.map((e) => e.path),
+          outputPath,
+          format: fmtEl.value,
+          password: pwdEl.value
+        });
+        showToast(`✅ 压缩完成: ${res.name} (${formatBytes(res.size)} · ${res.filesPacked} 文件 · ${(res.durationMs / 1000).toFixed(1)}s)`, 4200);
+        close();
+        loadDir(curPath);
+      } catch (err) {
+        goBtn.disabled = false;
+        statusEl.style.color = "#b91c1c";
+        statusEl.textContent = "❌ " + err.message;
+      }
+    };
+  }
+
+  function openExtractModal(entry, curPath) {
+    const s = store.getState();
+    const stem = stripArchiveStem(entry.name);
+    const subDest = joinWinPath(curPath, stem);
+
+    const backdrop = document.createElement("div");
+    backdrop.className = "wb-modal-backdrop";
+    backdrop.innerHTML = `
+      <div class="wb-modal" style="max-width:520px">
+        <h3 style="margin:0 0 6px">📂 解压压缩包：${escapeHtml(entry.name)}</h3>
+        <div style="font-size:12px;color:var(--text-secondary);margin-bottom:10px">
+          大小：<code>${escapeHtml(formatBytes(entry.size))}</code> · 自动修复 Windows 中文文件名乱码与路径穿越防护
+        </div>
+        <div class="wb-form-row">
+          <label>解压目标目录</label>
+          <input type="text" id="ext-dest" value="${escapeHtml(subDest)}" spellcheck="false" />
+          <label style="display:inline-flex;align-items:center;gap:6px;margin-top:6px;font-size:12px;cursor:pointer">
+            <input type="checkbox" id="ext-subdir" checked /> 解压到同名子文件夹（避免散落文件铺满当前目录）
+          </label>
+        </div>
+        <div class="wb-form-row">
+          <label>解压密码（可选，无密码留空）</label>
+          <input type="password" id="ext-pwd" autocomplete="off" placeholder="留空表示无密码" />
+        </div>
+        <div id="ext-status" style="font-size:12px;margin:6px 0;min-height:18px;color:var(--text-secondary)"></div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px">
+          <button type="button" class="btn btn-ghost btn-sm" id="ext-cancel">取消</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="ext-go">📂 仅解压</button>
+          <button type="button" class="btn btn-primary btn-sm" id="ext-go-open">📂 解压并进入目录</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(backdrop);
+
+    const close = () => backdrop.remove();
+    backdrop.querySelector("#ext-cancel").onclick = close;
+    backdrop.onclick = (e) => {
+      if (e.target === backdrop) close();
+    };
+
+    const destEl = backdrop.querySelector("#ext-dest");
+    const subEl = backdrop.querySelector("#ext-subdir");
+    const pwdEl = backdrop.querySelector("#ext-pwd");
+    const statusEl = backdrop.querySelector("#ext-status");
+    const goBtn = backdrop.querySelector("#ext-go");
+    const goOpenBtn = backdrop.querySelector("#ext-go-open");
+
+    subEl.onchange = () => {
+      destEl.value = subEl.checked ? subDest : curPath;
+    };
+
+    const doExtract = async (openAfter) => {
+      const destDir = destEl.value.trim();
+      if (!destDir) {
+        showToast("请输入解压目标目录");
+        return;
+      }
+      goBtn.disabled = true;
+      goOpenBtn.disabled = true;
+      statusEl.style.color = "var(--text-secondary)";
+      statusEl.textContent = "⏳ 正在解压，请稍候...";
+      try {
+        const res = await agentPost(s.agentBaseUrl, s.agentToken, "/api/fs/extract", {
+          path: entry.path,
+          destDir,
+          password: pwdEl.value,
+          intoSubdir: subEl.checked
+        });
+        showToast(
+          `✅ 解压完成 (${res.engine}): ${res.filesExtracted} 个文件 → ${res.destDir} (${(res.durationMs / 1000).toFixed(1)}s)`,
+          4200
+        );
+        close();
+        loadDir(openAfter ? res.destDir : curPath);
+      } catch (err) {
+        goBtn.disabled = false;
+        goOpenBtn.disabled = false;
+        statusEl.style.color = "#b91c1c";
+        statusEl.textContent = "❌ " + err.message;
+      }
+    };
+
+    goBtn.onclick = () => doExtract(false);
+    goOpenBtn.onclick = () => doExtract(true);
+  }
+
   function renderEditor(openFile) {
     const ext = ("." + (openFile.name.split(".").pop() || "")).toLowerCase();
     const canRun = RUNNABLE_EXTS.has(ext) && ext !== ".exe";
@@ -236,6 +452,8 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
     const entries = (listing && listing.entries) || [];
     const q = filterText.trim().toLowerCase();
     const visibleEntries = q ? entries.filter((e) => e.name.toLowerCase().includes(q)) : entries;
+    const selectedEntries = entries.filter((e) => selectedPaths.has(e.path));
+    const allVisibleChecked = visibleEntries.length > 0 && visibleEntries.every((e) => selectedPaths.has(e.path));
 
     container.innerHTML = `
       <div class="fs-layout">
@@ -266,12 +484,15 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
           </div>
 
           <div class="fs-path-row">
-            <input type="search" id="fs-filter" class="fs-path-input" style="max-width:220px" value="${escapeHtml(filterText)}" placeholder="过滤当前目录文件名..." />
+            <input type="search" id="fs-filter" class="fs-path-input" style="max-width:210px" value="${escapeHtml(filterText)}" placeholder="过滤当前目录文件名..." />
             <button type="button" class="btn btn-ghost btn-xs" id="fs-new-file">＋ 新建文件</button>
             <button type="button" class="btn btn-ghost btn-xs" id="fs-new-dir">＋ 新建文件夹</button>
-            <button type="button" class="btn btn-ghost btn-xs" id="fs-upload-btn">⬆ 上传文件到此</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="fs-upload-btn">⬆ 上传文件</button>
+            <button type="button" class="btn ${selectedEntries.length ? "btn-primary" : "btn-secondary"} btn-xs" id="fs-compress-sel" title="${selectedEntries.length ? `打包压缩已勾选的 ${selectedEntries.length} 项` : "勾选文件/文件夹批量压缩，或直接打包当前目录全部内容"}">
+              🗜️ ${selectedEntries.length ? `压缩选中 (${selectedEntries.length})` : "压缩打包"}
+            </button>
             <input type="file" id="fs-upload-input" style="display:none" />
-            <span style="margin-left:auto;font-size:11.5px;color:var(--text-muted)">共 ${visibleEntries.length} 项</span>
+            <span style="margin-left:auto;font-size:11.5px;color:var(--text-muted)">共 ${visibleEntries.length} 项${selectedEntries.length ? ` · 已选 ${selectedEntries.length}` : ""}</span>
           </div>
         </div>
 
@@ -284,23 +505,37 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
                 <table class="fs-table">
                   <thead>
                     <tr>
+                      <th style="width:28px;text-align:center"><input type="checkbox" id="fs-check-all" ${allVisibleChecked ? "checked" : ""} title="全选/取消全选当前列表" /></th>
                       <th>名称</th>
-                      <th style="width:90px">大小</th>
-                      <th style="width:130px">修改时间</th>
-                      <th style="width:210px;text-align:right">操作</th>
+                      <th style="width:86px">大小</th>
+                      <th style="width:124px">修改时间</th>
+                      <th style="width:240px;text-align:right">操作</th>
                     </tr>
                   </thead>
                   <tbody>
                     ${
                       visibleEntries.length === 0
-                        ? `<tr><td colspan="4" style="text-align:center;padding:24px;color:var(--text-muted)">目录为空</td></tr>`
+                        ? `<tr><td colspan="5" style="text-align:center;padding:24px;color:var(--text-muted)">目录为空</td></tr>`
                         : visibleEntries
                             .map((e, idx) => {
-                              const icon = e.isDir ? "📁" : RUNNABLE_EXTS.has(e.ext) ? "⚙️" : TEXT_EXTS.has(e.ext) ? "📄" : "📦";
-                              const canEdit = !e.isDir && (TEXT_EXTS.has(e.ext) || e.size < 262144);
+                              const isArchive = !e.isDir && isArchiveName(e.name, e.ext);
+                              const icon = e.isDir
+                                ? "📁"
+                                : isArchive
+                                ? "🗜️"
+                                : RUNNABLE_EXTS.has(e.ext)
+                                ? "⚙️"
+                                : TEXT_EXTS.has(e.ext)
+                                ? "📄"
+                                : "📦";
+                              const canEdit = !e.isDir && !isArchive && (TEXT_EXTS.has(e.ext) || e.size < 262144);
                               const canRun = !e.isDir && RUNNABLE_EXTS.has(e.ext);
+                              const checked = selectedPaths.has(e.path);
                               return `
-                                <tr>
+                                <tr class="${checked ? "checked" : ""}">
+                                  <td style="text-align:center">
+                                    <input type="checkbox" data-fs-cb="${idx}" ${checked ? "checked" : ""} />
+                                  </td>
                                   <td>
                                     <button type="button" class="fs-name-btn" data-open-idx="${idx}">
                                       <span>${icon}</span><span>${escapeHtml(e.name)}</span>
@@ -309,9 +544,11 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
                                   <td style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-muted)">${e.isDir ? "&lt;DIR&gt;" : escapeHtml(formatBytes(e.size))}</td>
                                   <td style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-muted)">${escapeHtml(formatUnixTime(e.mtime))}</td>
                                   <td style="text-align:right;white-space:nowrap">
+                                    ${isArchive ? `<button type="button" class="btn btn-primary btn-xs" data-extract-idx="${idx}" title="解压此压缩包">📂 解压</button>` : ""}
                                     ${canEdit ? `<button type="button" class="btn btn-ghost btn-xs" data-edit-idx="${idx}">✏️ 编辑</button>` : ""}
                                     ${canRun ? `<button type="button" class="btn btn-primary btn-xs" data-run-idx="${idx}">▶ 运行</button>` : ""}
-                                    ${!e.isDir ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(getAgentDownloadUrl(s.agentBaseUrl, s.agentToken, e.path))}" target="_blank">⬇</a>` : ""}
+                                    <button type="button" class="btn btn-ghost btn-xs" data-compress-idx="${idx}" title="压缩此项">🗜️</button>
+                                    ${!e.isDir ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(getAgentDownloadUrl(s.agentBaseUrl, s.agentToken, e.path))}" target="_blank" title="下载">⬇</a>` : ""}
                                     <button type="button" class="btn btn-ghost btn-xs" data-ren-idx="${idx}" title="重命名">✎</button>
                                     <button type="button" class="btn btn-ghost btn-xs" data-del-idx="${idx}" title="删除" style="color:#dc2626">🗑</button>
                                   </td>
@@ -413,6 +650,39 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
       reader.readAsDataURL(file);
     };
 
+    const checkAllEl = container.querySelector("#fs-check-all");
+    if (checkAllEl) {
+      checkAllEl.onchange = () => {
+        for (const e of visibleEntries) {
+          if (checkAllEl.checked) selectedPaths.add(e.path);
+          else selectedPaths.delete(e.path);
+        }
+        render();
+      };
+    }
+    container.querySelectorAll("[data-fs-cb]").forEach((cb) => {
+      cb.onchange = () => {
+        const entry = visibleEntries[Number(cb.getAttribute("data-fs-cb"))];
+        if (!entry) return;
+        if (cb.checked) selectedPaths.add(entry.path);
+        else selectedPaths.delete(entry.path);
+        render();
+      };
+    });
+
+    const compressSelBtn = container.querySelector("#fs-compress-sel");
+    if (compressSelBtn) {
+      compressSelBtn.onclick = () => {
+        if (selectedEntries.length > 0) {
+          openCompressModal(selectedEntries, curPath);
+        } else if (visibleEntries.length > 0) {
+          openCompressModal(visibleEntries, curPath);
+        } else {
+          showToast("当前目录为空，没有可压缩的文件");
+        }
+      };
+    }
+
     container.querySelectorAll("[data-open-idx]").forEach((btn) => {
       btn.onclick = () => {
         const entry = visibleEntries[Number(btn.getAttribute("data-open-idx"))];
@@ -420,9 +690,25 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
         if (entry.isDir) {
           filterText = "";
           loadDir(entry.path);
+        } else if (isArchiveName(entry.name, entry.ext)) {
+          openExtractModal(entry, curPath);
         } else {
           openFileForEdit(entry.path);
         }
+      };
+    });
+
+    container.querySelectorAll("[data-extract-idx]").forEach((btn) => {
+      btn.onclick = () => {
+        const entry = visibleEntries[Number(btn.getAttribute("data-extract-idx"))];
+        if (entry) openExtractModal(entry, curPath);
+      };
+    });
+
+    container.querySelectorAll("[data-compress-idx]").forEach((btn) => {
+      btn.onclick = () => {
+        const entry = visibleEntries[Number(btn.getAttribute("data-compress-idx"))];
+        if (entry) openCompressModal([entry], curPath);
       };
     });
 

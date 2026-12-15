@@ -33,8 +33,8 @@ from pathlib import Path
 
 DEFAULT_IGNITION_CONFIG = {
     "enableKernel": True,
-    "enableTailscale": True,
-    "tailscaleMode": "userspace",  # userspace (zero Wintun/service, cloud-sandbox safe) | auto | service
+    "enableTailscale": False,
+    "tailscaleMode": "userspace",  # userspace (zero Wintun/service) | auto | service
     "enableSshd": True,
     "enableReverseTunnel": False,
     "enableSoftware": True,

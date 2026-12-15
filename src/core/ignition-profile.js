@@ -7,7 +7,7 @@
 
 export const DEFAULT_IGNITION_CONFIG = {
   enableKernel: true,
-  enableTailscale: true,
+  enableTailscale: false,
   tailscaleMode: "userspace", // userspace (default: zero Wintun/service) | auto | service
   enableSshd: true,
   enableReverseTunnel: false,

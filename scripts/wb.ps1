@@ -25,7 +25,10 @@
       wb ts-serve-off   -> 清除所有 serve 反代
       wb ts-exit-node   -> 出口节点，-Mode advertise|use|off，use 需 -Target
       wb ts-down        -> 断开组网（保留登录态）
+      wb ts-logout      -> 注销退出当前节点（关沙箱前执行可立即释放主机名，不影响其他在线机器）
       wb ts-uninstall   -> 停服务并卸载
+      wb ssh            -> 免记 IP 自动发现并 SSH 直连在线 Tailscale 沙箱（单台秒连 / 多台编号秒选，可加 -Target / -User）
+      wb open           -> 免记 IP 自动发现在线 Tailscale 沙箱并用浏览器打开 WebOS :18999（可加 -Target / -Port）
       wb export         -> 导出当前满意环境快照 JSON (自动复制到剪贴板并保存至 Downloads)
       wb reproduce      -> 从在线仓库 config/scoopfile.json 一键复现完整环境
       wb all            -> 全量一条龙部署 (init + re + sshd + tailscale)
@@ -38,6 +41,7 @@ param(
     [string]$PubKeyB64 = '',
     # Tailscale / Server / qutebrowser 参数
     [string]$Target = '',
+    [string]$User = 'cloudgame0',
     [int]$Port = 18999,
     [int]$Http = 0,
     [string]$Mode = '',
@@ -725,6 +729,90 @@ function Stop-TailscaleConnection {
     Invoke-TailscaleCli -Arguments @('down') -AllowEmpty | Write-Output
 }
 
+function Invoke-TailscaleLogout {
+    Invoke-TailscaleCli -Arguments @('logout') -AllowEmpty | Write-Output
+    Write-Host "已注销当前 Tailscale 节点并释放节点名。" -ForegroundColor Green
+}
+
+function Select-OnlineTailscalePeer([string]$Filter = '') {
+    $raw = (Invoke-TailscaleCli -Arguments @('status', '--json') -AllowEmpty) -join "`n"
+    if (-not $raw -or -not $raw.Trim()) { throw "无法读取 tailscale status --json（请确认 Tailscale 已运行）" }
+    $data = $raw.TrimStart([char]0xFEFF) | ConvertFrom-Json
+    $hasMagic = [bool]$data.MagicDNSSuffix
+    $online = @()
+    $offline = @()
+    if ($data.Peer) {
+        foreach ($prop in $data.Peer.PSObject.Properties) {
+            $p = $prop.Value
+            $ips = @($p.TailscaleIPs)
+            $ipv4 = ($ips | Where-Object { $_ -like '*.*' } | Select-Object -First 1)
+            if (-not $ipv4 -and $ips.Count -gt 0) { $ipv4 = [string]$ips[0] }
+            $dns = ([string]$p.DNSName).TrimEnd('.')
+            $short = if ($dns) { ($dns -split '\.')[0] } else { [string]$p.HostName }
+            $item = [pscustomobject]@{
+                ShortName = $short
+                HostName  = [string]$p.HostName
+                DnsName   = $dns
+                Ip        = [string]$ipv4
+                OS        = [string]$p.OS
+                Online    = [bool]$p.Online
+                SshHost   = if ($hasMagic -and $short) { $short } else { [string]$ipv4 }
+            }
+            if ($item.Online -and $item.Ip) { $online += $item } else { $offline += $item }
+        }
+    }
+    $online = @($online | Sort-Object ShortName)
+    if ($online.Count -eq 0) {
+        Write-Host "当前 Tailnet 没有在线的对端节点。" -ForegroundColor Yellow
+        if ($offline.Count -gt 0) {
+            Write-Host "离线节点:" -ForegroundColor DarkGray
+            $offline | Select-Object ShortName, Ip, OS | Format-Table -AutoSize | Out-String | Write-Host
+        }
+        return $null
+    }
+    if ($Filter -and $Filter.Trim()) {
+        $f = $Filter.Trim()
+        $idxNum = 0
+        if ([int]::TryParse($f, [ref]$idxNum) -and $idxNum -ge 1 -and $idxNum -le $online.Count) {
+            return $online[$idxNum - 1]
+        }
+        $matched = @($online | Where-Object {
+            $_.ShortName -like "*$f*" -or $_.HostName -like "*$f*" -or $_.Ip -like "*$f*"
+        })
+        if ($matched.Count -eq 1) { return $matched[0] }
+        if ($matched.Count -gt 1) { $online = $matched }
+    }
+    if ($online.Count -eq 1) {
+        return $online[0]
+    }
+    Write-Host "`n发现 $($online.Count) 台在线 Tailscale 节点：" -ForegroundColor Cyan
+    for ($i = 0; $i -lt $online.Count; $i++) {
+        $o = $online[$i]
+        Write-Host ("  [{0}] {1,-18} {2,-16} ({3})" -f ($i + 1), $o.ShortName, $o.Ip, $o.OS)
+    }
+    $pick = Read-Host "请输入编号并回车 (默认 1)"
+    $n = 1
+    if ($pick -and $pick.Trim()) { [void][int]::TryParse($pick.Trim(), [ref]$n) }
+    if ($n -lt 1 -or $n -gt $online.Count) { $n = 1 }
+    return $online[$n - 1]
+}
+
+function Connect-TailscalePeerSsh([string]$Filter = '', [string]$SshUser = 'cloudgame0') {
+    $peer = Select-OnlineTailscalePeer -Filter $Filter
+    if (-not $peer) { return }
+    $u = if ($SshUser -and $SshUser.Trim()) { $SshUser.Trim() } else { 'cloudgame0' }
+    Write-Host ">>> SSH 直连: ssh $u@$($peer.SshHost)  (IP: $($peer.Ip))" -ForegroundColor Green
+    & ssh "$u@$($peer.SshHost)"
+}
+
+function Open-TailscalePeerWeb([string]$Filter = '', [int]$WebPort = 18999) {
+    $peer = Select-OnlineTailscalePeer -Filter $Filter
+    if (-not $peer) { return }
+    $url = "http://$($peer.Ip):$WebPort/"
+    Write-Host ">>> 打开 WebOS: $url  (节点: $($peer.ShortName))" -ForegroundColor Green
+    Start-Process $url
+}
+
 function Uninstall-Tailscale {
     Write-Step "卸载 Tailscale"
     $uHome = Get-SandboxUserHome
@@ -1015,7 +1103,10 @@ switch ($Action.ToLowerInvariant()) {
     'ts-serve-off'  { Clear-TailscaleServe }
     'ts-exit-node'  { Set-TailscaleExitNode -Mode $(if ($Mode) { $Mode } else { 'advertise' }) -Node $Target }
     'ts-down'       { Stop-TailscaleConnection }
+    'ts-logout'     { Invoke-TailscaleLogout }
     'ts-uninstall'  { Uninstall-Tailscale }
+    'ssh'           { Connect-TailscalePeerSsh -Filter $Target -SshUser $User }
+    'open'          { Open-TailscalePeerWeb -Filter $Target -WebPort $Port }
     'reproduce'     { Invoke-ReproduceFromCloud }
     'export'        { Export-EnvSnapshot }
     'all'           {
@@ -1029,8 +1120,9 @@ switch ($Action.ToLowerInvariant()) {
         Write-Host "用法: wb <action> [参数]" -ForegroundColor Yellow
         Write-Host "  menu | status | server | qutebrowser | init | buckets | re | reproduce | export | all" -ForegroundColor Yellow
         Write-Host "  sshd | ssh-keys | ssh-status | ssh-keygen" -ForegroundColor Yellow
-        Write-Host "  tailscale | ts-install | ts-up | ts-status | ts-ip | ts-peers | ts-ping | ts-serve | ts-serve-off | ts-exit-node | ts-down | ts-uninstall" -ForegroundColor Yellow
-        Write-Host "参数: -AuthKey <key>  -PubKey <keys>  -PubKeyB64 <b64>  -Target <host|100.x>  -Port <n>  -Http <port>  -Mode <mode>" -ForegroundColor Yellow
+        Write-Host "  tailscale | ts-install | ts-up | ts-status | ts-ip | ts-peers | ts-ping | ts-serve | ts-serve-off | ts-exit-node | ts-down | ts-logout | ts-uninstall" -ForegroundColor Yellow
+        Write-Host "  ssh | open  (免记 IP 自动发现并直连在线 Tailscale 沙箱，支持多机编号选择)" -ForegroundColor Yellow
+        Write-Host "参数: -AuthKey <key>  -PubKey <keys>  -PubKeyB64 <b64>  -Target <host|100.x|序号>  -User <ssh用户>  -Port <n>  -Http <port>  -Mode <mode>" -ForegroundColor Yellow
         Write-Host "      -Hostname <name>  -Token <secret>  -AcceptRoutes  -EnableSsh" -ForegroundColor Yellow
     }
 }

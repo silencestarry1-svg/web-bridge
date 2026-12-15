@@ -237,6 +237,10 @@ export async function openAgentFirewall(baseUrl, token = "", port = 18999) {
   return agentPost(baseUrl, token, "/api/tailscale/firewall", { port });
 }
 
+export async function logoutTailscale(baseUrl, token = "") {
+  return agentPost(baseUrl, token, "/api/tailscale/logout", {});
+}
+
 export async function upgradeAgentServer(baseUrl, token = "", { repoBaseUrl = "", port, nextToken } = {}) {
   return agentPost(baseUrl, token, "/api/server/upgrade", {
     baseUrl: repoBaseUrl,

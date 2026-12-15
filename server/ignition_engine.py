@@ -1376,6 +1376,9 @@ class IgnitionOrchestrator:
             # 6. Build unified Ready Summary
             ts = self.hooks["get_tailscale_status"]()
             ts_ip = str(ts.get("selfIp") or "") if str(ts.get("selfIp") or "").startswith("100.") else ""
+            ts_short = str(ts.get("selfShortName") or "").strip() if ts.get("magicDnsSuffix") else ""
+            ts_dns = str(ts.get("selfDnsName") or "").strip()
+            ssh_target = ts_short or ts_ip or "127.0.0.1"
             username = os.environ.get("USERNAME") or "cloudgame0"
             ts_stage = next((s for s in self.stages if s["id"] == "tailscale"), {})
             auth_url = (ts_stage.get("meta") or {}).get("authUrl") or ts.get("authUrl") or ""
@@ -1388,8 +1391,11 @@ class IgnitionOrchestrator:
                 "pcUrl": f"http://127.0.0.1:{listen_port}/",
                 "mumuUrl": f"http://10.0.2.2:{listen_port}/",
                 "tsIp": ts_ip,
+                "tsShortName": ts_short,
+                "tsDnsName": ts_dns,
+                "tsDnsUrl": f"http://{ts_short}:{listen_port}/" if ts_short else "",
                 "tsUrl": f"http://{ts_ip}:{listen_port}/" if ts_ip else "",
-                "sshCmd": f"ssh {username}@{ts_ip}" if ts_ip else f"ssh {username}@127.0.0.1",
+                "sshCmd": f"ssh {username}@{ssh_target}",
                 "authUrl": auth_url,
                 "installedAppsCount": len(installed_apps),
                 "installedApps": installed_apps,
@@ -1401,10 +1407,11 @@ class IgnitionOrchestrator:
                 self.summary = summary
 
             score_str = f" · 体检 {summary['doctorScore']}" if summary.get("doctorScore") else ""
+            ts_label = f"{summary['tsDnsUrl']} ({ts_ip})" if summary.get("tsDnsUrl") else summary.get("tsUrl")
             self._log(
                 "WebOS",
                 f"🎉 WebOS 平台点火收官：插件 {len(ok_plugins)} 个 · 已装软件 {len(installed_apps)} 个"
-                + (f" · Tailscale {summary['tsUrl']}" if ts_ip else ""),
+                + (f" · Tailscale {ts_label}" if ts_ip else ""),
             )
             self._update_stage(
                 sid,

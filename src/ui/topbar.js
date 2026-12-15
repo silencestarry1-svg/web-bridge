@@ -13,11 +13,17 @@ export function createTopbar({
   onRefreshTailscale,
   onConnectTailscalePeer,
   onOpenFirewall,
-  onExposeTailscaleServe
+  onExposeTailscaleServe,
+  onLogoutTailscale
 }) {
   function openTailscaleModal() {
     const state = store.getState();
     const peerProbeMap = new Map(); // ip -> { online, latencyMs, version }
+    let autoProbing = false;
+    let sshUser = "cloudgame0";
+    try {
+      sshUser = localStorage.getItem("wb_ts_ssh_user") || "cloudgame0";
+    } catch (_) {}
 
     const backdrop = document.createElement("div");
     backdrop.className = "wb-modal-backdrop";
@@ -28,23 +34,57 @@ export function createTopbar({
       if (e.target === backdrop) close();
     };
 
+    async function probeOnlinePeers({ notify = false } = {}) {
+      const ts = store.getState().tailscaleStatus;
+      const peers = (ts && ts.peers) || [];
+      const onlinePeers = peers.filter((p) => p.online && p.ip);
+      if (!onlinePeers.length) {
+        if (notify) showToast("当前没有在线的对端节点");
+        return;
+      }
+      autoProbing = true;
+      if (document.body.contains(backdrop)) renderModal();
+      if (notify) showToast(`正在并发探测 ${onlinePeers.length} 个在线节点的 :18999 ...`);
+      await Promise.all(
+        onlinePeers.map(async (p) => {
+          const res = await checkAgentHealth(`http://${p.ip}:18999`, store.getState().agentToken, 2000);
+          peerProbeMap.set(p.ip, {
+            online: res.online,
+            latencyMs: res.latencyMs,
+            version: res.info && res.info.version
+          });
+        })
+      );
+      autoProbing = false;
+      if (document.body.contains(backdrop)) renderModal();
+    }
+
     function renderModal() {
       const s = store.getState();
       const ts = s.tailscaleStatus;
       const selfInfo = ts && ts.self;
       const peers = (ts && ts.peers) || [];
+      const onlinePeers = peers.filter((p) => p.online && p.ip);
+      const wbOnlinePeers = onlinePeers.filter((p) => {
+        const pr = peerProbeMap.get(p.ip);
+        return pr && pr.online;
+      });
+      const quickTarget = wbOnlinePeers.length === 1 ? wbOnlinePeers[0] : onlinePeers.length === 1 ? onlinePeers[0] : null;
       const savedNodes = s.tailscaleNodes || [];
       const health = s.agentHealth || {};
       const userName = (health.info && (health.info.username || health.info.user)) || "cloudgame0";
       const selfIp = (selfInfo && selfInfo.ip) || "";
+      const selfShort = (selfInfo && selfInfo.shortName) || (selfInfo && selfInfo.hostName) || "";
+      const selfDnsUrl = (selfInfo && selfInfo.dnsUrl) || "";
       const selfAgentUrl = (selfInfo && selfInfo.agentUrl) || (selfIp ? `http://${selfIp}:18999/` : "");
+      const selfSshTarget = selfDnsUrl && selfShort ? selfShort : selfIp;
 
       backdrop.innerHTML = `
-        <div class="wb-modal" style="max-width:680px">
+        <div class="wb-modal" style="max-width:740px">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px">
-            <h3 style="margin:0">🌐 Tailscale 组网联动中心（多机 / 跨端直连）</h3>
+            <h3 style="margin:0">🌐 Tailscale 组网联动中心（多机零冲突 · 自动发现）</h3>
             <div style="display:flex;gap:6px">
-              <button type="button" class="btn btn-secondary btn-xs" id="tsm-refresh">🔄 刷新状态</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="tsm-refresh">🔄 刷新并探活</button>
               <button type="button" class="btn btn-ghost btn-xs" id="tsm-close">✕</button>
             </div>
           </div>
@@ -59,7 +99,7 @@ export function createTopbar({
                   : !ts
                   ? `<span class="badge">读取中...</span>`
                   : ts.installed && ts.backendState === "Running"
-                  ? `<span class="badge badge-green">🟢 Running · ${escapeHtml(selfInfo.hostName)} (${escapeHtml(selfIp)})</span>`
+                  ? `<span class="badge badge-green">🟢 Running · ${escapeHtml(selfShort || selfInfo.hostName)} (${escapeHtml(selfIp)})</span>`
                   : ts.installed
                   ? `<span class="badge badge-red">🟠 ${escapeHtml(ts.backendState || "Stopped")}</span>`
                   : `<span class="badge">⚪ 本机未安装 Tailscale</span>`
@@ -67,16 +107,22 @@ export function createTopbar({
             </div>
             ${
               selfIp
-                ? `<div style="font-size:12.5px;color:#065f46;margin-bottom:8px">
-                     其他已加入同一 Tailnet 的手机/电脑，可直接在浏览器访问当前机器 Web 桌面：
+                ? `<div style="font-size:12.5px;color:#065f46;margin-bottom:8px;line-height:1.6">
+                     其他已加入同一 Tailnet 的设备可直接访问本机 WebOS：
+                     ${
+                       selfDnsUrl
+                         ? `<code style="background:#fff;padding:2px 6px;border-radius:4px;border:1px solid #a7f3d0;user-select:all">${escapeHtml(selfDnsUrl)}</code> <span style="font-size:11.5px;color:#047857">(MagicDNS 唯一名)</span> · `
+                         : ""
+                     }
                      <code style="background:#fff;padding:2px 6px;border-radius:4px;border:1px solid #a7f3d0;user-select:all">${escapeHtml(selfAgentUrl)}</code>
                    </div>
                    <div style="display:flex;gap:6px;flex-wrap:wrap">
-                     <button type="button" class="btn btn-success btn-xs" id="tsm-copy-url">📋 复制远程桌面地址</button>
-                     <button type="button" class="btn btn-secondary btn-xs" id="tsm-copy-ssh">📋 复制 SSH 命令</button>
+                     <button type="button" class="btn btn-success btn-xs" id="tsm-copy-url">📋 复制 ${selfDnsUrl ? "MagicDNS" : "远程"}地址</button>
+                     ${selfDnsUrl ? `<button type="button" class="btn btn-secondary btn-xs" id="tsm-copy-ip-url">📋 复制 IP 地址</button>` : ""}
+                     <button type="button" class="btn btn-secondary btn-xs" id="tsm-copy-ssh">🔐 复制 ssh ${escapeHtml(userName)}@${escapeHtml(selfSshTarget)}</button>
                      <button type="button" class="btn btn-secondary btn-xs" id="tsm-fw">🛡️ 放行 18999 防火墙</button>
-                     <button type="button" class="btn btn-secondary btn-xs" id="tsm-serve">🔗 tailscale serve 暴露</button>
-                     <button type="button" class="btn btn-ghost btn-xs" id="tsm-goto-token">🔑 配置安全令牌</button>
+                     <button type="button" class="btn btn-secondary btn-xs" id="tsm-serve">🔗 tailscale serve</button>
+                     <button type="button" class="btn btn-ghost btn-xs" style="color:#b91c1c" id="tsm-logout" title="退出当前沙箱前注销 Tailscale，立即释放节点名，不影响其他在线机器">🚪 注销释放节点</button>
                    </div>`
                 : `<div style="font-size:12px;color:var(--text-secondary);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
                      <span>当前机器尚未连入 Tailscale（如果你正在手机/Mac 上用 Tailscale 远程连云机，可在下方直接添加目标云机的 <code>100.x</code> 地址）。</span>
@@ -89,34 +135,51 @@ export function createTopbar({
           ${
             peers.length > 0
               ? `<div style="margin-bottom:12px">
-                   <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
-                     <strong style="font-size:13px">👥 Tailnet 自动发现节点 (${peers.length})</strong>
-                     <button type="button" class="btn btn-primary btn-xs" id="tsm-scan-peers">🔍 扫描在线节点 :18999 服务</button>
+                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+                     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                       <strong style="font-size:13px">👥 Tailnet 自动发现节点（在线 ${onlinePeers.length}/${peers.length}）</strong>
+                       ${autoProbing ? `<span class="badge badge-blue">⏳ 自动探活 :18999...</span>` : ""}
+                       ${
+                         quickTarget
+                           ? `<button type="button" class="btn btn-success btn-xs" id="tsm-quick-conn">⚡ 秒连在线节点 ${escapeHtml(quickTarget.shortName || quickTarget.hostName || quickTarget.ip)}</button>`
+                           : ""
+                       }
+                     </div>
+                     <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                       <label style="font-size:11.5px;color:var(--text-muted);display:inline-flex;align-items:center;gap:4px">SSH 用户:
+                         <input type="text" id="tsm-ssh-user" value="${escapeHtml(sshUser)}" spellcheck="false" style="width:94px;height:24px;padding:0 6px;border:1px solid var(--border-strong);border-radius:5px;font-family:var(--font-mono);font-size:11.5px" />
+                       </label>
+                       <button type="button" class="btn btn-primary btn-xs" id="tsm-scan-peers">🔍 重扫 :18999</button>
+                     </div>
                    </div>
-                   <div style="display:flex;flex-direction:column;gap:6px;max-height:190px;overflow-y:auto">
+                   <div style="display:flex;flex-direction:column;gap:6px;max-height:210px;overflow-y:auto">
                      ${peers
                        .map((p) => {
                          const probe = peerProbeMap.get(p.ip);
-                         const isCurrent = s.agentBaseUrl.includes(p.ip);
+                         const displayName = p.shortName || p.hostName || p.ip;
+                         const sshTarget = (ts && ts.magicDnsSuffix && p.shortName) ? p.shortName : p.ip;
+                         const isCurrent = s.agentBaseUrl.includes(p.ip) || (p.shortName && s.agentBaseUrl.includes(`//${p.shortName}:`));
                          return `
-                           <div class="ts-peer-row">
-                             <div>
-                               <strong>${p.online ? "🟢" : "⚪"} ${escapeHtml(p.hostName || p.ip)}</strong>
+                           <div class="ts-peer-row" style="${p.online ? "" : "opacity:0.62"}">
+                             <div style="min-width:0;flex:1">
+                               <strong>${p.online ? "🟢" : "⚪"} ${escapeHtml(displayName)}</strong>
                                <span class="badge" style="margin-left:4px">${escapeHtml(p.os || "-")}</span>
-                               <span style="font-family:var(--font-mono);font-size:12px;color:var(--text-secondary);margin-left:6px">${escapeHtml(p.ip)}</span>
+                               <span style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-secondary);margin-left:6px">${escapeHtml(p.ip)}</span>
                                ${
                                  probe
                                    ? probe.online
-                                     ? `<span class="badge badge-green" style="margin-left:4px">WB v${escapeHtml(probe.version || "3")} (${probe.latencyMs}ms)</span>`
+                                     ? `<span class="badge badge-green" style="margin-left:4px">WB v${escapeHtml(probe.version || "4")} (${probe.latencyMs}ms)</span>`
                                      : `<span class="badge" style="margin-left:4px">未起 :18999</span>`
                                    : ""
                                }
                              </div>
-                             <div style="display:flex;gap:5px">
-                               <button type="button" class="btn ${isCurrent ? "btn-success" : "btn-primary"} btn-xs" data-ts-conn="${escapeHtml(p.ip)}" data-ts-name="${escapeHtml(p.hostName || p.ip)}">
-                                 ${isCurrent ? "✅ 当前连接" : "🔌 切换连接 :18999"}
+                             <div style="display:flex;gap:4px;flex-wrap:wrap">
+                               <button type="button" class="btn ${isCurrent ? "btn-success" : "btn-primary"} btn-xs" data-ts-conn="${escapeHtml(p.ip)}" data-ts-name="${escapeHtml(displayName)}">
+                                 ${isCurrent ? "✅ 当前" : "🔌 切控"}
                                </button>
-                               <button type="button" class="btn btn-ghost btn-xs" data-ts-save="${escapeHtml(p.ip)}" data-ts-name="${escapeHtml(p.hostName || p.ip)}" title="收藏到常用节点">⭐</button>
+                               <a class="btn btn-secondary btn-xs" href="http://${escapeHtml(p.ip)}:18999/" target="_blank" rel="noopener" title="新标签直接打开该节点的同源 WebOS">↗ 直开</a>
+                               <button type="button" class="btn btn-secondary btn-xs" data-ts-ssh="${escapeHtml(sshTarget)}" title="一键复制 ssh 命令（自动用 MagicDNS 唯一名）">🔐 SSH</button>
+                               <button type="button" class="btn btn-ghost btn-xs" data-ts-save="${escapeHtml(p.ip)}" data-ts-name="${escapeHtml(displayName)}" title="收藏到常用节点">⭐</button>
                              </div>
                            </div>
                          `;
@@ -125,7 +188,7 @@ export function createTopbar({
                    </div>
                  </div>`
               : selfIp
-              ? `<div style="margin-bottom:12px;font-size:12px;color:var(--text-muted);padding:7px 10px;background:var(--bg-subtle);border-radius:6px">👥 Tailnet 自动发现：当前网络暂无其他对端节点（其他设备加入同一 Tailnet 后点「刷新状态」即可自动出现）。</div>`
+              ? `<div style="margin-bottom:12px;font-size:12px;color:var(--text-muted);padding:7px 10px;background:var(--bg-subtle);border-radius:6px">👥 Tailnet 自动发现：当前网络暂无其他在线/历史节点（沙箱点火加入 Tailnet 后点「刷新并探活」会自动出现，同时支持在终端直接执行 <code>wb ssh</code> / <code>wb open</code> 秒连）。</div>`
               : ""
           }
 
@@ -173,14 +236,23 @@ export function createTopbar({
       backdrop.querySelector("#tsm-refresh").onclick = async () => {
         if (typeof onRefreshTailscale === "function") {
           await onRefreshTailscale({ notify: false });
-          renderModal();
-          showToast("Tailscale 状态已刷新");
+          if (document.body.contains(backdrop)) renderModal();
+          await probeOnlinePeers({ notify: false });
+          showToast("Tailscale 节点与探活状态已刷新");
         }
       };
 
       const copyUrlBtn = backdrop.querySelector("#tsm-copy-url");
       if (copyUrlBtn) {
         copyUrlBtn.onclick = async () => {
+          const targetUrl = selfDnsUrl || selfAgentUrl;
+          const ok = await copyTextSafe(targetUrl);
+          showToast(ok ? `已复制 ${targetUrl}` : "复制失败");
+        };
+      }
+      const copyIpUrlBtn = backdrop.querySelector("#tsm-copy-ip-url");
+      if (copyIpUrlBtn) {
+        copyIpUrlBtn.onclick = async () => {
           const ok = await copyTextSafe(selfAgentUrl);
           showToast(ok ? `已复制 ${selfAgentUrl}` : "复制失败");
         };
@@ -188,7 +260,7 @@ export function createTopbar({
       const copySshBtn = backdrop.querySelector("#tsm-copy-ssh");
       if (copySshBtn) {
         copySshBtn.onclick = async () => {
-          const cmd = `ssh ${userName}@${selfIp}`;
+          const cmd = `ssh ${userName}@${selfSshTarget}`;
           const ok = await copyTextSafe(cmd);
           showToast(ok ? `已复制 ${cmd}` : "复制失败");
         };
@@ -204,11 +276,17 @@ export function createTopbar({
           onExposeTailscaleServe();
         };
       }
-      const tokBtn = backdrop.querySelector("#tsm-goto-token");
-      if (tokBtn) {
-        tokBtn.onclick = () => {
-          close();
-          store.setState({ activeNav: "tm" });
+      const logoutBtn = backdrop.querySelector("#tsm-logout");
+      if (logoutBtn && typeof onLogoutTailscale === "function") {
+        logoutBtn.onclick = async () => {
+          if (!confirm("确认注销当前机器的 Tailscale 节点？\n适合关闭云机沙箱前使用，可立即释放节点名，不影响其他在线设备。")) return;
+          try {
+            const res = await onLogoutTailscale();
+            showToast(res && res.ok ? "🚪 已注销 Tailscale 并释放节点名" : "注销失败: " + ((res && (res.error || res.output)) || ""));
+            if (document.body.contains(backdrop)) renderModal();
+          } catch (err) {
+            showToast("注销失败: " + err.message, 3500);
+          }
         };
       }
       const instBtn = backdrop.querySelector("#tsm-goto-install");
@@ -219,25 +297,40 @@ export function createTopbar({
         };
       }
 
-      const scanBtn = backdrop.querySelector("#tsm-scan-peers");
-      if (scanBtn) {
-        scanBtn.onclick = async () => {
-          const onlinePeers = peers.filter((p) => p.online && p.ip);
-          if (!onlinePeers.length) return showToast("当前没有在线的对端节点");
-          showToast(`正在并发探测 ${onlinePeers.length} 个在线节点的 :18999 ...`);
-          await Promise.all(
-            onlinePeers.map(async (p) => {
-              const res = await checkAgentHealth(`http://${p.ip}:18999`, store.getState().agentToken, 2000);
-              peerProbeMap.set(p.ip, {
-                online: res.online,
-                latencyMs: res.latencyMs,
-                version: res.info && res.info.version
-              });
-            })
-          );
-          renderModal();
+      const sshUserInput = backdrop.querySelector("#tsm-ssh-user");
+      if (sshUserInput) {
+        sshUserInput.addEventListener("input", () => {
+          sshUser = sshUserInput.value.trim() || "cloudgame0";
+          try {
+            localStorage.setItem("wb_ts_ssh_user", sshUser);
+          } catch (_) {}
+        });
+      }
+
+      const quickConnBtn = backdrop.querySelector("#tsm-quick-conn");
+      if (quickConnBtn && quickTarget) {
+        quickConnBtn.onclick = () => {
+          close();
+          if (typeof onConnectTailscalePeer === "function") {
+            onConnectTailscalePeer({ ip: quickTarget.ip, port: 18999 });
+          }
         };
       }
+
+      const scanBtn = backdrop.querySelector("#tsm-scan-peers");
+      if (scanBtn) {
+        scanBtn.onclick = () => probeOnlinePeers({ notify: true });
+      }
+
+      backdrop.querySelectorAll("[data-ts-ssh]").forEach((btn) => {
+        btn.onclick = async () => {
+          const target = btn.getAttribute("data-ts-ssh");
+          const u = (sshUserInput && sshUserInput.value.trim()) || sshUser || "cloudgame0";
+          const cmd = `ssh ${u}@${target}`;
+          const ok = await copyTextSafe(cmd);
+          showToast(ok ? `✅ 已复制 ${cmd}` : "复制失败");
+        };
+      });
 
       backdrop.querySelectorAll("[data-ts-conn]").forEach((btn) => {
         btn.onclick = () => {
@@ -283,7 +376,10 @@ export function createTopbar({
     renderModal();
     if (state.agentHealth && state.agentHealth.online && typeof onRefreshTailscale === "function") {
       onRefreshTailscale({ notify: false }).then(() => {
-        if (document.body.contains(backdrop)) renderModal();
+        if (document.body.contains(backdrop)) {
+          renderModal();
+          probeOnlinePeers({ notify: false });
+        }
       });
     }
   }
@@ -306,8 +402,11 @@ export function createTopbar({
     const isMuMuHost = activeUrl.includes("10.0.2.2");
     const isTsHost = isTailscaleHost(ctx.hostname);
     const selfTsIp = state.tailscaleStatus && state.tailscaleStatus.self && state.tailscaleStatus.self.ip;
+    const onlinePeersCount = (state.tailscaleStatus && Number(state.tailscaleStatus.onlinePeers)) || 0;
     const tsLabel = isTsHost
       ? `🌐 TS ${ctx.hostname}`
+      : onlinePeersCount > 0
+      ? `🌐 TS · ${onlinePeersCount} 台在线`
       : selfTsIp
       ? `🌐 TS ${selfTsIp}`
       : "🌐 Tailscale";

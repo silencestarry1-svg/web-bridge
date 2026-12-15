@@ -45,7 +45,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "4.6.2"
+SERVER_VERSION = "4.6.3"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -1289,21 +1289,27 @@ def get_tailscale_status(listen_port: int = 18999) -> dict:
     self_obj = data.get("Self") or {}
     self_ips = self_obj.get("TailscaleIPs") or []
     self_ipv4 = next((ip for ip in self_ips if "." in str(ip)), self_ips[0] if self_ips else "")
+    self_dns = str(self_obj.get("DNSName") or "").rstrip(".")
+    self_short = self_dns.split(".")[0] if self_dns else (self_obj.get("HostName") or "")
+    magic_suffix = str(data.get("MagicDNSSuffix") or "").strip(".")
     peers_raw = data.get("Peer") or {}
     peers = []
     for peer in peers_raw.values():
         p_ips = peer.get("TailscaleIPs") or []
         p_ipv4 = next((ip for ip in p_ips if "." in str(ip)), p_ips[0] if p_ips else "")
+        p_dns = str(peer.get("DNSName") or "").rstrip(".")
+        p_short = p_dns.split(".")[0] if p_dns else (peer.get("HostName") or p_ipv4)
         peers.append({
             "hostName": peer.get("HostName") or "",
-            "dnsName": str(peer.get("DNSName") or "").rstrip("."),
+            "shortName": p_short,
+            "dnsName": p_dns,
             "ip": p_ipv4,
             "ips": p_ips,
             "os": peer.get("OS") or "",
             "online": bool(peer.get("Online", False)),
             "lastSeen": peer.get("LastSeen") or "",
         })
-    peers.sort(key=lambda x: (not x["online"], x["hostName"].lower()))
+    peers.sort(key=lambda x: (not x["online"], (x["shortName"] or x["hostName"]).lower()))
 
     return {
         "ok": True,
@@ -1313,17 +1319,43 @@ def get_tailscale_status(listen_port: int = 18999) -> dict:
         "backendState": data.get("BackendState") or "",
         "version": data.get("Version") or "",
         "authUrl": data.get("AuthURL") or "",
+        "magicDnsSuffix": magic_suffix,
         "selfIp": self_ipv4,
+        "selfShortName": self_short,
+        "selfDnsName": self_dns,
         "onlinePeers": sum(1 for p in peers if p.get("online")),
         "self": {
             "hostName": self_obj.get("HostName") or "",
-            "dnsName": str(self_obj.get("DNSName") or "").rstrip("."),
+            "shortName": self_short,
+            "dnsName": self_dns,
             "ip": self_ipv4,
             "ips": self_ips,
             "agentUrl": f"http://{self_ipv4}:{listen_port}/" if self_ipv4 else "",
+            "dnsUrl": f"http://{self_short}:{listen_port}/" if (self_short and magic_suffix) else "",
         },
         "peers": peers,
     }
+
+
+def logout_tailscale() -> dict:
+    ts = find_tailscale_exe()
+    if not ts:
+        return {"ok": False, "error": "Tailscale CLI not found"}
+    us_sock = get_userspace_tailscale_socket()
+    cmd = [ts, f"--socket={us_sock}", "logout"] if os.path.exists(us_sock) else [ts, "logout"]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=get_process_env(),
+            timeout=15,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        out = decode_console_line(proc.stdout or b"").strip()
+        return {"ok": proc.returncode == 0, "exitCode": proc.returncode, "output": out}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def open_firewall_port(port: int) -> dict:
@@ -3087,6 +3119,11 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/tailscale/firewall":
             port = int(body.get("port") or self.server.server_port)
             res = open_firewall_port(port)
+            self._send_json(200 if res.get("ok") else 500, res)
+            return
+
+        if path == "/api/tailscale/logout":
+            res = logout_tailscale()
             self._send_json(200 if res.get("ok") else 500, res)
             return
 

@@ -1125,7 +1125,8 @@ export function createWebOsView({
               ? `<div class="ign-summary-strip">
                    <a class="btn btn-ghost btn-xs" href="${escapeHtml(pcUrl)}" target="_blank" rel="noopener">💻 本机 ${escapeHtml(pcUrl)}</a>
                    <button type="button" class="btn btn-ghost btn-xs" data-copy-val="${escapeHtml(mumuUrl)}">📱 复制 MuMu 地址</button>
-                   ${sum.tsUrl ? `<button type="button" class="btn btn-success btn-xs" data-copy-val="${escapeHtml(sum.tsUrl)}">🌐 Tailscale ${escapeHtml(sum.tsUrl)}</button>` : ""}
+                   ${sum.tsDnsUrl ? `<button type="button" class="btn btn-success btn-xs" data-copy-val="${escapeHtml(sum.tsDnsUrl)}">🌐 ${escapeHtml(sum.tsDnsUrl)}</button>` : ""}
+                   ${sum.tsUrl ? `<button type="button" class="btn ${sum.tsDnsUrl ? "btn-ghost" : "btn-success"} btn-xs" data-copy-val="${escapeHtml(sum.tsUrl)}">🌐 ${escapeHtml(sum.tsUrl)}</button>` : ""}
                    ${sum.sshCmd ? `<button type="button" class="btn btn-secondary btn-xs" data-copy-val="${escapeHtml(sum.sshCmd)}">🔐 复制 ${escapeHtml(sum.sshCmd)}</button>` : ""}
                    ${sum.authUrl ? `<a class="btn btn-primary btn-xs" href="${escapeHtml(sum.authUrl)}" target="_blank" rel="noopener">🔗 完成 Tailscale 登录授权</a>` : ""}
                    ${sum.doctorScore ? `<span class="badge badge-green">🩺 体检 ${escapeHtml(sum.doctorScore)}</span>` : ""}

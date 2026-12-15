@@ -8,6 +8,7 @@ import {
   callKeeperAction,
   fetchTailscaleStatus,
   openAgentFirewall,
+  logoutTailscale,
   upgradeAgentServer,
   fetchServerState,
   saveServerState,
@@ -979,6 +980,12 @@ async function bootstrapApp() {
         shell: "ps",
         command: `${buildPreludePreamble()}$t=Get-TailscaleExe;& $t serve --http=80 --bg ("http://127.0.0.1:${port}") 2>&1|Out-String;'--- serve status ---';& $t serve status 2>&1|Out-String`
       });
+    },
+    onLogoutTailscale: async () => {
+      const s = store.getState();
+      const res = await logoutTailscale(s.agentBaseUrl, s.agentToken);
+      await refreshTailscaleStatus({ notify: false });
+      return res;
     }
   });
 

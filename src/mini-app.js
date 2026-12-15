@@ -67,10 +67,10 @@ const MIRROR_TARGETS = [
     mode: "cors"
   },
   {
-    id: "testingcf",
-    name: "testingcf.jsdelivr.net (国内优化)",
-    url: "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/templates/manifest.json",
-    basePrefix: "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/",
+    id: "gcore",
+    name: "gcore.jsdelivr.net (国内优化 CDN)",
+    url: "https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/templates/manifest.json",
+    basePrefix: "https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/",
     mode: "cors"
   },
   {

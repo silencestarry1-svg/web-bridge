@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-KEEPER_VERSION = "5.3.0"
+KEEPER_VERSION = "5.3.1"
 STARTED_AT = time.time()
 
 AUTH_TOKEN = ""
@@ -266,20 +266,23 @@ def do_rollback_webos() -> dict:
 
 def _resolve_fresh_base(base_url: str = "") -> str:
     cb = (base_url or "").strip()
-    is_fast_mirror = bool(
+    # Trust only already-immutable SHA/semver pinned CDN URLs or live raw proxies (never @latest or testingcf@main!)
+    is_immutable_cdn = bool(
         re.match(
-            r"^https://(?:ghfast\.top|gh-proxy\.com|ghproxy\.net|fastly\.jsdelivr\.net|testingcf\.jsdelivr\.net|gcore\.jsdelivr\.net)/",
+            r"^https://(?:fastly|testingcf|gcore|cdn)\.jsdelivr\.net/gh/silencestarry1-svg/web-bridge@(?:v\d+\.\d+\.\d+|[0-9a-f]{7,40})/?$",
             cb,
             re.IGNORECASE,
         )
     )
-    if is_fast_mirror and "@latest" not in cb:
+    if is_immutable_cdn:
         return cb.rstrip("/") + "/"
     ctx = ssl._create_unverified_context()
+    ua = "WebBridge-Keeper/5.3"
+    # 1. Exact latest commit SHA from GitHub API
     try:
         req = urllib.request.Request(
             "https://api.github.com/repos/silencestarry1-svg/web-bridge/commits/main",
-            headers={"Accept": "application/vnd.github.sha", "User-Agent": "WebBridge-Keeper/4.5"},
+            headers={"Accept": "application/vnd.github.sha", "User-Agent": ua},
         )
         with urllib.request.urlopen(req, timeout=2.5, context=ctx) as r:
             sha = r.read().decode("ascii", errors="ignore").strip()
@@ -287,6 +290,20 @@ def _resolve_fresh_base(base_url: str = "") -> str:
                 return f"https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@{sha[:12]}/"
     except Exception:
         pass
+    # 2. China-reachable jsDelivr package metadata -> immutable latest semver tag (0 cache lag!)
+    try:
+        req = urllib.request.Request(
+            "https://data.jsdelivr.com/v1/package/gh/silencestarry1-svg/web-bridge",
+            headers={"User-Agent": ua},
+        )
+        with urllib.request.urlopen(req, timeout=3.5, context=ctx) as r:
+            meta = json.loads(r.read().decode("utf-8", errors="ignore"))
+            vers = meta.get("versions") or []
+            if vers and re.fullmatch(r"\d+\.\d+\.\d+", str(vers[0]).strip()):
+                return f"https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@v{str(vers[0]).strip()}/"
+    except Exception:
+        pass
+    # 3. Live China raw mirror
     return "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/"
 
 
@@ -311,7 +328,7 @@ def _download_starter_fast(starter_path: Path, clean_base: str) -> str:
         clean_base + "server/start-server.ps1",
         "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
         "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
-        "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
+        "https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
         "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
         "https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
     ):

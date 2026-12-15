@@ -141,7 +141,8 @@ function resolveFastPrimaryRoot(baseRoot) {
   if (
     /^https:\/\/(?:ghfast\.top|gh-proxy\.com|ghproxy\.net|fastly\.jsdelivr\.net|testingcf\.jsdelivr\.net|gcore\.jsdelivr\.net)\//i.test(
       cleanRoot
-    )
+    ) &&
+    !/testingcf\.jsdelivr\.net\/.*@(?:main|latest)\//i.test(cleanRoot)
   ) {
     return cleanRoot.replace(/@latest\//g, "@main/");
   }
@@ -171,7 +172,7 @@ export function buildMiniIgnitionCommand({
       primaryRoot + "server/start-server.ps1",
       fallbackRoot + "server/start-server.ps1",
       "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
-      "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1"
+      "https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1"
     ])
   );
 
@@ -227,7 +228,7 @@ export function buildDetachedTmBootstrapCommand({
       primaryRoot + "server/wb_keeper.py",
       fallbackRoot + "server/wb_keeper.py",
       "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/wb_keeper.py",
-      "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/wb_keeper.py",
+      "https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/wb_keeper.py",
       "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py"
     ])
   );

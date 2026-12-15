@@ -50,7 +50,7 @@
    ```
 2. **或在任意 Windows PowerShell 粘贴一次 ~200 字符极简 Mini 点火命令**（无需 git、无需 59997，同时拉起 `:18998` 独立守护 + `:18999` WebOS 并自动点火）：
    ```powershell
-   $f="$env:TEMP\wb.ps1";curl.exe -fsSL --ssl-no-revoke https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@latest/server/start-server.ps1 -o $f;& powershell -NoP -EP Bypass -File $f -AutoIgnite
+   $f="$env:TEMP\wb.ps1";curl.exe -fsSL --ssl-no-revoke https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1 -o $f;& powershell -NoP -EP Bypass -File $f -AutoIgnite
    ```
 3. **浏览器直接打开（零跨域、零拦截）**：
    - 云机 / 本机桌面：`http://127.0.0.1:18999/`

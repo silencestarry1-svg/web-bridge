@@ -45,7 +45,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "5.3.0"
+SERVER_VERSION = "5.3.1"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -2246,9 +2246,16 @@ def resolve_known_app_path(app_id: str) -> str:
 
 
 def resolve_latest_remote_base(preferred_base: str = "") -> str:
-    """Resolve a fresh, non-stale remote base URL (never uses frozen testingcf @latest!)."""
+    """Resolve a fresh, non-stale remote base URL (never uses frozen @latest or testingcf@main!)."""
     cb = (preferred_base or "").strip()
-    if cb and not any(h in cb for h in ("127.0.0.1", "localhost", "10.", "192.168.", "100.", "@latest")):
+    is_immutable_cdn = bool(
+        re.match(
+            r"^https://(?:fastly|testingcf|gcore|cdn)\.jsdelivr\.net/gh/silencestarry1-svg/web-bridge@(?:v\d+\.\d+\.\d+|[0-9a-f]{7,40})/?$",
+            cb,
+            re.IGNORECASE,
+        )
+    )
+    if is_immutable_cdn:
         return cb.rstrip("/") + "/"
 
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"
@@ -2261,11 +2268,25 @@ def resolve_latest_remote_base(preferred_base: str = "") -> str:
         with urllib.request.urlopen(req, timeout=3) as r:
             sha = r.read().decode("ascii", errors="ignore").strip()
             if re.fullmatch(r"[0-9a-f]{40}", sha, re.IGNORECASE):
-                return f"https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@{sha[:12]}/"
+                return f"https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@{sha[:12]}/"
     except Exception:
         pass
 
-    # 2. Zero-lag China raw mirror (always live main HEAD)
+    # 2. China-reachable jsDelivr package versions -> immutable latest tag (never frozen!)
+    try:
+        req = urllib.request.Request(
+            "https://data.jsdelivr.com/v1/package/gh/silencestarry1-svg/web-bridge",
+            headers={"User-Agent": ua},
+        )
+        with urllib.request.urlopen(req, timeout=3.5) as r:
+            meta = json.loads(r.read().decode("utf-8", errors="ignore"))
+            vers = meta.get("versions") or []
+            if vers and re.fullmatch(r"\d+\.\d+\.\d+", str(vers[0]).strip()):
+                return f"https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@v{str(vers[0]).strip()}/"
+    except Exception:
+        pass
+
+    # 3. Zero-lag China raw mirror (always live main HEAD)
     return "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/"
 
 
@@ -2276,9 +2297,9 @@ def trigger_self_upgrade(listen_port: int, base_url: str = "", token: str = "") 
     starter_urls = [
         clean_base + "server/start-server.ps1",
         "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
-        "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
-        "https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
         "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
+        "https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
     ]
     tmp_dir = Path(tempfile.gettempdir())
     tmp_starter = tmp_dir / "wb-self-upgrade.ps1"

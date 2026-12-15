@@ -78,23 +78,43 @@ function Find-PythonExe {
 
 function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$PrimaryBase, [string]$PythonExe = '') {
     $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0'
-    # Never trust jsDelivr @latest (testingcf @latest can stay frozen for hours/days!); rewrite to @main or exact ref
+    # Never trust jsDelivr @latest or testingcf @main (can stay frozen at old versions for hours/days!)
     $cleanPrimary = $PrimaryBase.TrimEnd('/') + '/'
     if ($cleanPrimary -match '@latest/') {
         $cleanPrimary = $cleanPrimary -replace '@latest/', '@main/'
+    }
+    if ($cleanPrimary -match 'testingcf\.jsdelivr\.net/.*@main/') {
+        $cleanPrimary = 'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/'
     }
 
     $refTag = 'main'
     if ($cleanPrimary -match 'web-bridge@([^/]+)/') { $refTag = $Matches[1] }
 
-    # Prefer fast China-reachable mirrors first; avoid trying slow/blocked github.io before mirrors!
-    $isPinnedFast = ($cleanPrimary -match '(?:ghfast\.top|gh-proxy\.com|ghproxy\.net|fastly\.jsdelivr\.net|testingcf\.jsdelivr\.net|gcore\.jsdelivr\.net)')
+    # Upgrade mutable @main ref to exact immutable tag via China-reachable data.jsdelivr.com
+    if ($refTag -eq 'main') {
+        try {
+            $jsdMeta = Invoke-RestMethod -Uri 'https://data.jsdelivr.com/v1/package/gh/silencestarry1-svg/web-bridge' -UseBasicParsing -TimeoutSec 4 -ErrorAction Stop
+            if ($jsdMeta -and $jsdMeta.versions -and $jsdMeta.versions.Count -gt 0) {
+                $latestVer = [string]$jsdMeta.versions[0]
+                if ($latestVer -match '^[0-9]+\.[0-9]+\.[0-9]+$') {
+                    $refTag = 'v' + $latestVer
+                }
+            }
+        } catch {}
+    }
+
+    # Prefer immutable pinned tag / live China mirrors; NEVER use testingcf with @main!
+    $isPinnedFast = ($cleanPrimary -match '(?:ghfast\.top|gh-proxy\.com|ghproxy\.net|fastly\.jsdelivr\.net|testingcf\.jsdelivr\.net|gcore\.jsdelivr\.net)') -and (-not ($cleanPrimary -match 'testingcf\.jsdelivr\.net/.*@main/'))
     $candidates = @()
+    if ($refTag -ne 'main') {
+        $candidates += ("https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/")
+        $candidates += ("https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/")
+        $candidates += ("https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/")
+    }
     if ($isPinnedFast) { $candidates += $cleanPrimary }
     $candidates += @(
         'https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
         ("https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
-        ("https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         'https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
         ("https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         'https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',

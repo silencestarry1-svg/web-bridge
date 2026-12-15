@@ -881,7 +881,7 @@ function Start-WebBridgeServer([int]$ListenPort = 18999, [string]$AuthToken = ''
     Remove-Item -LiteralPath $starter -Force -ErrorAction SilentlyContinue
     $urls = @(
         'https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1',
-        'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1',
+        'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1',
         'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1'
     ) + (Expand-GitHubMirrorUrls 'https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1' $Mirror)
     Invoke-RobustDownload -Urls $urls -DestPath $starter -ExpectedType 'TEXT' -MinBytes 500 | Out-Null
@@ -961,7 +961,7 @@ function Invoke-ReproduceFromCloud {
     $snapPath = Join-Path (Get-SandboxDownloadsDir) 'scoopfile-latest.json'
     Remove-Item -LiteralPath $snapPath -Force -ErrorAction SilentlyContinue
     $urls = (Expand-GitHubMirrorUrls 'https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/config/scoopfile.json' $Mirror) + @(
-        'https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/config/scoopfile.json'
+        'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/config/scoopfile.json'
     )
     Invoke-RobustDownload -Urls $urls -DestPath $snapPath -ExpectedType 'TEXT' -MinBytes 50 | Out-Null
     $snap = (Get-Content -LiteralPath $snapPath -Raw -Encoding UTF8) | ConvertFrom-Json

@@ -17,9 +17,9 @@
   };
 
   var CDN_MIRRORS = [
-    "https://testingcf.jsdelivr.net",
     "https://fastly.jsdelivr.net",
     "https://gcore.jsdelivr.net",
+    "https://testingcf.jsdelivr.net",
     "https://cdn.jsdelivr.net"
   ];
 
@@ -204,7 +204,11 @@
 
   function pickFastestCdnRoot(coords, ref) {
     var suffix = "/gh/" + coords.owner + "/" + coords.repo + "@" + ref + "/";
-    var probes = CDN_MIRRORS.map(function (origin) {
+    // Never query testingcf.jsdelivr.net with mutable @main (often frozen for hours/days!)
+    var origins = ref === "main"
+      ? CDN_MIRRORS.filter(function (o) { return o.indexOf("testingcf") === -1; })
+      : CDN_MIRRORS;
+    var probes = origins.map(function (origin) {
       var base = origin + suffix;
       return fetchWithTimeout(base + "styles/workbench.css", { method: "HEAD", mode: "cors" }, 3200).then(
         function (res) {
@@ -234,8 +238,6 @@
 
   function injectStylesAndEntry(baseRoot, cacheQuery) {
     var q = cacheQuery ? "?" + cacheQuery : "";
-    var miniStyle = document.getElementById("wb-mini-style");
-    if (miniStyle) miniStyle.remove();
     var miniScript = document.getElementById("wb-mini-entry");
     if (miniScript) miniScript.remove();
 
@@ -246,6 +248,11 @@
     link.id = "wb-v3-style";
     link.rel = "stylesheet";
     link.href = baseRoot + "styles/workbench.css" + q;
+    // Remove Stage 0 inline style only AFTER full workbench.css finishes loading (zero FOUC!)
+    link.onload = function () {
+      var ms = document.getElementById("wb-mini-style");
+      if (ms) ms.remove();
+    };
     document.head.appendChild(link);
 
     var script = document.createElement("script");

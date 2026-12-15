@@ -105,6 +105,8 @@ class LogWatchManager:
         self._pushing = False
         self._next_run_at = 0.0
         self._last_push = None
+        self._ack_version = 0
+        self._last_ack = None
 
         self.data = self._load_or_seed()
         self._thread = threading.Thread(target=self._scheduler_loop, name="wb-log-archiver", daemon=True)
@@ -1032,6 +1034,16 @@ class LogWatchManager:
                 # Commit byte offsets ONLY when push succeeded so failed pushes retry seamlessly with 0 data loss
                 if ok:
                     self.data["offsets"] = new_offsets
+                    if remote_type in ("ssh", "http"):
+                        self._ack_version += 1
+                        self._last_ack = {
+                            "version": self._ack_version,
+                            "ts": record["ts"],
+                            "timeStr": record["timeStr"],
+                            "archiveName": archive_name,
+                            "remoteTarget": record["remoteTarget"],
+                            "offsets": dict(new_offsets),
+                        }
                 self._last_push = record
                 self.data["history"] = ([record] + list(self.data.get("history") or []))[:30]
                 self._save_locked()
@@ -1041,6 +1053,22 @@ class LogWatchManager:
             with self._lock:
                 self._pushing = False
             self._push_lock.release()
+
+    def get_stream_watch_targets(self) -> dict:
+        """Return all watchlist items (regardless of UI selection) + remote ack state for multiplexed Black Box SSE."""
+        with self._lock:
+            items = [dict(it) for it in self.data.get("items", [])]
+            offsets = dict(self.data.get("offsets") or {})
+            ack_ver = self._ack_version
+            last_ack = dict(self._last_ack) if self._last_ack else None
+            host = self._hostname()
+        return {
+            "hostname": host,
+            "items": items,
+            "offsets": offsets,
+            "ackVersion": ack_ver,
+            "lastAck": last_ack,
+        }
 
     # ── Background Scheduler Loop ────────────────────────────────────────
 

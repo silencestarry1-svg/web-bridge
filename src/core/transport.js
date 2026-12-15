@@ -336,6 +336,93 @@ export function subscribeFileTailStream({
   };
 }
 
+/**
+ * Subscribe to the multiplexed Flight-Recorder SSE stream (`GET /api/logs/stream-all`)
+ * that simultaneously streams ALL monitored logs over a single connection and emits remote archival `ack` events.
+ */
+export function subscribeMultiLogStream({
+  baseUrl,
+  token = "",
+  initLines = 80,
+  pollMs = 400,
+  onInit,
+  onDelta,
+  onAck,
+  onInfo,
+  onError
+}) {
+  const base = normalizeBaseUrl(baseUrl);
+  const url = new URL(base + "/api/logs/stream-all");
+  url.searchParams.set("initLines", String(initLines || 80));
+  url.searchParams.set("pollMs", String(pollMs || 400));
+
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  let closed = false;
+
+  (async () => {
+    try {
+      const headers = {};
+      if (token && token.trim()) headers["X-WB-Token"] = token.trim();
+      const res = await fetch(url.toString(), {
+        method: "GET",
+        mode: "cors",
+        cache: "no-store",
+        headers,
+        signal: ctrl ? ctrl.signal : undefined
+      });
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `HTTP ${res.status}`);
+      }
+      if (!res.body) throw new Error("浏览器不支持流式响应体");
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) !== -1) {
+          const rawEvt = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          let evtName = "message";
+          let dataStr = "";
+          for (const ln of rawEvt.split(/\r?\n/)) {
+            if (ln.startsWith("event:")) evtName = ln.slice(6).trim();
+            else if (ln.startsWith("data:")) dataStr += ln.slice(5).trim();
+          }
+          if (!dataStr) continue;
+          let payload;
+          try {
+            payload = JSON.parse(dataStr);
+          } catch (_) {
+            continue;
+          }
+          if (evtName === "init" && typeof onInit === "function") onInit(payload);
+          else if (evtName === "delta" && typeof onDelta === "function") onDelta(payload);
+          else if (evtName === "ack" && typeof onAck === "function") onAck(payload);
+          else if (evtName === "info" && typeof onInfo === "function") onInfo(payload);
+        }
+      }
+      if (!closed && typeof onError === "function") {
+        onError(new Error("后端流已结束（沙箱可能已断开）"));
+      }
+    } catch (err) {
+      if (!closed && typeof onError === "function") onError(err);
+    }
+  })();
+
+  return {
+    close() {
+      closed = true;
+      try {
+        if (ctrl) ctrl.abort();
+      } catch (_) {}
+    }
+  };
+}
+
 export async function upgradeAgentServer(baseUrl, token = "", { repoBaseUrl = "", port, nextToken } = {}) {
   return agentPost(baseUrl, token, "/api/server/upgrade", {
     baseUrl: repoBaseUrl,

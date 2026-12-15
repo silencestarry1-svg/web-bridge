@@ -1,4 +1,5 @@
 import { createStore } from "./core/state.js";
+import { createLogBlackBox } from "./core/log-blackbox.js";
 import { parseIgnitionHash, buildMiniIgnitionCommand, buildDetachedTmBootstrapCommand } from "./core/ignition-profile.js";
 import {
   detectDefaultUrls,
@@ -217,6 +218,8 @@ async function bootstrapApp() {
   let logsView;
   let appsView;
   let commandView;
+  const logBlackBox = createLogBlackBox();
+  logBlackBox.hydrate();
   let stateSyncTimer = null;
   let lastSyncedJson = "";
   let applyingRemoteState = false;
@@ -399,6 +402,9 @@ async function bootstrapApp() {
       if (filesView) filesView.resetLoaded();
       if (logsView) logsView.resetLoaded();
       if (webosView) webosView.resetLoaded();
+      if (health.info && Array.isArray(health.info.capabilities) && health.info.capabilities.includes("logs-blackbox")) {
+        logBlackBox.connect(targetUrl, s.agentToken);
+      }
       refreshTailscaleStatus({ notify: true });
       pullOrSeedServerState({ toast: false });
     }
@@ -431,6 +437,9 @@ async function bootstrapApp() {
       store.setState(patch);
       if (filesView) filesView.resetLoaded();
       if (logsView) logsView.resetLoaded();
+      if (found.health && found.health.info && Array.isArray(found.health.info.capabilities) && found.health.info.capabilities.includes("logs-blackbox")) {
+        logBlackBox.connect(found.url, s.agentToken);
+      }
       showToast(`🟢 自动发现自有服务端: ${found.url}`);
     } else {
       store.setState({
@@ -1156,6 +1165,7 @@ async function bootstrapApp() {
   logsView = createLogsView({
     container: paneMap.logs,
     store,
+    logBlackBox,
     onJumpToSystem: () => {
       store.setState({ activeNav: "webos", mobilePane: "workspace" });
     }

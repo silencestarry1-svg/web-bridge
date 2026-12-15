@@ -460,6 +460,7 @@ $filesToSync = @(
     'src/core/transport.js',
     'src/core/template-engine.js',
     'src/core/ignition-profile.js',
+    'src/core/log-blackbox.js',
     'src/core/vault.js',
     'src/ui/dom.js',
     'src/ui/topbar.js',

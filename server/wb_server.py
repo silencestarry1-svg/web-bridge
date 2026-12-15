@@ -45,7 +45,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "5.3.1"
+SERVER_VERSION = "5.4.0"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -3125,6 +3125,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                 caps.append("ignition")
             if LOG_WATCH_MANAGER:
                 caps.append("logs")
+                caps.append("logs-blackbox")
             self._send_json(200, {
                 "ok": True,
                 "version": SERVER_VERSION,
@@ -3506,6 +3507,190 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/logs/archive/status" and LOG_WATCH_MANAGER:
             self._send_json(200, LOG_WATCH_MANAGER.get_watchlist_payload())
+            return
+
+        if path == "/api/logs/stream-all" and LOG_WATCH_MANAGER:
+            init_lines = max(10, min(300, int((qs.get("initLines") or ["80"])[0] or "80")))
+            poll_ms = max(250, min(2000, int((qs.get("pollMs") or ["400"])[0] or "400")))
+            only_enabled = (qs.get("onlyEnabled") or ["0"])[0] in ("1", "true")
+
+            self.send_response(200)
+            self._send_cors_headers()
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            def emit_mux(evt: str, obj: dict):
+                raw_ev = f"event: {evt}\ndata: {json.dumps(obj, ensure_ascii=False)}\n\n".encode("utf-8")
+                self.wfile.write(f"{len(raw_ev):x}\r\n".encode("ascii") + raw_ev + b"\r\n")
+                self.wfile.flush()
+
+            try:
+                snap = LOG_WATCH_MANAGER.get_stream_watch_targets()
+                tracked_offsets = {}
+                init_items = []
+                saved_offsets = snap.get("offsets") or {}
+                for it in snap.get("items") or []:
+                    if only_enabled and not it.get("enabled", True):
+                        continue
+                    iid = str(it.get("id") or "")
+                    p = Path(str(it.get("path") or ""))
+                    if it.get("kind") == "win_event" and not p.is_file():
+                        LOG_WATCH_MANAGER.refresh_win_event_snapshot(str(it.get("eventChannel") or "System"), max_events=120)
+                    txt = ""
+                    sz = 0
+                    if p.is_file():
+                        try:
+                            td = read_file_tail(p, max_lines=init_lines, max_bytes=98304)
+                            txt = td.get("text") or ""
+                            sz = int(td.get("size") or 0)
+                        except OSError:
+                            pass
+                    tracked_offsets[iid] = sz
+                    init_items.append({
+                        "id": iid,
+                        "name": it.get("name") or iid,
+                        "category": it.get("category") or "custom",
+                        "kind": it.get("kind") or "file",
+                        "eventChannel": it.get("eventChannel") or "",
+                        "path": str(p),
+                        "enabled": bool(it.get("enabled", True)),
+                        "size": sz,
+                        "offset": sz,
+                        "ackedOffset": int(saved_offsets.get(iid) or 0),
+                        "text": txt,
+                    })
+
+                last_ack_ver = int(snap.get("ackVersion") or 0)
+                emit_mux("init", {
+                    "hostname": snap.get("hostname") or platform.node(),
+                    "ts": int(time.time()),
+                    "ack": snap.get("lastAck"),
+                    "items": init_items,
+                })
+
+                last_ping = time.time()
+                last_win_refresh = time.time()
+                while True:
+                    time.sleep(poll_ms / 1000.0)
+                    now = time.time()
+                    cur_snap = LOG_WATCH_MANAGER.get_stream_watch_targets()
+                    cur_ack_ver = int(cur_snap.get("ackVersion") or 0)
+                    if cur_ack_ver > last_ack_ver and cur_snap.get("lastAck"):
+                        last_ack_ver = cur_ack_ver
+                        emit_mux("ack", cur_snap["lastAck"])
+
+                    # Refresh Windows System/Application event snapshots periodically (every 25s) so Black Box stays fresh
+                    refresh_win_now = (now - last_win_refresh) >= 25.0
+                    if refresh_win_now:
+                        last_win_refresh = now
+
+                    emitted_any = False
+                    for it in cur_snap.get("items") or []:
+                        if only_enabled and not it.get("enabled", True):
+                            continue
+                        iid = str(it.get("id") or "")
+                        p = Path(str(it.get("path") or ""))
+                        is_win_evt = (it.get("kind") == "win_event")
+                        if is_win_evt and refresh_win_now:
+                            try:
+                                LOG_WATCH_MANAGER.refresh_win_event_snapshot(str(it.get("eventChannel") or "System"), max_events=120)
+                            except Exception:
+                                pass
+                        try:
+                            if not p.is_file():
+                                continue
+                            sz = p.stat().st_size
+                        except (PermissionError, FileNotFoundError, OSError):
+                            continue
+
+                        if iid not in tracked_offsets:
+                            # Newly added item mid-stream
+                            try:
+                                td = read_file_tail(p, max_lines=init_lines, max_bytes=98304)
+                                tracked_offsets[iid] = int(td.get("size") or sz)
+                                emit_mux("delta", {
+                                    "id": iid,
+                                    "name": it.get("name") or iid,
+                                    "category": it.get("category") or "custom",
+                                    "kind": it.get("kind") or "file",
+                                    "path": str(p),
+                                    "size": sz,
+                                    "offset": tracked_offsets[iid],
+                                    "replace": is_win_evt,
+                                    "text": td.get("text") or "",
+                                })
+                                emitted_any = True
+                            except OSError:
+                                pass
+                            continue
+
+                        prev_off = tracked_offsets[iid]
+                        if is_win_evt:
+                            if refresh_win_now and sz != prev_off:
+                                try:
+                                    td = read_file_tail(p, max_lines=init_lines, max_bytes=98304)
+                                    tracked_offsets[iid] = sz
+                                    emit_mux("delta", {
+                                        "id": iid,
+                                        "name": it.get("name") or iid,
+                                        "category": it.get("category") or "custom",
+                                        "kind": "win_event",
+                                        "path": str(p),
+                                        "size": sz,
+                                        "offset": sz,
+                                        "replace": True,
+                                        "text": td.get("text") or "",
+                                    })
+                                    emitted_any = True
+                                except OSError:
+                                    pass
+                            continue
+
+                        if sz < prev_off:
+                            prev_off = 0
+                            tracked_offsets[iid] = 0
+                            emit_mux("info", {"id": iid, "message": "检测到日志轮转/截断，已从头跟踪"})
+                        if sz > prev_off:
+                            read_len = min(sz - prev_off, 131072)
+                            try:
+                                with open(str(p), "rb") as fh:
+                                    fh.seek(prev_off)
+                                    chunk_raw = fh.read(read_len)
+                            except (PermissionError, FileNotFoundError, OSError):
+                                continue
+                            if not chunk_raw:
+                                continue
+                            tracked_offsets[iid] = prev_off + len(chunk_raw)
+                            txt, _ = decode_bytes_smart(chunk_raw)
+                            if txt:
+                                emit_mux("delta", {
+                                    "id": iid,
+                                    "name": it.get("name") or iid,
+                                    "category": it.get("category") or "custom",
+                                    "kind": "file",
+                                    "path": str(p),
+                                    "size": sz,
+                                    "offset": tracked_offsets[iid],
+                                    "replace": False,
+                                    "text": redact_secrets(txt),
+                                })
+                                emitted_any = True
+
+                    if (not emitted_any) and (now - last_ping >= 8.0):
+                        last_ping = now
+                        ping = b": ping\n\n"
+                        self.wfile.write(f"{len(ping):x}\r\n".encode("ascii") + ping + b"\r\n")
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                pass
+            finally:
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
             return
 
         if path == "/api/logs/win-event" and LOG_WATCH_MANAGER:

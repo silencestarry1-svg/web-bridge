@@ -19,7 +19,21 @@ function formatAge(ageSec) {
   return `${Math.floor(ageSec / 86400)}天前`;
 }
 
-export function createLogsView({ container, store, onJumpToSystem }) {
+function downloadTextBlob(text, filename) {
+  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, 1200);
+}
+
+export function createLogsView({ container, store, logBlackBox, onJumpToSystem }) {
   let watchlistData = null;
   let loading = false;
   let pushing = false;
@@ -27,17 +41,18 @@ export function createLogsView({ container, store, onJumpToSystem }) {
   let selectedId = "";
   let showConfigDrawer = false;
 
-  // Live SSE viewer state
+  // Fallback single-file SSE viewer state (used only if Black Box is paused or backend lacks logs-blackbox)
   let stream = null;
   let streamStatus = "idle"; // idle | connecting | streaming | error
   let streamSize = 0;
-  let rawBuffer = ""; // Full unfiltered SSE log buffer (NEVER wiped by filter or disconnect!)
-  let deepSearchResult = null; // Non-null when viewing a 4 MB server-side deep search snapshot
+  let fallbackBuffer = "";
+  let deepSearchResult = null;
   let deepSearching = false;
   let filterQ = "";
   let tailLines = 180;
   let paused = false;
   let refreshTimer = null;
+  let bbUiThrottleTimer = null;
 
   function stopStream() {
     if (stream) {
@@ -58,16 +73,74 @@ export function createLogsView({ container, store, onJumpToSystem }) {
     }
   }
 
-  function getSelectedItem() {
-    const items = (watchlistData && watchlistData.items) || [];
-    if (!items.length) return null;
+  function isBlackBoxLive() {
+    if (!logBlackBox) return false;
+    const st = logBlackBox.getStats();
+    return st.status === "recording" || st.status === "connecting";
+  }
+
+  function buildMergedItems(online) {
+    const bbList = logBlackBox ? logBlackBox.listEntries() : [];
+    const bbMap = new Map(bbList.map((e) => [e.id, e]));
+    const serverItems = online && watchlistData && Array.isArray(watchlistData.items) ? watchlistData.items : [];
+
+    if (serverItems.length) {
+      return serverItems.map((it) => {
+        const bb = bbMap.get(it.id);
+        return {
+          ...it,
+          bbCachedBytes: bb ? bb.cachedBytes : 0,
+          bbUnsyncedBytes: bb ? bb.unsyncedBytes : 0,
+          bbUpdatedAt: bb ? bb.updatedAt : 0,
+          fromOfflineCache: false
+        };
+      });
+    }
+    // Offline Black Box mode: render directly from browser RAM / IndexedDB entries!
+    const nowSec = Math.floor(Date.now() / 1000);
+    return bbList.map((bb) => {
+      const mSec = bb.updatedAt ? Math.floor(bb.updatedAt / 1000) : 0;
+      return {
+        id: bb.id,
+        name: bb.name || bb.id,
+        category: bb.category || "custom",
+        kind: bb.kind || "file",
+        eventChannel: bb.eventChannel || "",
+        path: bb.path || "",
+        enabled: true,
+        exists: true,
+        size: bb.size || bb.cachedBytes || 0,
+        mtime: mSec,
+        ageSec: mSec ? Math.max(0, nowSec - mSec) : null,
+        active: false,
+        bbCachedBytes: bb.cachedBytes || 0,
+        bbUnsyncedBytes: bb.unsyncedBytes || 0,
+        bbUpdatedAt: bb.updatedAt || 0,
+        fromOfflineCache: true
+      };
+    });
+  }
+
+  function getSelectedItem(items) {
+    if (!items || !items.length) return null;
     const found = items.find((x) => x.id === selectedId);
     if (found) return found;
     selectedId = items[0].id;
     return items[0];
   }
 
-  function computeDisplayedText() {
+  function getActiveRawText(activeItem, online) {
+    if (!activeItem) return "";
+    if (logBlackBox) {
+      const bbText = logBlackBox.getCombinedText(activeItem.id);
+      if (bbText || !online || isBlackBoxLive()) {
+        return bbText || "";
+      }
+    }
+    return fallbackBuffer || "";
+  }
+
+  function computeDisplayedText(activeItem, online) {
     if (deepSearchResult !== null) {
       return {
         text: deepSearchResult.text,
@@ -76,34 +149,50 @@ export function createLogsView({ container, store, onJumpToSystem }) {
         isFiltered: true
       };
     }
-    const q = String(filterQ || "").trim().toLowerCase();
-    if (!q) {
+    const raw = getActiveRawText(activeItem, online);
+    const qRaw = String(filterQ || "").trim();
+    if (!qRaw) {
       return {
-        text: rawBuffer || "(暂无日志内容，持续等待新输出...)",
+        text: raw || "(暂无日志内容，持续等待新输出...)",
         matchLabel: "",
         matchOk: true,
         isFiltered: false
       };
     }
-    const lines = rawBuffer ? rawBuffer.split(/\r?\n/) : [];
-    const matched = lines.filter((ln) => ln.toLowerCase().includes(q));
+    // Support `|` OR filtering (e.g. `kill|persist|error`)
+    const terms = qRaw
+      .split("|")
+      .map((t) => t.trim().toLowerCase())
+      .filter(Boolean);
+    const lines = raw ? raw.split(/\r?\n/) : [];
+    const matched = lines.filter((ln) => {
+      const low = ln.toLowerCase();
+      return terms.some((t) => low.includes(t));
+    });
     return {
       text: matched.length
         ? matched.join("\n")
-        : `(当前屏幕缓存的 ${lines.length} 行中未命中 "${filterQ}" — 点「🔎 深搜 4MB」扫描磁盘更早日志，或点「✕ 清除」恢复全部日志)`,
-      matchLabel: `当前缓存命中 ${matched.length}/${lines.length} 行`,
+        : `(当前缓存的 ${lines.length} 行中未命中 "${qRaw}" — 点「🔎 跨日志搜全部」排查全部日志，或点「✕ 清除」恢复全部内容)`,
+      matchLabel: `命中 ${matched.length}/${lines.length} 行`,
       matchOk: matched.length > 0,
       isFiltered: true
     };
   }
 
   function updateViewerDomOnly() {
+    const s = store.getState();
+    const online = Boolean(s.agentHealth && s.agentHealth.online);
+    const items = buildMergedItems(online);
+    const activeItem = getSelectedItem(items);
+
     const pre = container.querySelector("#logs-viewer-pre");
     const badge = container.querySelector("#logs-stream-badge");
     const matchBadge = container.querySelector("#logs-match-badge");
     const clearQBtn = container.querySelector("#lv-clear-q");
     const backLiveBtn = container.querySelector("#lv-back-live");
-    const disp = computeDisplayedText();
+    const bbStatsPill = container.querySelector("#logs-bb-stats-pill");
+
+    const disp = computeDisplayedText(activeItem, online);
     if (pre) {
       pre.textContent = disp.text;
       if (!paused) pre.scrollTop = pre.scrollHeight;
@@ -118,13 +207,33 @@ export function createLogsView({ container, store, onJumpToSystem }) {
       }
     }
     if (clearQBtn) {
-      clearQBtn.style.display = (filterQ.trim() || deepSearchResult !== null) ? "inline-flex" : "none";
+      clearQBtn.style.display = filterQ.trim() || deepSearchResult !== null ? "inline-flex" : "none";
     }
     if (backLiveBtn) {
       backLiveBtn.style.display = deepSearchResult !== null ? "inline-flex" : "none";
     }
-    if (badge) {
-      if (streamStatus === "streaming") {
+    if (bbStatsPill && logBlackBox) {
+      const st = logBlackBox.getStats();
+      if (st.status === "recording") {
+        bbStatsPill.className = "badge badge-green";
+        bbStatsPill.textContent = `✈️ 黑匣子录播中 · ${st.entryCount}份 · 待远端确认 ${formatBytes(st.unsyncedBytes)} · 缓存 ${formatBytes(st.totalBytes)}`;
+      } else if (st.status === "disconnected") {
+        bbStatsPill.className = "badge badge-red";
+        bbStatsPill.textContent = `📦 已断联保底 · ${st.entryCount}份 · 未同步尾段 ${formatBytes(st.unsyncedBytes)} · 缓存 ${formatBytes(st.totalBytes)}`;
+      }
+    }
+    if (badge && activeItem) {
+      const bbSt = logBlackBox ? logBlackBox.getStats() : null;
+      if (!online) {
+        badge.className = "badge badge-red";
+        badge.textContent = `📦 离线黑匣子 · 缓存 ${formatBytes(activeItem.bbCachedBytes || 0)}`;
+      } else if (bbSt && bbSt.status === "recording") {
+        badge.className = "badge badge-green";
+        badge.textContent =
+          activeItem.bbUnsyncedBytes > 0
+            ? `✈️ 黑匣子实时中 · ${formatBytes(activeItem.size || 0)} (待确认 +${formatBytes(activeItem.bbUnsyncedBytes)})`
+            : `✈️ 黑匣子实时中 · ${formatBytes(activeItem.size || 0)} (已同步远端)`;
+      } else if (streamStatus === "streaming") {
         badge.className = "badge badge-green";
         badge.textContent = `🟢 实时跟踪中 · ${formatBytes(streamSize || 0)}`;
       } else if (streamStatus === "connecting") {
@@ -133,56 +242,100 @@ export function createLogsView({ container, store, onJumpToSystem }) {
       } else if (streamStatus === "error") {
         badge.className = "badge badge-red";
         badge.textContent = "🔴 流已断开（已保留缓存）";
-      } else {
-        badge.className = "badge";
-        badge.textContent = "⚪ 未连接";
       }
     }
   }
 
-  async function attachStreamToItem(item, { refreshWinEvent = true } = {}) {
+  // Subscribe to Black Box real-time updates (deltas, acks, disconnects, IDB hydration)
+  if (logBlackBox) {
+    logBlackBox.subscribe((evt) => {
+      if (store.getState().activeNav !== "logs") return;
+      if (evt.type === "delta") {
+        if (evt.id === selectedId) {
+          updateViewerDomOnly();
+        }
+        // Throttle sidebar unsynced-bytes badge refresh (don't rebuild DOM while user is typing or drawer is open!)
+        if (!bbUiThrottleTimer) {
+          bbUiThrottleTimer = setTimeout(() => {
+            bbUiThrottleTimer = null;
+            const activeEl = document.activeElement;
+            const editing = Boolean(
+              activeEl && container.contains(activeEl) && /^(INPUT|TEXTAREA|SELECT)$/.test(activeEl.tagName)
+            );
+            if (store.getState().activeNav === "logs" && !showConfigDrawer && !editing) {
+              updateViewerDomOnly();
+              // Update lightweight sidebar unacked pill directly in DOM without losing focus/scroll
+              for (const ent of logBlackBox.listEntries()) {
+                const pill = container.querySelector(`[data-bb-pill="${CSS.escape(ent.id)}"]`);
+                if (pill) {
+                  if (ent.unsyncedBytes > 0) {
+                    pill.className = "logs-bb-unacked";
+                    pill.textContent = `+${formatBytes(ent.unsyncedBytes)}`;
+                  } else if (ent.cachedBytes > 0) {
+                    pill.className = "logs-bb-synced";
+                    pill.textContent = "已同步";
+                  }
+                }
+              }
+            }
+          }, 900);
+        }
+      } else if (evt.type === "ack") {
+        showToast(
+          `✅ 远端已确认保存 (${(evt.ack && evt.ack.archiveName) || ""})，前端黑匣子已安全清理 ${evt.prunedCount || 0} 份已同步缓存`,
+          2600
+        );
+        updateViewerDomOnly();
+        const activeEl = document.activeElement;
+        const editing = Boolean(activeEl && container.contains(activeEl) && /^(INPUT|TEXTAREA|SELECT)$/.test(activeEl.tagName));
+        if (!showConfigDrawer && !editing) render();
+      } else if (evt.type === "disconnected") {
+        showToast("⚠️ 沙箱日志连接已断开，前端黑匣子已完整保留全部未同步日志，可随时搜索与打包下载！", 5000);
+        render();
+      } else if (evt.type === "init" || evt.type === "hydrated" || evt.type === "cleared_all" || evt.type === "cleared_synced") {
+        render();
+      }
+    });
+  }
+
+  async function attachFallbackSingleStream(item, { refreshWinEvent = true } = {}) {
     const s = store.getState();
     if (!item || !s.agentHealth || !s.agentHealth.online) return;
     stopStream();
     deepSearchResult = null;
-    streamStatus = "connecting";
-    rawBuffer = item.kind === "win_event" ? "(正在采集 Windows 事件日志快照...)" : "(正在接入实时日志流...)";
-    streamSize = item.size || 0;
-    updateViewerDomOnly();
 
-    let targetPath = item.path;
     if (item.kind === "win_event" && refreshWinEvent) {
       try {
-        const res = await agentGet(
+        await agentGet(
           s.agentBaseUrl,
           s.agentToken,
           `/api/logs/win-event?channel=${encodeURIComponent(item.eventChannel || "System")}&count=${tailLines}`
         );
-        if (res && res.path) {
-          targetPath = res.path;
-          item.path = res.path;
-          item.exists = true;
-          item.size = res.size || item.size;
-        }
       } catch (err) {
-        streamStatus = "error";
-        rawBuffer = `采集 Windows 事件日志失败: ${err.message}`;
-        updateViewerDomOnly();
-        return;
+        showToast("刷新 Windows 事件失败: " + err.message, 3000);
       }
     }
 
-    // Always stream FULL unfiltered log lines into rawBuffer; filtering happens instantaneously in browser RAM
-    // so searching NEVER drops the SSE connection or wipes already-received logs!
+    // If multiplexed Black Box is actively recording ALL logs, no need for a duplicate SSE connection!
+    if (isBlackBoxLive() && logBlackBox && logBlackBox.getEntry(item.id)) {
+      updateViewerDomOnly();
+      return;
+    }
+
+    streamStatus = "connecting";
+    fallbackBuffer = "(正在接入实时日志流...)";
+    streamSize = item.size || 0;
+    updateViewerDomOnly();
+
     stream = subscribeFileTailStream({
       baseUrl: s.agentBaseUrl,
       token: s.agentToken,
-      path: targetPath,
+      path: item.path,
       lines: tailLines,
       q: "",
       onInit: (d) => {
         streamStatus = "streaming";
-        rawBuffer = d.text || "";
+        fallbackBuffer = d.text || "";
         streamSize = d.size || 0;
         updateViewerDomOnly();
       },
@@ -190,24 +343,20 @@ export function createLogsView({ container, store, onJumpToSystem }) {
         if (!d || !d.text) return;
         streamStatus = "streaming";
         streamSize = d.size || streamSize;
-        rawBuffer += (rawBuffer && !rawBuffer.endsWith("\n") ? "\n" : "") + d.text;
-        if (rawBuffer.length > 320000) rawBuffer = rawBuffer.slice(-260000);
+        fallbackBuffer += (fallbackBuffer && !fallbackBuffer.endsWith("\n") ? "\n" : "") + d.text;
+        if (fallbackBuffer.length > 320000) fallbackBuffer = fallbackBuffer.slice(-260000);
         updateViewerDomOnly();
       },
       onInfo: (d) => {
         if (d && d.message) {
-          rawBuffer += `\n--- ${d.message} ---\n`;
+          fallbackBuffer += `\n--- ${d.message} ---\n`;
           updateViewerDomOnly();
         }
       },
       onError: (err) => {
         streamStatus = "error";
         stream = null;
-        if (!rawBuffer || rawBuffer.startsWith("(正在")) {
-          rawBuffer = `无法跟踪该日志: ${err.message}\n路径: ${targetPath}`;
-        } else {
-          rawBuffer += `\n--- ⚠️ 实时连接已断开 (${err.message})，以上已收到的全部日志均已保留，仍可即时过滤或复制 ---\n`;
-        }
+        fallbackBuffer += `\n--- ⚠️ 实时连接已断开 (${err.message})，以上已收到的全部日志均已保留 ---\n`;
         updateViewerDomOnly();
       }
     });
@@ -221,9 +370,13 @@ export function createLogsView({ container, store, onJumpToSystem }) {
       updateViewerDomOnly();
       return;
     }
+    if (!s.agentHealth || !s.agentHealth.online) {
+      showToast("当前处于离线黑匣子模式，已在浏览器缓存中即时过滤；点「🔎 跨日志搜全部」可搜遍全部 17 份日志", 3400);
+      return;
+    }
     if (deepSearching) return;
     deepSearching = true;
-    showToast(`🔎 正在扫描 ${item.name} 末尾 4 MB 搜索 "${q}"...`, 2400);
+    showToast(`🔎 正在扫描 ${item.name} 末尾 4 MB 搜索 "${q}"...`, 2200);
     try {
       const res = await agentGet(
         s.agentBaseUrl,
@@ -238,19 +391,128 @@ export function createLogsView({ container, store, onJumpToSystem }) {
             q,
             matchedCount: res.matchedCount || cnt,
             scannedMb,
-            text: `=== 🔎 磁盘深搜 "${q}"（已扫描末尾 ${scannedMb} MB，命中 ${res.matchedCount || cnt} 行，展示末尾 ${cnt} 行；点「↩ 回到实时流」恢复）===\n\n${res.text}`
+            text: `=== 🔎 磁盘深搜 "${q}"（扫描末尾 ${scannedMb} MB，命中 ${res.matchedCount || cnt} 行，展示末尾 ${cnt} 行；点「↩ 回到实时流」恢复）===\n\n${res.text}`
           };
           updateViewerDomOnly();
           showToast(`✅ 在末尾 ${scannedMb} MB 中命中 ${res.matchedCount || cnt} 行`, 2600);
         } else {
-          showToast(`末尾 ${scannedMb} MB 未命中 "${q}"，已保留当前屏幕缓存日志`, 3400);
+          showToast(`末尾 ${scannedMb} MB 未命中 "${q}"，已保留当前缓存日志`, 3200);
         }
       }
     } catch (err) {
-      showToast(`服务端深搜失败 (${err.message})，已保留当前屏幕日志供本地过滤`, 3600);
+      showToast(`服务端深搜失败 (${err.message})，当前黑匣子缓存已完整保留`, 3400);
     } finally {
       deepSearching = false;
     }
+  }
+
+  function openGlobalSearchModal(initialQ = "") {
+    if (!logBlackBox) return;
+    const backdrop = document.createElement("div");
+    backdrop.className = "wb-modal-backdrop";
+    backdrop.innerHTML = `
+      <div class="wb-modal" style="max-width:860px;width:94vw">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">
+          <h3 style="margin:0">🔎 黑匣子跨日志全局搜索（离线可用 · 支持 <code>|</code> 多词或搜索）</h3>
+          <button type="button" class="btn btn-ghost btn-xs" id="gs-close">✕</button>
+        </div>
+        <div style="display:flex;gap:6px;margin-bottom:8px;flex-wrap:wrap">
+          <input type="text" id="gs-q" class="fs-path-input" value="${escapeHtml(initialQ || filterQ || "kill|persist")}" placeholder="例如：kill|persist|unmount|error|disconnect" spellcheck="false" />
+          <button type="button" class="btn btn-primary btn-sm" id="gs-run">🔍 搜遍全部日志</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="gs-copy">📋 复制全部命中</button>
+        </div>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:8px">
+          <button type="button" class="btn btn-ghost btn-xs" data-gs-preset="kill|persist|mount">kill|persist|mount</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-gs-preset="error|warn|fail">error|warn|fail</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-gs-preset="disconnect|shutdown|terminate|exit">disconnect|shutdown|exit</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-gs-preset="tailscale|wintun|59997">tailscale|wintun|59997</button>
+        </div>
+        <div id="gs-results" style="max-height:60vh;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:10px;background:var(--bg-subtle)"></div>
+      </div>
+    `;
+    document.body.appendChild(backdrop);
+
+    const close = () => backdrop.remove();
+    const qInput = backdrop.querySelector("#gs-q");
+    const resEl = backdrop.querySelector("#gs-results");
+    let lastReportText = "";
+
+    const runSearch = () => {
+      const q = qInput.value.trim();
+      const groups = logBlackBox.searchAll(q);
+      if (!groups.length) {
+        lastReportText = "";
+        resEl.innerHTML = `<div style="padding:18px;text-align:center;color:var(--text-muted)">在全部 ${logBlackBox.getStats().entryCount} 份黑匣子缓存日志中未命中 "${escapeHtml(q)}"</div>`;
+        return;
+      }
+      const totalHits = groups.reduce((acc, g) => acc + g.totalHits, 0);
+      lastReportText = groups
+        .map((g) => `=== [${g.category}] ${g.name} (${g.totalHits} 命中, 未同步尾段 ${g.unsyncedHits}) ===\n` + g.lines.map((l) => (l.unsynced ? "[UNSYNCED] " : "") + l.text).join("\n"))
+        .join("\n\n");
+
+      resEl.innerHTML = `
+        <div style="margin-bottom:8px;font-size:12px;color:var(--text-secondary)">
+          在 <strong>${groups.length}</strong> 份日志中共命中 <strong>${totalHits}</strong> 行（优先置顶含「断线前未同步尾段」的日志）：
+        </div>
+        ${groups
+          .map(
+            (g) => `
+          <div style="margin-bottom:10px;background:#fff;border:1px solid var(--border);border-radius:8px;overflow:hidden">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 10px;background:#f8fafc;border-bottom:1px solid var(--border)">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <strong>${escapeHtml(g.name)}</strong>
+                <span class="badge badge-blue">命中 ${g.totalHits} 行</span>
+                ${g.unsyncedHits > 0 ? `<span class="badge badge-red">⚡ 含未同步尾段 ${g.unsyncedHits} 行</span>` : ""}
+              </div>
+              <div style="display:flex;gap:4px">
+                <button type="button" class="btn btn-primary btn-xs" data-gs-jump="${escapeHtml(g.id)}">↗ 切到此日志</button>
+                <button type="button" class="btn btn-secondary btn-xs" data-gs-dl="${escapeHtml(g.id)}">⬇ 下载</button>
+              </div>
+            </div>
+            <pre class="ign-log-pre" style="border-radius:0;max-height:180px">${escapeHtml(g.lines.map((l) => (l.unsynced ? "[未同步] " : "") + l.text).join("\n"))}</pre>
+          </div>
+        `
+          )
+          .join("")}
+      `;
+      resEl.querySelectorAll("[data-gs-jump]").forEach((btn) => {
+        btn.onclick = () => {
+          selectedId = btn.getAttribute("data-gs-jump");
+          filterQ = q;
+          deepSearchResult = null;
+          close();
+          render();
+        };
+      });
+      resEl.querySelectorAll("[data-gs-dl]").forEach((btn) => {
+        btn.onclick = () => {
+          const ok = logBlackBox.downloadSingleLog(btn.getAttribute("data-gs-dl"));
+          showToast(ok ? "✅ 已开始下载本日志" : "暂无可下载内容");
+        };
+      });
+    };
+
+    backdrop.querySelector("#gs-close").onclick = close;
+    backdrop.onclick = (e) => {
+      if (e.target === backdrop) close();
+    };
+    backdrop.querySelector("#gs-run").onclick = runSearch;
+    qInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") runSearch();
+    });
+    backdrop.querySelectorAll("[data-gs-preset]").forEach((btn) => {
+      btn.onclick = () => {
+        qInput.value = btn.getAttribute("data-gs-preset");
+        runSearch();
+      };
+    });
+    backdrop.querySelector("#gs-copy").onclick = async () => {
+      if (!lastReportText) return showToast("暂无命中结果可复制");
+      const ok = await copyTextSafe(lastReportText);
+      showToast(ok ? "✅ 已复制跨日志命中结果" : "复制失败");
+    };
+
+    runSearch();
   }
 
   async function loadWatchlist({ silent = false, autoAttach = false } = {}) {
@@ -264,9 +526,15 @@ export function createLogsView({ container, store, onJumpToSystem }) {
       const res = await agentGet(s.agentBaseUrl, s.agentToken, "/api/logs/watchlist");
       if (res && res.ok) {
         watchlistData = res;
-        const sel = getSelectedItem();
-        if (autoAttach && sel && !stream) {
-          attachStreamToItem(sel);
+        // Ensure background Flight Recorder is connected if supported
+        const caps = (s.agentHealth.info && s.agentHealth.info.capabilities) || [];
+        if (logBlackBox && caps.includes("logs-blackbox") && logBlackBox.getStats().autoRecord) {
+          logBlackBox.connect(s.agentBaseUrl, s.agentToken);
+        }
+        const items = buildMergedItems(true);
+        const sel = getSelectedItem(items);
+        if (autoAttach && sel && !stream && !isBlackBoxLive()) {
+          attachFallbackSingleStream(sel);
         }
       }
     } catch (err) {
@@ -338,7 +606,7 @@ export function createLogsView({ container, store, onJumpToSystem }) {
         <div class="param-field" style="margin-bottom:8px">
           <label>日志类型</label>
           <select id="addlog-kind" class="fs-path-input">
-            <option value="file">📄 本机日志文件（支持超大日志 SSE 跟踪 + 增量归档）</option>
+            <option value="file">📄 本机日志文件（自动加入黑匣子实时录播 + 增量归档）</option>
             <option value="win_event">🪟 Windows 系统事件日志通道（wevtutil 快照）</option>
           </select>
         </div>
@@ -357,7 +625,6 @@ export function createLogsView({ container, store, onJumpToSystem }) {
             <button type="button" class="btn btn-ghost btn-xs" data-evt-preset="System">System</button>
             <button type="button" class="btn btn-ghost btn-xs" data-evt-preset="Application">Application</button>
             <button type="button" class="btn btn-ghost btn-xs" data-evt-preset="OpenSSH/Operational">OpenSSH/Operational</button>
-            <button type="button" class="btn btn-ghost btn-xs" data-evt-preset="Microsoft-Windows-Windows Defender/Operational">Defender</button>
           </div>
         </div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px">
@@ -410,9 +677,8 @@ export function createLogsView({ container, store, onJumpToSystem }) {
       if (e.target === backdrop) close();
     };
     backdrop.querySelector("#addlog-save").onclick = async () => {
-      const kind = kindSel.value;
       const payload = {
-        kind,
+        kind: kindSel.value,
         name: backdrop.querySelector("#addlog-name").value.trim(),
         path: backdrop.querySelector("#addlog-path").value.trim(),
         eventChannel: chInput.value.trim(),
@@ -426,8 +692,9 @@ export function createLogsView({ container, store, onJumpToSystem }) {
           selectedId = res.item.id;
           showToast(`✅ 已添加日志监控：${res.item.name}`);
           await loadWatchlist({ silent: true });
-          const added = getSelectedItem();
-          if (added) attachStreamToItem(added);
+          const items = buildMergedItems(true);
+          const added = getSelectedItem(items);
+          if (added) attachFallbackSingleStream(added);
         }
       } catch (err) {
         showToast("添加失败: " + err.message, 3200);
@@ -538,18 +805,20 @@ export function createLogsView({ container, store, onJumpToSystem }) {
   function render() {
     const s = store.getState();
     const online = Boolean(s.agentHealth && s.agentHealth.online);
-    const hasLogsCap = Boolean(
-      s.agentHealth && s.agentHealth.info && Array.isArray(s.agentHealth.info.capabilities) && s.agentHealth.info.capabilities.includes("logs")
-    );
+    const caps = (s.agentHealth && s.agentHealth.info && s.agentHealth.info.capabilities) || [];
+    const hasLogsCap = Boolean(online && caps.includes("logs"));
+    const bbStats = logBlackBox ? logBlackBox.getStats() : null;
+    const hasOfflineBlackBox = Boolean(bbStats && bbStats.entryCount > 0);
 
-    if (!online) {
+    // If offline AND no cached Black Box logs yet -> show connect hint
+    if (!online && !hasOfflineBlackBox) {
       stopStream();
       stopAutoRefresh();
       container.innerHTML = `
         <div class="wbd-pane-scroll">
           <div class="surface-card">
-            <h3>📜 日志监控与远端归档中心</h3>
-            <p class="hint">当前尚未连接到 WebOS 后端 (:18999)。请先在「🖥️ 系统」页面启动或接入服务端。</p>
+            <h3>📜 日志监控与黑匣子中心</h3>
+            <p class="hint">当前尚未连接到 WebOS 后端 (:18999)，且浏览器黑匣子暂无已录制的日志。连接后后台会自动实时缓存全部监控日志，断线后也可直接在此查看和打包下载。</p>
             <button type="button" class="btn btn-primary btn-sm" id="logs-goto-sys">前往「🖥️ 系统」</button>
           </div>
         </div>
@@ -559,34 +828,39 @@ export function createLogsView({ container, store, onJumpToSystem }) {
       return;
     }
 
-    if (!hasLogsCap) {
+    if (online && !hasLogsCap && !hasOfflineBlackBox) {
       container.innerHTML = `
         <div class="wbd-pane-scroll">
           <div class="surface-card">
-            <h3>📜 需要升级后端至 v5.2.0+</h3>
-            <p class="hint">当前连接的后端版本（v${escapeHtml((s.agentHealth.info && s.agentHealth.info.version) || "旧版")}）尚未包含日志监控与定时归档引擎。请点右上角「⚡ 更新服务端」或经守护端口热升级后刷新即可。</p>
+            <h3>📜 需要升级后端至 v5.4.0+</h3>
+            <p class="hint">当前连接的后端版本（v${escapeHtml((s.agentHealth.info && s.agentHealth.info.version) || "旧版")}）尚未包含日志黑匣子引擎。请点右上角「⚡ 更新服务端」热升级后刷新。</p>
           </div>
         </div>
       `;
       return;
     }
 
-    if (!watchlistData && !loading) {
-      loadWatchlist({ silent: false, autoAttach: true });
-    }
-    if (!refreshTimer) {
-      refreshTimer = setInterval(() => {
-        const activeEl = document.activeElement;
-        const editingInLogs = Boolean(
-          activeEl && container.contains(activeEl) && /^(INPUT|TEXTAREA|SELECT)$/.test(activeEl.tagName)
-        );
-        if (store.getState().activeNav === "logs" && !pushing && !showConfigDrawer && !editingInLogs) {
-          loadWatchlist({ silent: true, autoAttach: false });
-        }
-      }, 12000);
+    const offlineMode = !online || !hasLogsCap;
+    if (!offlineMode) {
+      if (!watchlistData && !loading) {
+        loadWatchlist({ silent: false, autoAttach: true });
+      }
+      if (!refreshTimer) {
+        refreshTimer = setInterval(() => {
+          const activeEl = document.activeElement;
+          const editingInLogs = Boolean(
+            activeEl && container.contains(activeEl) && /^(INPUT|TEXTAREA|SELECT)$/.test(activeEl.tagName)
+          );
+          if (store.getState().activeNav === "logs" && !pushing && !showConfigDrawer && !editingInLogs) {
+            loadWatchlist({ silent: true, autoAttach: false });
+          }
+        }, 12000);
+      }
+    } else {
+      stopAutoRefresh();
     }
 
-    const items = (watchlistData && watchlistData.items) || [];
+    const items = buildMergedItems(!offlineMode);
     const cfg = (watchlistData && watchlistData.archive) || {};
     const sched = (watchlistData && watchlistData.scheduler) || {};
     const history = (watchlistData && watchlistData.history) || [];
@@ -597,7 +871,7 @@ export function createLogsView({ container, store, onJumpToSystem }) {
 
     const enabledCount = items.filter((x) => x.enabled).length;
     const filteredItems = items.filter((it) => categoryFilter === "all" || it.category === categoryFilter);
-    const activeItem = getSelectedItem();
+    const activeItem = getSelectedItem(items);
 
     const lastPush = sched.lastPush;
     const targetSummary =
@@ -611,53 +885,93 @@ export function createLogsView({ container, store, onJumpToSystem }) {
 
     container.innerHTML = `
       <div class="logs-shell">
-        <!-- Top Archival Control Bar -->
-        <div class="logs-topbar">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0">
-            <span style="font-weight:700;font-size:14px">📜 日志中心</span>
-            <span class="badge ${sched.enabled ? "badge-green" : ""}">
-              ${
-                pushing || sched.pushing
-                  ? "⏳ 正在归档推送..."
-                  : sched.enabled
-                  ? `🟢 定时推送中 · 每 ${cfg.intervalSec || 180}s（约 ${nextInSec}s 后）`
-                  : "⚪ 定时推送未开启"
-              }
-            </span>
-            <span class="badge badge-blue" title="归档目标">${escapeHtml(targetSummary)}</span>
-            <span class="badge">${enabledCount}/${items.length} 项参与归档</span>
-            ${
-              cfg.remoteType === "ssh"
-                ? sshReady
-                  ? `<span class="badge badge-green">🔐 SSH 密钥就绪</span>`
-                  : `<button type="button" class="btn btn-secondary btn-xs" id="logs-unlock-hint" title="点击前往系统页解锁保险箱以载入 flyjp 私钥">🔒 解锁保险箱载入 SSH 密钥</button>`
-                : ""
-            }
-          </div>
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-            <button type="button" class="btn btn-primary btn-xs" id="logs-push-now" ${pushing ? "disabled" : ""}>
-              ${pushing ? "⏳ 推送中..." : "📤 立即保存并推送"}
-            </button>
-            <button type="button" class="btn ${sched.enabled ? "btn-danger" : "btn-success"} btn-xs" id="logs-toggle-sched">
-              ${sched.enabled ? "⏸ 暂停定时" : "⏰ 开启定时推送"}
-            </button>
-            <button type="button" class="btn btn-secondary btn-xs" id="logs-toggle-cfg">
-              ⚙️ ${showConfigDrawer ? "收起设置" : "推送设置 & 历史"}
-            </button>
-          </div>
-        </div>
+        ${
+          offlineMode
+            ? `
+              <!-- Offline Flight-Recorder Survival Banner -->
+              <div class="logs-offline-banner">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                  <strong>📦 离线黑匣子模式（沙箱已断开）</strong>
+                  <span>已保住 <strong>${bbStats.entryCount}</strong> 份日志（共 <strong>${formatBytes(bbStats.totalBytes)}</strong>，其中未推送远端的最后实时增量 <strong>${formatBytes(bbStats.unsyncedBytes)}</strong>）</span>
+                  ${bbStats.hostName ? `<span class="badge">${escapeHtml(bbStats.hostName)}</span>` : ""}
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                  <button type="button" class="btn btn-primary btn-xs" id="logs-bb-zip">📦 打包下载全部黑匣子 (.zip)</button>
+                  <button type="button" class="btn btn-secondary btn-xs" id="logs-bb-gsearch">🔎 跨日志全局搜 (kill|persist)</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="logs-bb-clear">🧹 清空黑匣子</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="logs-goto-sys">🖥️ 去系统页重连</button>
+                </div>
+              </div>
+            `
+            : `
+              <!-- Online Archival + Flight Recorder Control Bar -->
+              <div class="logs-topbar">
+                <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0">
+                  <span style="font-weight:700;font-size:14px">📜 日志黑匣子</span>
+                  ${
+                    bbStats
+                      ? `<span class="badge ${bbStats.status === "recording" ? "badge-green" : bbStats.status === "disconnected" ? "badge-red" : ""}" id="logs-bb-stats-pill" title="单连接 400ms 全量实时录播所有监控日志至浏览器内存与 IndexedDB；远端确认保存后自动清理已同步段">
+                           ${
+                             bbStats.status === "recording"
+                               ? `✈️ 黑匣子录播中 · ${bbStats.entryCount}份 · 待远端确认 ${formatBytes(bbStats.unsyncedBytes)} · 缓存 ${formatBytes(bbStats.totalBytes)}`
+                               : bbStats.status === "disconnected"
+                               ? `📦 已断联保底 · ${bbStats.entryCount}份 · 未同步 ${formatBytes(bbStats.unsyncedBytes)}`
+                               : `✈️ 黑匣子待机 (${bbStats.entryCount}份)`
+                           }
+                         </span>`
+                      : ""
+                  }
+                  <span class="badge ${sched.enabled ? "badge-green" : ""}">
+                    ${
+                      pushing || sched.pushing
+                        ? "⏳ 推送中..."
+                        : sched.enabled
+                        ? `🟢 远端定时 ${cfg.intervalSec || 180}s (${nextInSec}s后)`
+                        : "⚪ 远端定时未开"
+                    }
+                  </span>
+                  <span class="badge badge-blue" title="远端归档目标">${escapeHtml(targetSummary)}</span>
+                  ${
+                    cfg.remoteType === "ssh" && !sshReady
+                      ? `<button type="button" class="btn btn-secondary btn-xs" id="logs-unlock-hint">🔒 解锁保险箱载入 SSH 密钥</button>`
+                      : ""
+                  }
+                </div>
+                <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                  <button type="button" class="btn btn-secondary btn-xs" id="logs-bb-gsearch" title="一次搜索黑匣子缓存的全部 17 份日志">🔎 跨日志搜全部</button>
+                  <button type="button" class="btn btn-secondary btn-xs" id="logs-bb-zip" title="纯前端将全部已录日志（含未同步尾段）打包成 .zip 下载，断线后同样可用">📦 打包下载 (.zip)</button>
+                  <button type="button" class="btn btn-primary btn-xs" id="logs-push-now" ${pushing ? "disabled" : ""}>
+                    ${pushing ? "⏳ 推送中..." : "📤 立即推远端"}
+                  </button>
+                  <button type="button" class="btn ${sched.enabled ? "btn-danger" : "btn-success"} btn-xs" id="logs-toggle-sched">
+                    ${sched.enabled ? "⏸ 停定时" : "⏰ 开定时"}
+                  </button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="logs-toggle-cfg">
+                    ⚙️ ${showConfigDrawer ? "收起" : "设置"}
+                  </button>
+                </div>
+              </div>
+            `
+        }
 
         ${
-          lastPush && !showConfigDrawer
+          !offlineMode && lastPush && !showConfigDrawer
             ? `<div class="logs-lastpush-strip ${lastPush.ok ? "ok" : "err"}">
-                 <span>${lastPush.ok ? "✅" : "⚠️"} 最近归档 (${escapeHtml(lastPush.timeStr || "")} · ${lastPush.trigger === "scheduled" ? "定时" : "手动"}): ${escapeHtml(lastPush.message || "")}</span>
-                 ${lastPush.remoteLiveDir ? `<span style="font-family:var(--font-mono);font-size:11px;opacity:0.85">持续拼接目录: ${escapeHtml(lastPush.remoteLiveDir)}</span>` : ""}
+                 <span>${lastPush.ok ? "✅" : "⚠️"} 最近远端归档 (${escapeHtml(lastPush.timeStr || "")} · ${lastPush.trigger === "scheduled" ? "定时" : "手动"}): ${escapeHtml(lastPush.message || "")}</span>
+                 <div style="display:flex;gap:6px;align-items:center">
+                   ${
+                     bbStats
+                       ? `<label class="ign-chk" style="font-size:11.5px"><input type="checkbox" id="logs-bb-toggle-auto" ${bbStats.autoRecord ? "checked" : ""} />后台全量实时黑匣子</label>
+                          <button type="button" class="btn btn-ghost btn-xs" id="logs-bb-clear">🧹 清空前端缓存</button>`
+                       : ""
+                   }
+                 </div>
                </div>`
             : ""
         }
 
         ${
-          showConfigDrawer
+          !offlineMode && showConfigDrawer
             ? `<div class="logs-cfg-drawer">
                 <div class="logs-cfg-grid">
                   <div class="param-field">
@@ -718,12 +1032,14 @@ export function createLogsView({ container, store, onJumpToSystem }) {
                   <div style="display:flex;gap:14px;flex-wrap:wrap">
                     ${
                       cfg.remoteType === "ssh"
-                        ? `<label class="ign-chk"><input type="checkbox" id="lcfg-append" ${cfg.appendRemoteLogs !== false ? "checked" : ""} />远端自动拼接持续日志（live/&lt;分类&gt;/*.log，方便直接 tail/grep）</label>`
+                        ? `<label class="ign-chk"><input type="checkbox" id="lcfg-append" ${cfg.appendRemoteLogs !== false ? "checked" : ""} />远端自动拼接持续日志（live/&lt;分类&gt;/*.log）</label>`
                         : ""
                     }
                     <label class="ign-chk"><input type="checkbox" id="lcfg-redact" ${cfg.redactSecrets !== false ? "checked" : ""} />自动脱敏私钥/AuthKey/Token</label>
+                    ${bbStats ? `<label class="ign-chk"><input type="checkbox" id="logs-bb-toggle-auto" ${bbStats.autoRecord ? "checked" : ""} />后台全量实时黑匣子（断线自动保底，远端确认后清旧）</label>` : ""}
                   </div>
                   <div style="display:flex;gap:6px;flex-wrap:wrap">
+                    <button type="button" class="btn btn-ghost btn-xs" id="logs-bb-clear">🧹 清空前端黑匣子</button>
                     <button type="button" class="btn btn-secondary btn-xs" id="lcfg-force-full" ${pushing ? "disabled" : ""}>📦 立即全量尾部快照推送</button>
                     <button type="button" class="btn btn-primary btn-xs" id="lcfg-save">💾 保存推送配置</button>
                   </div>
@@ -750,7 +1066,7 @@ export function createLogsView({ container, store, onJumpToSystem }) {
                           }
                         </div>
                         <div>
-                          <div style="font-weight:600;font-size:12px;margin-bottom:4px">💾 本机快照包（可下载）</div>
+                          <div style="font-weight:600;font-size:12px;margin-bottom:4px">💾 服务端快照包（在线可下载）</div>
                           <div style="display:flex;flex-wrap:wrap;gap:5px">
                             ${
                               localArcs.length
@@ -761,7 +1077,7 @@ export function createLogsView({ container, store, onJumpToSystem }) {
                                       return `<a class="btn btn-ghost btn-xs" href="${escapeHtml(dlUrl)}" target="_blank" title="${escapeHtml(a.path)}">⬇ ${escapeHtml(a.name)} (${formatBytes(a.size)})</a>`;
                                     })
                                     .join("")
-                                : `<span style="font-size:11.5px;color:var(--text-muted)">暂无本机归档包</span>`
+                                : `<span style="font-size:11.5px;color:var(--text-muted)">暂无服务端归档包</span>`
                             }
                           </div>
                         </div>
@@ -772,7 +1088,7 @@ export function createLogsView({ container, store, onJumpToSystem }) {
             : ""
         }
 
-        <!-- Master-Detail Split: Watchlist + Live SSE Stream Viewer -->
+        <!-- Master-Detail Split: Watchlist + Live/Offline Black Box Viewer -->
         <div class="logs-split">
           <div class="logs-sidebar">
             <div class="logs-cat-bar">
@@ -783,38 +1099,51 @@ export function createLogsView({ container, store, onJumpToSystem }) {
                 })
                 .join("")}
             </div>
-            <div style="display:flex;gap:5px;padding:6px 8px;border-bottom:1px solid var(--border);background:var(--bg-subtle)">
-              <button type="button" class="btn btn-primary btn-xs" id="logs-add-btn" style="flex:1">➕ 添加日志</button>
-              <button type="button" class="btn btn-secondary btn-xs" id="logs-disc-btn" style="flex:1">🔍 扫描发现</button>
-              <button type="button" class="btn btn-ghost btn-xs" id="logs-reload-btn" title="刷新状态">🔄</button>
-            </div>
+            ${
+              !offlineMode
+                ? `<div style="display:flex;gap:5px;padding:6px 8px;border-bottom:1px solid var(--border);background:var(--bg-subtle)">
+                     <button type="button" class="btn btn-primary btn-xs" id="logs-add-btn" style="flex:1">➕ 添加日志</button>
+                     <button type="button" class="btn btn-secondary btn-xs" id="logs-disc-btn" style="flex:1">🔍 扫描发现</button>
+                     <button type="button" class="btn btn-ghost btn-xs" id="logs-reload-btn" title="刷新状态 (${enabledCount}/${items.length}参与归档)">🔄</button>
+                   </div>`
+                : `<div style="padding:6px 10px;font-size:11.5px;color:#92400e;background:#fffbeb;border-bottom:1px solid #fde68a">
+                     📦 离线缓存共 ${items.length} 份日志，点击任意项查看或下载
+                   </div>`
+            }
             <div class="logs-list-scroll">
               ${
                 filteredItems.length
                   ? filteredItems
                       .map((it) => {
                         const isSel = activeItem && activeItem.id === it.id;
-                        const dot = it.kind === "win_event" ? "🪟" : !it.exists ? "🔴" : it.active ? "🟢" : "⚪";
+                        const dot = offlineMode ? "📦" : it.kind === "win_event" ? "🪟" : !it.exists ? "🔴" : it.active ? "🟢" : "⚪";
+                        const bbBadge =
+                          it.bbUnsyncedBytes > 0
+                            ? `<span class="logs-bb-unacked" data-bb-pill="${escapeHtml(it.id)}" title="前端已捕获但尚未确认落盘至远端服务器的新增字节">+${formatBytes(it.bbUnsyncedBytes)}</span>`
+                            : it.bbCachedBytes > 0
+                            ? `<span class="logs-bb-synced" data-bb-pill="${escapeHtml(it.id)}" title="已同步至远端并保留最近上下文">已同步</span>`
+                            : `<span data-bb-pill="${escapeHtml(it.id)}"></span>`;
                         return `
                           <div class="logs-item ${isSel ? "active" : ""}" data-select-log="${escapeHtml(it.id)}">
-                            <input type="checkbox" data-toggle-log="${escapeHtml(it.id)}" ${it.enabled ? "checked" : ""} title="勾选参与定时归档推送" />
+                            ${!offlineMode ? `<input type="checkbox" data-toggle-log="${escapeHtml(it.id)}" ${it.enabled ? "checked" : ""} title="勾选参与远端定时推送" />` : ""}
                             <div class="logs-item-body">
                               <div class="logs-item-title">
                                 <span>${dot}</span>
                                 <span class="logs-item-name" title="${escapeHtml(it.path)}">${escapeHtml(it.name)}</span>
+                                ${bbBadge}
                               </div>
                               <div class="logs-item-meta">
                                 <span class="logs-cat-tag">${escapeHtml(CAT_LABELS[it.category] || it.category)}</span>
-                                <span>${it.exists ? formatBytes(it.size) : it.kind === "win_event" ? "事件通道" : "未找到"}</span>
+                                <span>${offlineMode ? `缓存 ${formatBytes(it.bbCachedBytes || 0)}` : it.exists ? formatBytes(it.size) : it.kind === "win_event" ? "事件通道" : "未找到"}</span>
                                 <span>· ${formatAge(it.ageSec)}</span>
                               </div>
                             </div>
-                            <button type="button" class="btn btn-ghost btn-xs logs-del-btn" data-del-log="${escapeHtml(it.id)}" title="移除此监控项">✕</button>
+                            ${!offlineMode ? `<button type="button" class="btn btn-ghost btn-xs logs-del-btn" data-del-log="${escapeHtml(it.id)}" title="移除此监控项">✕</button>` : ""}
                           </div>
                         `;
                       })
                       .join("")
-                  : `<div style="padding:20px;text-align:center;color:var(--text-muted);font-size:12.5px">该分类下暂无监控日志，点上方「➕ 添加日志」或「🔍 扫描发现」</div>`
+                  : `<div style="padding:20px;text-align:center;color:var(--text-muted);font-size:12.5px">该分类下暂无监控日志</div>`
               }
             </div>
           </div>
@@ -827,16 +1156,8 @@ export function createLogsView({ container, store, onJumpToSystem }) {
                     <div style="min-width:0;flex:1">
                       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
                         <strong style="font-size:13.5px">${escapeHtml(activeItem.name)}</strong>
-                        <span class="badge ${streamStatus === "streaming" ? "badge-green" : streamStatus === "error" ? "badge-red" : "badge-blue"}" id="logs-stream-badge">
-                          ${
-                            streamStatus === "streaming"
-                              ? `🟢 实时跟踪中 · ${formatBytes(streamSize || activeItem.size || 0)}`
-                              : streamStatus === "connecting"
-                              ? "⏳ 接入中..."
-                              : streamStatus === "error"
-                              ? "🔴 流已断开（已保留缓存）"
-                              : "⚪ 就绪"
-                          }
+                        <span class="badge ${offlineMode ? "badge-red" : "badge-green"}" id="logs-stream-badge">
+                          ${offlineMode ? `📦 离线黑匣子 · ${formatBytes(activeItem.bbCachedBytes || 0)}` : "✈️ 黑匣子实时中"}
                         </span>
                         <span class="badge" id="logs-match-badge" style="display:none"></span>
                       </div>
@@ -844,25 +1165,23 @@ export function createLogsView({ container, store, onJumpToSystem }) {
                     </div>
                     <div style="display:flex;gap:5px;flex-wrap:wrap">
                       <button type="button" class="btn btn-secondary btn-xs" id="lv-pause">${paused ? "▶ 恢复滚动" : "⏸ 暂停滚动"}</button>
-                      <button type="button" class="btn btn-secondary btn-xs" id="lv-refresh" title="${activeItem.kind === "win_event" ? "重新采集最新 Windows 事件" : "重新连接日志流"}">🔄 刷新</button>
+                      ${!offlineMode ? `<button type="button" class="btn btn-secondary btn-xs" id="lv-refresh" title="刷新当前日志 / 重新采集 Windows 事件">🔄 刷新</button>` : ""}
                       <button type="button" class="btn btn-secondary btn-xs" id="lv-copy">📋 复制</button>
-                      <button type="button" class="btn btn-ghost btn-xs" id="lv-clear">🧹 清屏</button>
-                      <button type="button" class="btn btn-primary btn-xs" id="lv-push-one" ${pushing ? "disabled" : ""} title="单独快照并推送当前这份日志">📤 仅推此项</button>
+                      <button type="button" class="btn btn-success btn-xs" id="lv-download" title="纯前端下载当前日志 .log（断线同样可用）">⬇ 下载 .log</button>
+                      ${!offlineMode ? `<button type="button" class="btn btn-primary btn-xs" id="lv-push-one" ${pushing ? "disabled" : ""} title="单独快照并推送当前这份日志到远端">📤 仅推此项</button>` : ""}
                     </div>
                   </div>
                   <div class="logs-filter-bar">
-                    <input type="text" id="lv-q" class="fs-path-input" value="${escapeHtml(filterQ)}" placeholder="输入关键词即时过滤当前日志（不断流、不清空）；按回车或点「深搜」扫描磁盘末尾 4 MB..." spellcheck="false" />
-                    <button type="button" class="btn btn-ghost btn-xs" id="lv-clear-q" style="display:${filterQ.trim() || deepSearchResult !== null ? "inline-flex" : "none"}" title="清除关键词恢复完整实时缓存">✕ 清除</button>
+                    <input type="text" id="lv-q" class="fs-path-input" value="${escapeHtml(filterQ)}" placeholder="即时过滤（不断流不清空，支持 | 或搜索如 kill|persist）；回车${offlineMode ? "全局搜索" : "深搜磁盘 4MB"}..." spellcheck="false" />
+                    <button type="button" class="btn btn-ghost btn-xs" id="lv-clear-q" style="display:${filterQ.trim() || deepSearchResult !== null ? "inline-flex" : "none"}">✕ 清除</button>
                     <button type="button" class="btn btn-secondary btn-xs" id="lv-back-live" style="display:${deepSearchResult !== null ? "inline-flex" : "none"}">↩ 回到实时流</button>
-                    <select id="lv-lines" class="fs-path-input" style="width:96px;flex:none">
-                      <option value="120" ${tailLines === 120 ? "selected" : ""}>末尾 120 行</option>
-                      <option value="180" ${tailLines === 180 ? "selected" : ""}>末尾 180 行</option>
-                      <option value="400" ${tailLines === 400 ? "selected" : ""}>末尾 400 行</option>
-                      <option value="800" ${tailLines === 800 ? "selected" : ""}>末尾 800 行</option>
-                    </select>
-                    <button type="button" class="btn btn-primary btn-xs" id="lv-deep-search" title="向服务端扫描文件末尾 4 MB 历史内容">🔎 深搜 4MB</button>
+                    ${
+                      !offlineMode
+                        ? `<button type="button" class="btn btn-primary btn-xs" id="lv-deep-search" title="向服务端扫描文件末尾 4 MB 历史内容">🔎 深搜 4MB</button>`
+                        : `<button type="button" class="btn btn-primary btn-xs" id="lv-gsearch-inline">🔎 搜遍全部 ${items.length} 份</button>`
+                    }
                   </div>
-                  <pre id="logs-viewer-pre" class="logs-viewer-pre">${escapeHtml(computeDisplayedText().text)}</pre>
+                  <pre id="logs-viewer-pre" class="logs-viewer-pre">${escapeHtml(computeDisplayedText(activeItem, !offlineMode).text)}</pre>
                 `
                 : `<div style="padding:36px;text-align:center;color:var(--text-muted)">请从左侧选择或添加一个日志文件</div>`
             }
@@ -871,9 +1190,45 @@ export function createLogsView({ container, store, onJumpToSystem }) {
       </div>
     `;
 
-    // Bind Top Bar events
+    // Bind Black Box & Top Bar events
+    const goSysBtn = container.querySelector("#logs-goto-sys");
+    if (goSysBtn) goSysBtn.onclick = () => onJumpToSystem && onJumpToSystem();
     const unlockBtn = container.querySelector("#logs-unlock-hint");
     if (unlockBtn) unlockBtn.onclick = () => onJumpToSystem && onJumpToSystem();
+
+    const bbZipBtn = container.querySelector("#logs-bb-zip");
+    if (bbZipBtn && logBlackBox) {
+      bbZipBtn.onclick = () => {
+        const ok = logBlackBox.downloadAllAsZip();
+        showToast(ok ? "📦 已打包下载全部黑匣子日志 (.zip，含未同步尾段)" : "黑匣子暂无可下载日志");
+      };
+    }
+    const bbGsearchBtn = container.querySelector("#logs-bb-gsearch");
+    if (bbGsearchBtn) bbGsearchBtn.onclick = () => openGlobalSearchModal();
+
+    const bbClearBtn = container.querySelector("#logs-bb-clear");
+    if (bbClearBtn && logBlackBox) {
+      bbClearBtn.onclick = async () => {
+        if (!confirm("确认清空浏览器前端黑匣子缓存（含 IndexedDB）？\n建议先点「📦 打包下载 (.zip)」备份。")) return;
+        await logBlackBox.clearAll();
+        fallbackBuffer = "";
+        deepSearchResult = null;
+        showToast("🧹 已清空前端黑匣子缓存");
+        render();
+      };
+    }
+
+    const bbAutoChk = container.querySelector("#logs-bb-toggle-auto");
+    if (bbAutoChk && logBlackBox) {
+      bbAutoChk.onchange = () => {
+        logBlackBox.setAutoRecord(bbAutoChk.checked);
+        if (bbAutoChk.checked && !offlineMode) {
+          logBlackBox.connect(s.agentBaseUrl, s.agentToken, { force: true });
+        }
+        showToast(bbAutoChk.checked ? "✈️ 已开启后台全量实时黑匣子" : "⏸ 已暂停后台黑匣子录播");
+        render();
+      };
+    }
 
     const pushNowBtn = container.querySelector("#logs-push-now");
     if (pushNowBtn) pushNowBtn.onclick = () => triggerPush({ forceFullTail: false });
@@ -883,7 +1238,7 @@ export function createLogsView({ container, store, onJumpToSystem }) {
       toggleSchedBtn.onclick = () =>
         saveArchiveConfig(
           { enabled: !sched.enabled },
-          !sched.enabled ? `⏰ 已开启定时归档推送（每 ${cfg.intervalSec || 180}s）` : "⏸ 已暂停定时归档推送"
+          !sched.enabled ? `⏰ 已开启远端定时归档（每 ${cfg.intervalSec || 180}s）` : "⏸ 已暂停远端定时归档"
         );
     }
 
@@ -896,7 +1251,7 @@ export function createLogsView({ container, store, onJumpToSystem }) {
     }
 
     // Bind Config Drawer events
-    if (showConfigDrawer) {
+    if (!offlineMode && showConfigDrawer) {
       container.querySelectorAll("[data-iv-preset]").forEach((btn) => {
         btn.onclick = () => {
           const ivEl = container.querySelector("#lcfg-interval");
@@ -932,13 +1287,11 @@ export function createLogsView({ container, store, onJumpToSystem }) {
           if (appendEl) patch.appendRemoteLogs = appendEl.checked;
           if (httpUrlEl) patch.httpUrl = httpUrlEl.value.trim();
           if (httpHdrEl) patch.httpHeader = httpHdrEl.value.trim();
-          saveArchiveConfig(patch, "✅ 日志归档推送配置已保存");
+          saveArchiveConfig(patch, "✅ 远端归档策略已保存");
         };
       }
       const forceFullBtn = container.querySelector("#lcfg-force-full");
-      if (forceFullBtn) {
-        forceFullBtn.onclick = () => triggerPush({ forceFullTail: true });
-      }
+      if (forceFullBtn) forceFullBtn.onclick = () => triggerPush({ forceFullTail: true });
     }
 
     // Bind Sidebar events
@@ -979,7 +1332,7 @@ export function createLogsView({ container, store, onJumpToSystem }) {
           if (selectedId === id) {
             stopStream();
             selectedId = "";
-            rawBuffer = "";
+            fallbackBuffer = "";
             deepSearchResult = null;
           }
           await loadWatchlist({ silent: true, autoAttach: true });
@@ -992,11 +1345,14 @@ export function createLogsView({ container, store, onJumpToSystem }) {
     container.querySelectorAll("[data-select-log]").forEach((row) => {
       row.onclick = () => {
         const id = row.getAttribute("data-select-log");
-        if (id === selectedId && stream) return;
+        if (id === selectedId) return;
         selectedId = id;
+        deepSearchResult = null;
         const nextItem = items.find((x) => x.id === id);
         render();
-        if (nextItem) attachStreamToItem(nextItem);
+        if (!offlineMode && nextItem) {
+          attachFallbackSingleStream(nextItem, { refreshWinEvent: nextItem.kind === "win_event" });
+        }
       };
     });
 
@@ -1014,23 +1370,29 @@ export function createLogsView({ container, store, onJumpToSystem }) {
         };
       }
       const refBtn = container.querySelector("#lv-refresh");
-      if (refBtn) refBtn.onclick = () => attachStreamToItem(activeItem, { refreshWinEvent: true });
+      if (refBtn) refBtn.onclick = () => attachFallbackSingleStream(activeItem, { refreshWinEvent: true });
 
       const copyBtn = container.querySelector("#lv-copy");
       if (copyBtn) {
         copyBtn.onclick = async () => {
-          const txt = computeDisplayedText().text;
+          const txt = computeDisplayedText(activeItem, !offlineMode).text;
           if (!txt || !txt.trim()) return showToast("暂无日志可复制");
           const ok = await copyTextSafe(txt);
           showToast(ok ? `✅ 已复制日志（${txt.trim().split(/\r?\n/).length} 行）` : "复制失败");
         };
       }
-      const clearBtn = container.querySelector("#lv-clear");
-      if (clearBtn) {
-        clearBtn.onclick = () => {
-          rawBuffer = "";
-          deepSearchResult = null;
-          updateViewerDomOnly();
+      const dlBtn = container.querySelector("#lv-download");
+      if (dlBtn) {
+        dlBtn.onclick = () => {
+          if (logBlackBox && logBlackBox.getEntry(activeItem.id)) {
+            const ok = logBlackBox.downloadSingleLog(activeItem.id);
+            showToast(ok ? `⬇ 已下载 ${activeItem.name}` : "当前日志缓存为空");
+          } else {
+            const txt = computeDisplayedText(activeItem, !offlineMode).text;
+            if (!txt.trim()) return showToast("暂无日志可下载");
+            downloadTextBlob(txt, `${activeItem.id || "log"}.log`);
+            showToast(`⬇ 已下载 ${activeItem.name}`);
+          }
         };
       }
       const pushOneBtn = container.querySelector("#lv-push-one");
@@ -1041,11 +1403,10 @@ export function createLogsView({ container, store, onJumpToSystem }) {
       const qInput = container.querySelector("#lv-q");
       const clearQBtn = container.querySelector("#lv-clear-q");
       const backLiveBtn = container.querySelector("#lv-back-live");
-      const linesSel = container.querySelector("#lv-lines");
       const deepBtn = container.querySelector("#lv-deep-search");
+      const gsearchInline = container.querySelector("#lv-gsearch-inline");
 
       if (qInput) {
-        // Instant zero-wipe local filtering as you type!
         qInput.addEventListener("input", () => {
           filterQ = qInput.value;
           deepSearchResult = null;
@@ -1054,7 +1415,8 @@ export function createLogsView({ container, store, onJumpToSystem }) {
         qInput.addEventListener("keydown", (e) => {
           if (e.key === "Enter") {
             filterQ = qInput.value;
-            runDeepFileSearch(activeItem);
+            if (offlineMode) openGlobalSearchModal(filterQ);
+            else runDeepFileSearch(activeItem);
           }
         });
       }
@@ -1073,12 +1435,7 @@ export function createLogsView({ container, store, onJumpToSystem }) {
         };
       }
       if (deepBtn) deepBtn.onclick = () => runDeepFileSearch(activeItem);
-      if (linesSel) {
-        linesSel.onchange = () => {
-          tailLines = Number(linesSel.value || 180);
-          attachStreamToItem(activeItem, { refreshWinEvent: activeItem.kind === "win_event" });
-        };
-      }
+      if (gsearchInline) gsearchInline.onclick = () => openGlobalSearchModal(filterQ);
     }
   }
 
@@ -1098,17 +1455,16 @@ export function createLogsView({ container, store, onJumpToSystem }) {
         if (res && res.ok) selectedId = res.item.id;
       } catch (_) {}
       await loadWatchlist({ silent: true, autoAttach: false });
-      const items = (watchlistData && watchlistData.items) || [];
+      const items = buildMergedItems(true);
       const found = items.find((x) => String(x.path || "").toLowerCase() === String(filePath || "").toLowerCase());
       if (found) {
         selectedId = found.id;
         render();
-        attachStreamToItem(found);
+        attachFallbackSingleStream(found);
       }
     },
     resetLoaded() {
       watchlistData = null;
-      selectedId = "";
       stopStream();
       stopAutoRefresh();
     }

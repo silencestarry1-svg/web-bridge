@@ -31,7 +31,8 @@ export const DEFAULT_DEPLOY_PROFILE = {
   tsAcceptRoutes: false,
   sshPubKeys:
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFdxBu5vEIuiuMXD4f7IbFbT2ADGfayvqOc+K1iVDzfv win11-yx4cvs9he\\administrator@TOC-2022-TEST1\n" +
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKd370g2q1qL9XIw7UWrNcpiqlloi1zlw5H1y5Yfsbyt sky@DESKTOP-0A0V7FI",
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKd370g2q1qL9XIw7UWrNcpiqlloi1zlw5H1y5Yfsbyt sky@DESKTOP-0A0V7FI\n" +
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAzO/FIC666qVFvs8Fit7YGfQ9u0xLiRDpU2pBl/QFzF sky@DESKTOP-HM4H8AG",
   sshConfig:
     "Host flyjp\n" +
     "    HostName 20.89.120.152\n" +

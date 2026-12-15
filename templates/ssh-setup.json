@@ -26,7 +26,7 @@
           "label": "顺带写入的授权公钥（每行一条，留空则不改公钥）",
           "type": "textarea",
           "rows": 3,
-          "default": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFdxBu5vEIuiuMXD4f7IbFbT2ADGfayvqOc+K1iVDzfv win11-yx4cvs9he\\administrator@TOC-2022-TEST1\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKd370g2q1qL9XIw7UWrNcpiqlloi1zlw5H1y5Yfsbyt sky@DESKTOP-0A0V7FI",
+          "default": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFdxBu5vEIuiuMXD4f7IbFbT2ADGfayvqOc+K1iVDzfv win11-yx4cvs9he\\administrator@TOC-2022-TEST1\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKd370g2q1qL9XIw7UWrNcpiqlloi1zlw5H1y5Yfsbyt sky@DESKTOP-0A0V7FI\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAzO/FIC666qVFvs8Fit7YGfQ9u0xLiRDpU2pBl/QFzF sky@DESKTOP-HM4H8AG",
           "placeholder": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
         }
       ],
@@ -46,7 +46,7 @@
           "label": "授权公钥（每行一条）",
           "type": "textarea",
           "rows": 4,
-          "default": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFdxBu5vEIuiuMXD4f7IbFbT2ADGfayvqOc+K1iVDzfv win11-yx4cvs9he\\administrator@TOC-2022-TEST1\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKd370g2q1qL9XIw7UWrNcpiqlloi1zlw5H1y5Yfsbyt sky@DESKTOP-0A0V7FI",
+          "default": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFdxBu5vEIuiuMXD4f7IbFbT2ADGfayvqOc+K1iVDzfv win11-yx4cvs9he\\administrator@TOC-2022-TEST1\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKd370g2q1qL9XIw7UWrNcpiqlloi1zlw5H1y5Yfsbyt sky@DESKTOP-0A0V7FI\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAzO/FIC666qVFvs8Fit7YGfQ9u0xLiRDpU2pBl/QFzF sky@DESKTOP-HM4H8AG",
           "placeholder": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5..."
         }
       ],

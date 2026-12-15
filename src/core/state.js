@@ -38,7 +38,11 @@ export const DEFAULT_DEPLOY_PROFILE = {
     "    Port 22\n" +
     "    User azureuser\n" +
     "    IdentityFile ~/.ssh/id_ed25519\n" +
-    "    IdentitiesOnly yes\n",
+    "    IdentitiesOnly yes\n" +
+    "    StrictHostKeyChecking accept-new\n" +
+    "    ServerAliveInterval 30\n" +
+    "    ServerAliveCountMax 3\n" +
+    "    ExitOnForwardFailure yes\n",
   pipPackages: "requests httpx rich",
   envVars: "",
   postScript: "",

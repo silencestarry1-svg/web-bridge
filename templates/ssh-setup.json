@@ -75,7 +75,7 @@
           "label": ".ssh/config 内容（仅写入时生效）",
           "type": "textarea",
           "rows": 7,
-          "default": "Host flyjp\n    HostName 20.89.120.152\n    Port 22\n    User azureuser\n    IdentityFile ~/.ssh/id_ed25519\n    IdentitiesOnly yes\n",
+          "default": "Host flyjp\n    HostName 20.89.120.152\n    Port 22\n    User azureuser\n    IdentityFile ~/.ssh/id_ed25519\n    IdentitiesOnly yes\n    StrictHostKeyChecking accept-new\n    ServerAliveInterval 30\n    ServerAliveCountMax 3\n    ExitOnForwardFailure yes\n",
           "placeholder": "Host name\n    HostName 1.2.3.4\n    User user\n    IdentityFile ~/.ssh/id_ed25519"
         }
       ],
@@ -100,7 +100,7 @@
           ]
         }
       ],
-      "command": "$op={{ps:op}};$h=Get-SandboxUserHome;$env:PATH=\"$(Join-Path $h 'scoop\\shims');$env:SystemRoot\\System32\\OpenSSH;$env:PATH\";if($op -eq 'keygen'){$d=Join-Path $h '.ssh';New-Item -ItemType Directory -Force -Path $d|Out-Null;$k=Join-Path $d 'id_ed25519';if(-not(Test-Path -LiteralPath $k)){$kg=(Get-Command ssh-keygen.exe -EA Stop).Source;$p=Start-Process -FilePath $kg -ArgumentList \"-t ed25519 -N `\"`\" -f `\"$k`\" -q\" -NoNewWindow -Wait -PassThru;if($p.ExitCode -ne 0){throw ('ssh-keygen failed exit='+$p.ExitCode)}};Get-Content -LiteralPath \"$k.pub\" -Raw}else{'User: '+(& whoami);try{$ts=Get-TailscaleExe;$tip=(& $ts ip -4 2>$null|Out-String).Trim();if($tip -match '^100\\.'){'SSH via Tailscale: ssh '+$env:USERNAME+'@'+$tip}}catch{};$s=Get-Service sshd -EA SilentlyContinue;if($s){$s|Select-Object Name,Status,StartType|Format-Table -AutoSize|Out-String}else{'sshd not registered'};Get-NetTCPConnection -LocalPort 22 -State Listen -EA SilentlyContinue|Select-Object LocalAddress,LocalPort,OwningProcess|Format-Table -AutoSize|Out-String;Get-Command ssh,ssh-keygen,sshd -EA SilentlyContinue|Select-Object Name,Source|Format-Table -AutoSize|Out-String}"
+      "command": "$op={{ps:op}};$h=Get-SandboxUserHome;$env:PATH=\"$(Join-Path $h 'Tools\\openssh\\OpenSSH-Win64');$(Join-Path $h 'scoop\\shims');$env:SystemRoot\\System32\\OpenSSH;$env:PATH\";if($op -eq 'keygen'){$d=Join-Path $h '.ssh';New-Item -ItemType Directory -Force -Path $d|Out-Null;$k=Join-Path $d 'id_ed25519';if(-not(Test-Path -LiteralPath $k)){$kg=(Get-Command ssh-keygen.exe -EA Stop).Source;$p=Start-Process -FilePath $kg -ArgumentList \"-t ed25519 -N `\"`\" -f `\"$k`\" -q\" -NoNewWindow -Wait -PassThru;if($p.ExitCode -ne 0){throw ('ssh-keygen failed exit='+$p.ExitCode)}};Get-Content -LiteralPath \"$k.pub\" -Raw}else{'User: '+(& whoami);try{$ts=Get-TailscaleExe;$tip=(& $ts ip -4 2>$null|Out-String).Trim();if($tip -match '^100\\.'){'SSH via Tailscale: ssh '+$env:USERNAME+'@'+$tip}}catch{};$s=Get-Service sshd -EA SilentlyContinue;if($s){$s|Select-Object Name,Status,StartType|Format-Table -AutoSize|Out-String}else{'sshd not registered'};Get-NetTCPConnection -LocalPort 22 -State Listen -EA SilentlyContinue|Select-Object LocalAddress,LocalPort,OwningProcess|Format-Table -AutoSize|Out-String;Get-Command ssh,ssh-keygen,sshd -EA SilentlyContinue|Select-Object Name,Source|Format-Table -AutoSize|Out-String}"
     }
   ]
 }

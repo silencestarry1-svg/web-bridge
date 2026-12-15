@@ -1683,18 +1683,23 @@ function bindEvents() {
         if (!vr.ok) throw new Error("未找到 config/vault.enc.json");
         const vObj = await vr.json();
         const plain = await mod.decryptVaultPayload(vObj, pass);
-        mod.cacheSessionPassphrase(pass);
+        mod.setSessionVaultPass(pass);
+        const dpCopy = { ...(plain.deployProfile || {}) };
+        if (dpCopy.sshClientPrivateKey) {
+          mod.setSessionSshClientKey(dpCopy.sshClientPrivateKey, dpCopy.sshClientPublicKey || "");
+          delete dpCopy.sshClientPrivateKey;
+        }
         const curSaved = (() => { try { return JSON.parse(localStorage.getItem("web_bridge_v3_state") || "{}"); } catch (_) { return {}; } })();
         const merged = {
           ...curSaved,
-          deployProfile: { ...(curSaved.deployProfile || {}), ...(plain.deployProfile || {}) },
+          deployProfile: { ...(curSaved.deployProfile || {}), ...dpCopy },
           selectedSoftwareIds: Array.isArray(plain.selectedSoftwareIds) ? plain.selectedSoftwareIds : curSaved.selectedSoftwareIds,
           ignitionConfig: { ...(curSaved.ignitionConfig || {}), ...(plain.ignitionConfig || {}) }
         };
         localStorage.setItem("web_bridge_v3_state", JSON.stringify(merged));
         vaultStatus = {
           unlocked: true,
-          summary: `✅ 解锁成功！已写入本机配置（含 ${plain.deployProfile && plain.deployProfile.tsAuthKey ? "Tailscale AuthKey + " : ""}SSH 公钥与装机蓝图），接入后端后自动生效。`,
+          summary: `✅ 解锁成功！已写入本机配置（含 ${dpCopy.tsAuthKey ? "Tailscale AuthKey + " : ""}${plain.deployProfile && plain.deployProfile.sshClientPrivateKey ? "反向隧道专用私钥(仅内存) + " : ""}SSH 公钥与装机蓝图），接入后端后自动生效。`,
           error: ""
         };
         toast("🔓 密文保险箱已解锁");

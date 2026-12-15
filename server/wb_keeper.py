@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-KEEPER_VERSION = "5.0.2"
+KEEPER_VERSION = "5.0.3"
 STARTED_AT = time.time()
 
 AUTH_TOKEN = ""

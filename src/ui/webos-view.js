@@ -22,6 +22,7 @@ import {
   getSessionVaultPass,
   setSessionVaultPass,
   clearSessionVaultPass,
+  getSessionSshClientKey,
   syncVaultDirectlyToGithubApi
 } from "../core/vault.js";
 
@@ -97,6 +98,8 @@ export function createWebOsView({
   let ignLogText = "";
   let ignStream = null;
   let deployPort = 18999;
+  let sshTunnel = null;
+  let tunnelBusy = false;
 
   function closeIgnitionStream() {
     if (ignStream) {
@@ -169,14 +172,16 @@ export function createWebOsView({
       render();
     }
     try {
-      const [mRes, iRes, jRes, sRes, pRes] = await Promise.all([
+      const [mRes, iRes, jRes, sRes, pRes, tRes] = await Promise.all([
         agentGet(s.agentBaseUrl, s.agentToken, "/api/system/metrics").catch(() => null),
         fetchIgnitionStatus(s.agentBaseUrl, s.agentToken).catch(() => null),
         agentGet(s.agentBaseUrl, s.agentToken, "/api/jobs").catch(() => ({ jobs: [] })),
         agentGet(s.agentBaseUrl, s.agentToken, "/api/services").catch(() => ({ services: [] })),
-        agentGet(s.agentBaseUrl, s.agentToken, "/api/plugins").catch(() => ({ plugins: [] }))
+        agentGet(s.agentBaseUrl, s.agentToken, "/api/plugins").catch(() => ({ plugins: [] })),
+        agentGet(s.agentBaseUrl, s.agentToken, "/api/ssh/reverse-tunnel").catch(() => null)
       ]);
       metrics = mRes;
+      sshTunnel = tRes && tRes.ok ? tRes : sshTunnel;
       if (iRes && iRes.ok) {
         ignition = iRes;
         if (iRes.logTail) ignLogText = iRes.logTail;
@@ -205,7 +210,11 @@ export function createWebOsView({
       return;
     }
     try {
-      const payload = buildIgnitionPayload(s, { force });
+      const sessKey = getSessionSshClientKey();
+      const extraDp = sessKey.privateKey
+        ? { sshClientPrivateKey: sessKey.privateKey, sshClientPublicKey: sessKey.publicKey }
+        : {};
+      const payload = buildIgnitionPayload(s, { force, deployProfile: extraDp });
       const res = await startIgnition(s.agentBaseUrl, s.agentToken, payload);
       if (res && res.state) {
         ignition = res.state;
@@ -548,6 +557,7 @@ export function createWebOsView({
           <label class="ign-chk"><input type="checkbox" data-ic="enableKernel" ${ic.enableKernel ? "checked" : ""} /> Stage 1 · 内核 & wb CLI & 防火墙</label>
           <label class="ign-chk"><input type="checkbox" data-ic="enableTailscale" ${ic.enableTailscale ? "checked" : ""} /> Stage 2A · Tailscale 自动安装与组网</label>
           <label class="ign-chk"><input type="checkbox" data-ic="enableSshd" ${ic.enableSshd ? "checked" : ""} /> Stage 2B · SSHD + 双写公钥 + config</label>
+          <label class="ign-chk"><input type="checkbox" data-ic="enableReverseTunnel" ${ic.enableReverseTunnel ? "checked" : ""} /> 可选 · 点火后自动建立 SSH 反向隧道 (flyjp · 连上即删私钥)</label>
           <label class="ign-chk"><input type="checkbox" data-ic="enableSoftware" ${ic.enableSoftware ? "checked" : ""} /> Stage 2C · 常用软件并发装机</label>
           <label class="ign-chk"><input type="checkbox" data-ic="enableWebos" ${ic.enableWebos ? "checked" : ""} /> Stage 3 · 插件热加载 & 沙箱体检</label>
           <label class="ign-chk"><input type="checkbox" data-ic="exposeTailscaleServe" ${ic.exposeTailscaleServe ? "checked" : ""} /> 可选 · Tailscale Serve 暴露 :${deployPort}</label>
@@ -1072,6 +1082,9 @@ export function createWebOsView({
                   ? `<button type="button" class="btn btn-secondary btn-xs" id="wos-ign-retry-all">🔄 仅重试未完成项</button>`
                   : ""
               }
+              <button type="button" class="btn ${sshTunnel && sshTunnel.running ? "btn-success" : "btn-secondary"} btn-xs" id="wos-ssh-tunnel" ${tunnelBusy ? "disabled" : ""} title="使用保险箱加密私钥临时握手建立 flyjp 反向隧道 (R:18999/18998/2222)，连上后立即覆写销毁本机私钥">
+                ${tunnelBusy ? "⏳ 隧道握手中..." : sshTunnel && sshTunnel.running ? "🟢 反向隧道在线 · 断开" : "🚇 反向隧道 (flyjp)"}
+              </button>
               <button type="button" class="btn btn-secondary btn-xs" id="wos-run-doctor">🩺 沙箱体检</button>
               <button type="button" class="btn btn-ghost btn-xs" id="wos-toggle-bp">${showBlueprint ? "▲ 收起蓝图" : "⚙️ 点火蓝图 & Mini 命令"}</button>
               <button type="button" class="btn btn-ghost btn-xs" id="wos-toggle-ign-log">${showIgnLog ? "▲ 隐藏日志" : "📜 实时日志"}</button>
@@ -1406,6 +1419,70 @@ export function createWebOsView({
         }
       };
     });
+
+    const tunnelBtn = container.querySelector("#wos-ssh-tunnel");
+    if (tunnelBtn) {
+      tunnelBtn.onclick = async () => {
+        if (sshTunnel && sshTunnel.running) {
+          tunnelBusy = true;
+          render();
+          try {
+            const res = await agentPost(s.agentBaseUrl, s.agentToken, "/api/ssh/reverse-tunnel/stop", {});
+            sshTunnel = res;
+            showToast("⏹ SSH 反向隧道已断开");
+          } catch (err) {
+            showToast("断开失败: " + err.message, 3200);
+          } finally {
+            tunnelBusy = false;
+            render();
+          }
+          return;
+        }
+        const sessKey = getSessionSshClientKey();
+        if (!sessKey.privateKey) {
+          showToast("请先在上方输入口令解锁密文保险箱（载入加密的 flyjp 专用私钥）", 4000);
+          const pi = container.querySelector("#wos-vault-pass");
+          if (pi) pi.focus();
+          return;
+        }
+        tunnelBusy = true;
+        render();
+        showToast("🚇 正在使用保险箱私钥连接 flyjp 反向隧道（连上即销毁本地私钥）...", 3500);
+        try {
+          const dp = s.deployProfile || {};
+          const res = await agentPost(s.agentBaseUrl, s.agentToken, "/api/ssh/reverse-tunnel", {
+            host: "flyjp",
+            privateKey: sessKey.privateKey,
+            publicKey: sessKey.publicKey,
+            sshConfig: dp.sshConfig || "",
+            remoteWebosPort: 18999,
+            remoteKeeperPort: 18998,
+            remoteSshPort: 2222,
+            deleteKeyAfterConnect: true
+          });
+          sshTunnel = res;
+          if (onShowOutputInTerminal) {
+            onShowOutputInTerminal(
+              "🚇 SSH 反向隧道 (flyjp · 私钥已销毁)",
+              `${res.detail || ""}\n\n主力机拉回命令:\n${res.localClientCmd || ""}\n\n--- 隧道日志 ---\n${res.logTail || ""}`
+            );
+          }
+          showToast("✅ 反向隧道已连通 flyjp！本机临时私钥已覆写销毁", 4500);
+        } catch (err) {
+          showToast("❌ 反向隧道失败（临时私钥已清理）: " + err.message, 4500);
+          const st = await agentGet(s.agentBaseUrl, s.agentToken, "/api/ssh/reverse-tunnel").catch(() => null);
+          if (st) {
+            sshTunnel = st;
+            if (onShowOutputInTerminal && st.logTail) {
+              onShowOutputInTerminal("🚇 SSH 反向隧道诊断日志", `${st.detail || ""}\n\n${st.logTail}`);
+            }
+          }
+        } finally {
+          tunnelBusy = false;
+          render();
+        }
+      };
+    }
 
     container.querySelector("#wos-run-doctor").onclick = async () => {
       try {

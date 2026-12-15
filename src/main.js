@@ -25,6 +25,7 @@ import {
   buildPreludePreamble
 } from "./core/template-engine.js";
 import { showToast } from "./ui/dom.js";
+import { setSessionSshClientKey } from "./core/vault.js";
 import { createTopbar } from "./ui/topbar.js";
 import { createWebOsView } from "./ui/webos-view.js";
 import { createCommandView } from "./ui/command-view.js";
@@ -1008,7 +1009,12 @@ async function bootstrapApp() {
       const cur = store.getState();
       const patch = {};
       if (decrypted && decrypted.deployProfile && typeof decrypted.deployProfile === "object") {
-        patch.deployProfile = { ...cur.deployProfile, ...decrypted.deployProfile };
+        const dpCopy = { ...decrypted.deployProfile };
+        if (dpCopy.sshClientPrivateKey) {
+          setSessionSshClientKey(dpCopy.sshClientPrivateKey, dpCopy.sshClientPublicKey || "");
+          delete dpCopy.sshClientPrivateKey;
+        }
+        patch.deployProfile = { ...cur.deployProfile, ...dpCopy };
       }
       if (decrypted && decrypted.ignitionConfig && typeof decrypted.ignitionConfig === "object") {
         patch.ignitionConfig = { ...cur.ignitionConfig, ...decrypted.ignitionConfig };

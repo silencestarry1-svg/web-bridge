@@ -13,6 +13,11 @@ const VAULT_FORMAT = "web-bridge-vault-v1";
 const DEFAULT_ITERATIONS = 310000;
 
 let _sessionVaultPass = "";
+let _sessionSshPriv = "";
+let _sessionSshPub = "";
+
+const SS_KEY_PRIV = "wb_session_ssh_priv_v1";
+const SS_KEY_PUB = "wb_session_ssh_pub_v1";
 
 export function getSessionVaultPass() {
   return _sessionVaultPass;
@@ -24,6 +29,37 @@ export function setSessionVaultPass(pass) {
 
 export function clearSessionVaultPass() {
   _sessionVaultPass = "";
+  clearSessionSshClientKey();
+}
+
+export function setSessionSshClientKey(privKey, pubKey = "") {
+  _sessionSshPriv = String(privKey || "");
+  _sessionSshPub = String(pubKey || "");
+  try {
+    if (_sessionSshPriv) sessionStorage.setItem(SS_KEY_PRIV, _sessionSshPriv);
+    else sessionStorage.removeItem(SS_KEY_PRIV);
+    if (_sessionSshPub) sessionStorage.setItem(SS_KEY_PUB, _sessionSshPub);
+    else sessionStorage.removeItem(SS_KEY_PUB);
+  } catch (_) {}
+}
+
+export function getSessionSshClientKey() {
+  if (!_sessionSshPriv) {
+    try {
+      _sessionSshPriv = sessionStorage.getItem(SS_KEY_PRIV) || "";
+      _sessionSshPub = sessionStorage.getItem(SS_KEY_PUB) || "";
+    } catch (_) {}
+  }
+  return { privateKey: _sessionSshPriv, publicKey: _sessionSshPub };
+}
+
+export function clearSessionSshClientKey() {
+  _sessionSshPriv = "";
+  _sessionSshPub = "";
+  try {
+    sessionStorage.removeItem(SS_KEY_PRIV);
+    sessionStorage.removeItem(SS_KEY_PUB);
+  } catch (_) {}
 }
 
 function bytesToBase64(bytes) {
@@ -549,6 +585,8 @@ export function buildVaultDataFromState(state, { includeGithubToken = true, gith
       tsAcceptRoutes: Boolean(dp.tsAcceptRoutes),
       sshPubKeys: dp.sshPubKeys || "",
       sshConfig: dp.sshConfig || "",
+      sshClientPrivateKey: getSessionSshClientKey().privateKey || "",
+      sshClientPublicKey: getSessionSshClientKey().publicKey || dp.sshClientPublicKey || "",
       defaultShell: dp.defaultShell || "powershell.exe",
       quteStartUrl: dp.quteStartUrl || "http://127.0.0.1:18999/",
       gitName: dp.gitName || "",

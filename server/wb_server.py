@@ -45,12 +45,13 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "5.0.2"
+SERVER_VERSION = "5.0.3"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
 
 SECRET_PATTERNS = [
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "***SSH_PRIVATE_KEY_REDACTED***"),
     (re.compile(r"tskey-(?:auth|api|client)-[A-Za-z0-9_-]{8,}", re.IGNORECASE), "tskey-***REDACTED***"),
     (re.compile(r"\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}\b"), "ghp_***REDACTED***"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "github_pat_***REDACTED***"),
@@ -428,6 +429,7 @@ def init_webos_runtime():
                     "find_tailscaled_exe": find_tailscaled_exe,
                     "get_userspace_tailscale_socket": get_userspace_tailscale_socket,
                     "open_firewall_port": open_firewall_port,
+                    "start_ssh_reverse_tunnel": start_ssh_reverse_tunnel,
                     "get_tailscale_status": lambda: get_tailscale_status(LISTEN_PORT),
                     "download_file_robust": download_file_robust,
                     "scan_known_apps": scan_known_apps,
@@ -1356,6 +1358,365 @@ def logout_tailscale() -> dict:
         return {"ok": proc.returncode == 0, "exitCode": proc.returncode, "output": out}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
+
+
+# ── Ephemeral-Key SSH Reverse Tunnel Manager (write key -> connect -> shred key!) ──
+SSH_TUNNEL_LOCK = threading.Lock()
+SSH_TUNNEL_STATE = {
+    "proc": None,
+    "status": "idle",  # idle | connecting | connected | stopped | failed
+    "host": "flyjp",
+    "pid": None,
+    "forwards": [],
+    "startedAt": None,
+    "keyDeleted": False,
+    "detail": "",
+    "logs": [],
+}
+
+
+def _shred_file_secure(path: Path) -> bool:
+    try:
+        if path and path.is_file():
+            sz = max(1, path.stat().st_size)
+            with open(str(path), "r+b") as fh:
+                fh.write(b"\x00" * sz)
+                fh.flush()
+                os.fsync(fh.fileno())
+            path.unlink()
+            return True
+    except Exception:
+        try:
+            if path and path.is_file():
+                path.unlink()
+                return True
+        except Exception:
+            pass
+    return not (path and path.exists())
+
+
+def _find_healthy_ssh_exe(home: Path, log_cb=None) -> str:
+    cands = []
+    tools_openssh = home / "Tools" / "openssh"
+    if tools_openssh.is_dir():
+        for p in sorted(tools_openssh.rglob("ssh.exe")):
+            cands.append(p)
+    scoop_ssh = home / "scoop" / "apps" / "openssh" / "current" / "ssh.exe"
+    if scoop_ssh.is_file():
+        cands.append(scoop_ssh)
+    sys_ssh = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh.exe"
+    if sys_ssh.is_file():
+        cands.append(sys_ssh)
+    which_ssh = shutil.which("ssh.exe") or shutil.which("ssh")
+    if which_ssh:
+        cands.append(Path(which_ssh))
+
+    seen = set()
+    for c in cands:
+        key = str(c).lower()
+        if key in seen or not c.is_file():
+            continue
+        seen.add(key)
+        try:
+            p = subprocess.run(
+                [str(c), "-V"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=5,
+                creationflags=0x08000000 if os.name == "nt" else 0,
+            )
+            out = decode_console_line(p.stdout or b"").strip()
+            if p.returncode == 0 or ("openssh" in out.lower()):
+                return str(c)
+        except Exception:
+            continue
+
+    # Auto-fetch 5MB portable Win32-OpenSSH if no healthy ssh.exe exists on Windows
+    if os.name == "nt":
+        dl_dir = get_downloads_dir()
+        zip_dest = dl_dir / "OpenSSH-Win64.zip"
+        raw_url = "https://github.com/PowerShell/Win32-OpenSSH/releases/download/v9.8.3.0p2-Preview/OpenSSH-Win64.zip"
+        download_file_robust(
+            expand_github_mirrors(raw_url, "https://ghfast.top/"),
+            zip_dest,
+            expected_type="ZIP",
+            min_bytes=2000000,
+            log_cb=log_cb,
+        )
+        tools_openssh.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(str(zip_dest), "r") as zf:
+            zf.extractall(str(tools_openssh))
+        found = sorted(tools_openssh.rglob("ssh.exe"))
+        if found:
+            return str(found[0])
+    raise RuntimeError("未找到可用的 ssh.exe 客户端")
+
+
+def get_ssh_reverse_tunnel_status() -> dict:
+    with SSH_TUNNEL_LOCK:
+        proc = SSH_TUNNEL_STATE.get("proc")
+        running = bool(proc is not None and proc.poll() is None)
+        st = SSH_TUNNEL_STATE.get("status") or "idle"
+        if st in ("connecting", "connected") and not running:
+            st = "stopped"
+            SSH_TUNNEL_STATE["status"] = st
+        host = SSH_TUNNEL_STATE.get("host") or "flyjp"
+        return {
+            "ok": True,
+            "running": running,
+            "status": st,
+            "host": host,
+            "pid": proc.pid if running else None,
+            "forwards": list(SSH_TUNNEL_STATE.get("forwards") or []),
+            "startedAt": SSH_TUNNEL_STATE.get("startedAt"),
+            "keyDeleted": bool(SSH_TUNNEL_STATE.get("keyDeleted", False)),
+            "detail": SSH_TUNNEL_STATE.get("detail") or "",
+            "logTail": "\n".join((SSH_TUNNEL_STATE.get("logs") or [])[-80:]),
+            "localClientCmd": "ssh -N -L 28999:127.0.0.1:18999 -L 28998:127.0.0.1:18998 -L 2222:127.0.0.1:2222 azureuser@20.89.120.152",
+        }
+
+
+def stop_ssh_reverse_tunnel() -> dict:
+    with SSH_TUNNEL_LOCK:
+        proc = SSH_TUNNEL_STATE.get("proc")
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=4)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        SSH_TUNNEL_STATE["proc"] = None
+        SSH_TUNNEL_STATE["status"] = "stopped"
+        SSH_TUNNEL_STATE["detail"] = "SSH 反向隧道已停止"
+    return get_ssh_reverse_tunnel_status()
+
+
+def start_ssh_reverse_tunnel(
+    host: str = "flyjp",
+    private_key: str = "",
+    public_key: str = "",
+    ssh_config: str = "",
+    remote_webos_port: int = 18999,
+    remote_keeper_port: int = 18998,
+    remote_ssh_port: int = 2222,
+    local_webos_port: int = 18999,
+    local_keeper_port: int = 18998,
+    local_ssh_port: int = 22,
+    delete_key_after_connect: bool = True,
+) -> dict:
+    """Write vault-provided SSH private key temporarily with strict ACL, connect reverse tunnel (-R),
+    and IMMEDIATELY shred & delete ~/.ssh/id_ed25519 the instant authentication/forwarding succeeds (or fails).
+    Never generates a random keypair on its own.
+    """
+    home = get_sandbox_user_home()
+    ssh_dir = home / ".ssh"
+    ssh_dir.mkdir(parents=True, exist_ok=True)
+    priv_path = ssh_dir / "id_ed25519"
+    pub_path = ssh_dir / "id_ed25519.pub"
+    cfg_path = ssh_dir / "config"
+
+    clean_host = str(host or "flyjp").strip() or "flyjp"
+    clean_priv = str(private_key or "").replace("\r\n", "\n").strip()
+    clean_pub = str(public_key or "").strip()
+    if not clean_priv:
+        return {"ok": False, "error": "未提供加密保险箱中的 SSH 私钥（请先解锁密文保险箱）"}
+
+    stop_ssh_reverse_tunnel()
+
+    logs = []
+
+    def _log(msg: str):
+        line = f"[{time.strftime('%H:%M:%S')}] {redact_secrets(str(msg))}"
+        with SSH_TUNNEL_LOCK:
+            logs.append(line)
+            if len(logs) > 200:
+                del logs[:-200]
+            SSH_TUNNEL_STATE["logs"] = list(logs)
+
+    try:
+        ssh_exe = _find_healthy_ssh_exe(home, log_cb=_log)
+        _log(f"使用 ssh 客户端: {ssh_exe}")
+
+        # Ensure ~/.ssh/config exists with non-interactive keepalive defaults
+        default_cfg = (
+            "Host flyjp\n"
+            "    HostName 20.89.120.152\n"
+            "    Port 22\n"
+            "    User azureuser\n"
+            "    IdentityFile ~/.ssh/id_ed25519\n"
+            "    IdentitiesOnly yes\n"
+            "    StrictHostKeyChecking accept-new\n"
+            "    ServerAliveInterval 30\n"
+            "    ServerAliveCountMax 3\n"
+            "    ExitOnForwardFailure yes\n"
+        )
+        effective_cfg = str(ssh_config or "").strip() or (cfg_path.read_text(encoding="utf-8", errors="ignore").strip() if cfg_path.is_file() else default_cfg)
+        cfg_path.write_text(effective_cfg.replace("\r\n", "\n").rstrip() + "\n", encoding="utf-8")
+
+        # Temporarily write vault private key (LF, UTF-8 no BOM) and lock NTFS ACL strictly
+        priv_path.write_bytes((clean_priv + "\n").encode("utf-8"))
+        if clean_pub:
+            pub_path.write_bytes((clean_pub + "\n").encode("utf-8"))
+        if os.name == "nt":
+            cur_user = os.environ.get("USERNAME") or "cloudgame0"
+            subprocess.call(
+                ["icacls.exe", str(priv_path), "/inheritance:r", "/grant:r", f"{cur_user}:F", "/grant:r", "*S-1-5-18:F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=0x08000000,
+            )
+        else:
+            os.chmod(str(priv_path), 0o600)
+        _log(f"已临时写入专用私钥并锁定权限: {priv_path}")
+
+        forwards = []
+        r_args = []
+        for rp, lp in (
+            (int(remote_webos_port or 0), int(local_webos_port or 0)),
+            (int(remote_keeper_port or 0), int(local_keeper_port or 0)),
+            (int(remote_ssh_port or 0), int(local_ssh_port or 0)),
+        ):
+            if rp > 0 and lp > 0:
+                spec = f"{rp}:127.0.0.1:{lp}"
+                forwards.append(spec)
+                r_args.extend(["-R", spec])
+
+        cmd = [
+            ssh_exe,
+            "-v",
+            "-N",
+            "-T",
+            "-i",
+            str(priv_path),
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            "ConnectTimeout=12",
+            "-o",
+            "ServerAliveInterval=30",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            *r_args,
+            clean_host,
+        ]
+        _log(f"正在建立反向隧道: {clean_host} ({', '.join(forwards)}) ...")
+
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+
+        connected_ev = threading.Event()
+        failed_ev = threading.Event()
+        fwd_ok_count = [0]
+
+        with SSH_TUNNEL_LOCK:
+            SSH_TUNNEL_STATE["proc"] = proc
+            SSH_TUNNEL_STATE["status"] = "connecting"
+            SSH_TUNNEL_STATE["host"] = clean_host
+            SSH_TUNNEL_STATE["forwards"] = forwards
+            SSH_TUNNEL_STATE["startedAt"] = int(time.time() * 1000)
+            SSH_TUNNEL_STATE["keyDeleted"] = False
+            SSH_TUNNEL_STATE["detail"] = f"正在握手连接 {clean_host}..."
+
+        def _reader():
+            try:
+                while True:
+                    raw = proc.stdout.readline()
+                    if not raw:
+                        break
+                    txt = decode_console_line(raw).rstrip("\r\n")
+                    if not txt:
+                        continue
+                    low = txt.lower()
+                    if ("debug1:" in low and any(k in low for k in ("authenticated", "remote forward", "forwarding", "entering interactive", "connect", "permission denied", "failed", "error", "warning"))) or ("debug1:" not in low and "debug2:" not in low and "debug3:" not in low):
+                        _log(txt)
+                    if "remote forward success" in low:
+                        fwd_ok_count[0] += 1
+                    if "entering interactive session" in low or "all remote forwarding requests processed" in low or (fwd_ok_count[0] >= max(1, len(forwards))):
+                        connected_ev.set()
+                    if "permission denied" in low or "remote port forwarding failed" in low:
+                        failed_ev.set()
+            except Exception:
+                pass
+            finally:
+                failed_ev.set()
+
+        threading.Thread(target=_reader, daemon=True).start()
+
+        # Wait up to 18s for tunnel auth & remote forward establishment
+        deadline = time.time() + 18.0
+        while time.time() < deadline:
+            if connected_ev.is_set():
+                time.sleep(0.6)
+                break
+            if proc.poll() is not None or failed_ev.is_set():
+                time.sleep(0.3)
+                break
+            time.sleep(0.2)
+
+        is_alive = proc.poll() is None
+        is_connected = is_alive and connected_ev.is_set()
+
+        # ALWAYS shred & delete temporary private key immediately after handshake (success OR failure)!
+        shredded = False
+        if delete_key_after_connect or not is_connected:
+            shredded = _shred_file_secure(priv_path)
+            _shred_file_secure(pub_path)
+            _log(f"🧹 已覆写并删除临时私钥 ~/.ssh/id_ed25519 (deleted={shredded})")
+
+        if is_connected:
+            with SSH_TUNNEL_LOCK:
+                SSH_TUNNEL_STATE["status"] = "connected"
+                SSH_TUNNEL_STATE["keyDeleted"] = shredded
+                SSH_TUNNEL_STATE["detail"] = f"已连通 {clean_host} ({', '.join(forwards)}) · 本机私钥已销毁"
+            _log(f"✅ SSH 反向隧道已就绪 (PID {proc.pid})！本机私钥已销毁。")
+            return get_ssh_reverse_tunnel_status()
+
+        # Handshake failed or timed out -> kill process and report clear log
+        if is_alive:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        with SSH_TUNNEL_LOCK:
+            SSH_TUNNEL_STATE["proc"] = None
+            SSH_TUNNEL_STATE["status"] = "failed"
+            SSH_TUNNEL_STATE["keyDeleted"] = shredded
+            SSH_TUNNEL_STATE["detail"] = f"连接 {clean_host} 失败或转发端口被占用（私钥已销毁，请确认公钥已写入 {clean_host}）"
+        res = get_ssh_reverse_tunnel_status()
+        res["ok"] = False
+        res["error"] = SSH_TUNNEL_STATE["detail"]
+        return res
+    except Exception as exc:
+        _shred_file_secure(priv_path)
+        _shred_file_secure(pub_path)
+        with SSH_TUNNEL_LOCK:
+            SSH_TUNNEL_STATE["proc"] = None
+            SSH_TUNNEL_STATE["status"] = "failed"
+            SSH_TUNNEL_STATE["keyDeleted"] = True
+            SSH_TUNNEL_STATE["detail"] = f"SSH 反向隧道异常: {exc}"
+        res = get_ssh_reverse_tunnel_status()
+        res["ok"] = False
+        res["error"] = str(exc)
+        return res
 
 
 def open_firewall_port(port: int) -> dict:
@@ -2545,6 +2906,10 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, get_tailscale_status(listen_port))
             return
 
+        if path == "/api/ssh/reverse-tunnel":
+            self._send_json(200, get_ssh_reverse_tunnel_status())
+            return
+
         if path == "/api/clipboard":
             self._send_json(200, {"ok": True, "text": read_host_clipboard()})
             return
@@ -3143,6 +3508,28 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200 if res.get("ok") else 500, res)
             return
 
+        if path == "/api/ssh/reverse-tunnel":
+            res = start_ssh_reverse_tunnel(
+                host=str(body.get("host") or "flyjp"),
+                private_key=str(body.get("privateKey") or ""),
+                public_key=str(body.get("publicKey") or ""),
+                ssh_config=str(body.get("sshConfig") or ""),
+                remote_webos_port=int(body.get("remoteWebosPort") if body.get("remoteWebosPort") is not None else 18999),
+                remote_keeper_port=int(body.get("remoteKeeperPort") if body.get("remoteKeeperPort") is not None else 18998),
+                remote_ssh_port=int(body.get("remoteSshPort") if body.get("remoteSshPort") is not None else 2222),
+                local_webos_port=int(body.get("localWebosPort") if body.get("localWebosPort") is not None else self.server.server_port),
+                local_keeper_port=int(body.get("localKeeperPort") if body.get("localKeeperPort") is not None else KEEPER_PORT),
+                local_ssh_port=int(body.get("localSshPort") if body.get("localSshPort") is not None else 22),
+                delete_key_after_connect=bool(body.get("deleteKeyAfterConnect", True)),
+            )
+            self._send_json(200 if res.get("ok") else 500, res)
+            return
+
+        if path == "/api/ssh/reverse-tunnel/stop":
+            res = stop_ssh_reverse_tunnel()
+            self._send_json(200, res)
+            return
+
         if path == "/api/clipboard":
             write_host_clipboard(str(body.get("text") or ""))
             self._send_json(200, {"ok": True})
@@ -3165,6 +3552,11 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         # ── Stage 2/3 WebOS Runtime POST Endpoints ──
         if path == "/api/state" and STATE_STORE:
             patch = body.get("state") if isinstance(body.get("state"), dict) else body
+            if isinstance(patch, dict) and isinstance(patch.get("deployProfile"), dict) and "sshClientPrivateKey" in patch["deployProfile"]:
+                patch = dict(patch)
+                dp_clean = dict(patch["deployProfile"])
+                dp_clean.pop("sshClientPrivateKey", None)
+                patch["deployProfile"] = dp_clean
             res = STATE_STORE.save(patch, replace=bool(body.get("replace", False)))
             self._send_json(200, res)
             return

@@ -34,6 +34,7 @@ DEFAULT_IGNITION_CONFIG = {
     "enableKernel": True,
     "enableTailscale": True,
     "enableSshd": True,
+    "enableReverseTunnel": False,
     "enableSoftware": True,
     "enableWebos": True,
     "exposeTailscaleServe": False,
@@ -121,10 +122,16 @@ class IgnitionOrchestrator:
 
     def _save_profile(self, cfg: dict, deploy_profile: dict):
         try:
+            # Never persist raw outbound SSH private key to disk!
+            safe_dp = {
+                k: v
+                for k, v in (deploy_profile or {}).items()
+                if k not in ("sshClientPrivateKey",)
+            }
             payload = {
                 "updatedAt": int(time.time() * 1000),
                 "config": cfg,
-                "deployProfile": deploy_profile,
+                "deployProfile": safe_dp,
             }
             tmp = self.profile_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1177,13 +1184,35 @@ class IgnitionOrchestrator:
                     self._log("SSHD", f"✅ SSH 本地握手验证通过 (127.0.0.1:{listen_p}): {banner}")
                 else:
                     self._log("SSHD", f"⚠️ 端口 {listen_p} 已监听但未读到 SSH-2.0 Banner（请检查 sshd 日志或防火墙）")
+
+                # Optional ephemeral-key reverse SSH tunnel (writes vault private key -> connects -> shreds key immediately!)
+                tunnel_info = None
+                priv_key = str(deploy_profile.get("sshClientPrivateKey") or "").strip()
+                tunnel_fn = self.hooks.get("start_ssh_reverse_tunnel")
+                if cfg.get("enableReverseTunnel") and priv_key and callable(tunnel_fn):
+                    t_host = str(deploy_profile.get("sshTunnelHost") or "flyjp").strip() or "flyjp"
+                    self._log("SSHD", f"🚇 正在用保险箱专用私钥建立反向隧道 ({t_host}，连上即覆写销毁本机私钥)...")
+                    tunnel_info = tunnel_fn(
+                        host=t_host,
+                        private_key=priv_key,
+                        public_key=str(deploy_profile.get("sshClientPublicKey") or "").strip(),
+                        ssh_config=ssh_cfg,
+                        local_ssh_port=listen_p,
+                        delete_key_after_connect=True,
+                    )
+                    if tunnel_info.get("ok"):
+                        self._log("SSHD", f"✅ 反向隧道已连通 {t_host}，本机临时私钥已覆写销毁！")
+                    else:
+                        self._log("SSHD", f"⚠️ 反向隧道未连通 ({tunnel_info.get('error')})，临时私钥已销毁")
+
                 mode_lbl = "系统服务" if sshd_mode == "service" else f"便携独立守护 (:{listen_p})"
+                tun_suffix = " · 🚇 反向隧道在线(私钥已销毁)" if (tunnel_info and tunnel_info.get("ok")) else ""
                 self._update_stage(
                     sid,
                     status="done",
                     finishedAt=int(time.time() * 1000),
-                    detail=f"端口 {listen_p} 监听中 ({mode_lbl} · {sshd_origin}) · 已同步 {key_cnt} 条公钥",
-                    meta={"port": listen_p, "mode": sshd_mode, "origin": sshd_origin, "username": username, "keysCount": key_cnt, "listening": True, "banner": banner},
+                    detail=f"端口 {listen_p} 监听中 ({mode_lbl} · {sshd_origin}) · 已同步 {key_cnt} 条公钥{tun_suffix}",
+                    meta={"port": listen_p, "mode": sshd_mode, "origin": sshd_origin, "username": username, "keysCount": key_cnt, "listening": True, "banner": banner, "reverseTunnel": bool(tunnel_info and tunnel_info.get("ok"))},
                 )
             else:
                 self._update_stage(

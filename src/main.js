@@ -137,6 +137,13 @@ async function bootstrapApp() {
   }
 
   // Mount Full-Viewport Web Desktop Shell
+  window.__WEB_BRIDGE_FULL_MOUNTED__ = true;
+  if (typeof runtime._unmountMini === "function") {
+    try { runtime._unmountMini(); } catch (_) {}
+  }
+  const staleMiniStyle = document.getElementById("wb-mini-style");
+  if (staleMiniStyle) staleMiniStyle.remove();
+
   appEl.innerHTML = `
     <div class="wbd-app">
       <header class="wbd-topbar" id="wbd-topbar"></header>
@@ -1461,4 +1468,9 @@ async function bootstrapApp() {
   }
 }
 
-bootstrapApp();
+bootstrapApp().catch((err) => {
+  const appEl = document.getElementById("app");
+  if (appEl) {
+    appEl.innerHTML = `<div style="font:14px/1.6 system-ui,'Microsoft YaHei',sans-serif;max-width:560px;margin:48px auto;padding:20px 24px;border-radius:12px;background:#fef2f2;border:1px solid #fecaca;color:#991b1b"><strong>⚠️ Web Bridge 初始化异常</strong><div style="margin-top:6px;font-size:13px;word-break:break-all">${String(err && err.stack ? err.stack : err)}</div><div style="margin-top:10px"><a href="http://127.0.0.1:18999/" style="color:#2563eb">↗ 打开本地同源 http://127.0.0.1:18999/</a></div></div>`;
+  }
+});

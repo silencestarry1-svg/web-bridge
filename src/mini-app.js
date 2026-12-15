@@ -147,6 +147,7 @@ async function copySafe(text) {
 
 let toastTimer = null;
 function toast(msg, ms = 2600) {
+  if (isMiniInactive()) return;
   let el = document.getElementById("wb-mini-toast");
   if (!el) {
     el = document.createElement("div");
@@ -481,6 +482,47 @@ let toolOutput = "";
 let toolMode = "b64enc";
 
 const rootEl = document.getElementById("app");
+let miniUnmounted = false;
+const miniAbortCtrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+
+function isMiniInactive() {
+  return (
+    miniUnmounted ||
+    Boolean(window.__WEB_BRIDGE_FULL_MOUNTED__) ||
+    Boolean(window.__WEB_BRIDGE_RUNTIME__ && window.__WEB_BRIDGE_RUNTIME__.stage === "full")
+  );
+}
+
+function unmountMini() {
+  if (miniUnmounted) return;
+  miniUnmounted = true;
+  if (watchTimer) {
+    clearInterval(watchTimer);
+    watchTimer = null;
+  }
+  try {
+    if (miniAbortCtrl && !miniAbortCtrl.signal.aborted) miniAbortCtrl.abort();
+  } catch (_) {}
+  clearTimeout(toastTimer);
+  const t = document.getElementById("wb-mini-toast");
+  if (t) t.remove();
+}
+
+function requestUpgradeToFull(opts) {
+  if (isMiniInactive()) return;
+  unmountMini();
+  if (typeof runtime.upgradeToFull === "function") {
+    runtime.upgradeToFull(opts || {});
+  } else if (opts && opts.agentBaseUrl) {
+    location.href = String(opts.agentBaseUrl).replace(/\/+$/, "") + "/";
+  } else {
+    const u = new URL(location.href);
+    u.searchParams.set("mode", "full");
+    location.href = u.toString();
+  }
+}
+
+runtime._unmountMini = unmountMini;
 
 // ── Network Probes ──────────────────────────────────────────────────────────
 async function probeSinglePort(host, port, label, kind) {
@@ -556,7 +598,7 @@ async function probeSinglePort(host, port, label, kind) {
 }
 
 async function runPortScan() {
-  if (scanningPorts) return;
+  if (scanningPorts || isMiniInactive()) return;
   scanningPorts = true;
   render();
   const list = [...DEFAULT_SCAN_PORTS];
@@ -569,8 +611,9 @@ async function runPortScan() {
     }
   }
   const results = await Promise.all(list.map((item) => probeSinglePort(scanHost.trim() || "127.0.0.1", item.port, item.label, item.kind)));
-  portResults = results;
   scanningPorts = false;
+  if (isMiniInactive()) return;
+  portResults = results;
   const wbHit = results.find((r) => r.status === "open" && (r.wbType === "webos" || r.wbType === "keeper"));
   if (wbHit) {
     discoveredBackend = { url: wbHit.url, type: wbHit.wbType, detail: wbHit.detail };
@@ -579,18 +622,24 @@ async function runPortScan() {
 }
 
 async function runMirrorProbe() {
-  if (probingMirrors) return;
+  if (probingMirrors || isMiniInactive()) return;
   probingMirrors = true;
   render();
   const res = await Promise.all(
     MIRROR_TARGETS.map(async (m) => {
       const t0 = performance.now();
       const ctrl = new AbortController();
+      const onParentAbort = () => ctrl.abort();
+      if (miniAbortCtrl) {
+        if (miniAbortCtrl.signal.aborted) ctrl.abort();
+        else miniAbortCtrl.signal.addEventListener("abort", onParentAbort, { once: true });
+      }
       const timer = setTimeout(() => ctrl.abort(), 3500);
       try {
         const sep = m.url.includes("?") ? "&" : "?";
         const r = await fetch(`${m.url}${sep}_t=${Date.now()}`, { mode: m.mode, cache: "no-store", signal: ctrl.signal });
         clearTimeout(timer);
+        if (miniAbortCtrl) miniAbortCtrl.signal.removeEventListener("abort", onParentAbort);
         const ms = Math.round(performance.now() - t0);
         if (m.mode === "cors") {
           if (!r.ok) return { ...m, ok: false, ms, err: `HTTP ${r.status}` };
@@ -600,14 +649,16 @@ async function runMirrorProbe() {
         return { ...m, ok: true, ms, version: "可达" };
       } catch (err) {
         clearTimeout(timer);
+        if (miniAbortCtrl) miniAbortCtrl.signal.removeEventListener("abort", onParentAbort);
         return { ...m, ok: false, ms: Math.round(performance.now() - t0), err: err && err.name === "AbortError" ? "超时" : "不可达" };
       }
     })
   );
+  probingMirrors = false;
+  if (isMiniInactive()) return;
   mirrorResults = res.sort((a, b) => (a.ok === b.ok ? a.ms - b.ms : a.ok ? -1 : 1));
   const best = mirrorResults.find((x) => x.ok && x.basePrefix);
   if (best) fastestMirrorBase = best.basePrefix;
-  probingMirrors = false;
   render();
 }
 
@@ -646,6 +697,7 @@ function buildStage1Commands() {
 
 // ── Upgrade to Full WebOS ───────────────────────────────────────────────────
 async function connectAndUpgrade(rawUrl) {
+  if (isMiniInactive()) return;
   let target = String(rawUrl || "").trim();
   if (!target) return toast("请输入要连接的服务端地址");
   if (!/^https?:\/\//i.test(target)) target = "http://" + target;
@@ -657,34 +709,27 @@ async function connectAndUpgrade(rawUrl) {
   try {
     const r = await fetch(target + "/api/health", { mode: "cors", cache: "no-store", signal: ctrl.signal });
     clearTimeout(timer);
+    if (isMiniInactive()) return;
     if (r.ok) {
-      const info = await r.json().catch(() => ({}));
-      toast(`✅ 已连通 WebOS v${info.version || ""}，正在热加载完整界面...`, 2500);
-      stopWatch();
-      if (typeof runtime.upgradeToFull === "function") {
-        runtime.upgradeToFull({ agentBaseUrl: target });
-      } else {
-        location.href = target + "/";
-      }
+      await r.json().catch(() => ({}));
+      requestUpgradeToFull({ agentBaseUrl: target });
       return;
     }
   } catch (_) {
     clearTimeout(timer);
   }
 
+  if (isMiniInactive()) return;
   // Also check if user entered a :18998 keeper URL
   const ctrl2 = new AbortController();
   const timer2 = setTimeout(() => ctrl2.abort(), 2500);
   try {
     const r2 = await fetch(target + "/api/keeper/status", { mode: "cors", cache: "no-store", signal: ctrl2.signal });
     clearTimeout(timer2);
+    if (isMiniInactive()) return;
     if (r2.ok) {
-      toast("🛡️ 检测到 Stage 1 守护端口，正在加载完整 WebOS 接管...", 2500);
-      stopWatch();
       const webosGuess = target.replace(/:18998$/, ":18999");
-      if (typeof runtime.upgradeToFull === "function") {
-        runtime.upgradeToFull({ agentBaseUrl: webosGuess });
-      }
+      requestUpgradeToFull({ agentBaseUrl: webosGuess });
       return;
     }
   } catch (_) {
@@ -759,6 +804,7 @@ async function fetchRepoAutoBootPolicy() {
 }
 
 async function trigger59997Stage1Ignition(host) {
+  if (isMiniInactive()) return;
   rocketPhase = "igniting_59997";
   rocketDetail = `检测到 59997 (${host}:59997)，Stage 0 正在发射 Stage 1 迷你守护 (:18998)...`;
   rocketLogText = `[Stage 0] 检测到 59997 (${host}:59997)，正在通过 59997 拉起 Stage 1 守护 (:18998)...\n`;
@@ -780,7 +826,9 @@ async function trigger59997Stage1Ignition(host) {
       signal: ctrl.signal
     });
     clearTimeout(timer);
+    if (isMiniInactive()) return;
     const txt = await r.text();
+    if (isMiniInactive()) return;
     rocketLogText += `[59997] HTTP ${r.status}: ${txt.slice(0, 400)}\n`;
     if (r.ok) {
       toast("🛡️ Stage 1 守护 (:18998) 已通过 59997 拉起，正在等待 uninstall.ps1 与 :18999 就绪...", 4000);
@@ -792,6 +840,7 @@ async function trigger59997Stage1Ignition(host) {
     }
   } catch (err) {
     clearTimeout(timer);
+    if (isMiniInactive()) return;
     rocketLogText += `[59997] 调用失败: ${err.message}\n`;
     rocketPhase = "stay_mini";
     rocketDetail = `59997 点火失败 (${err.message})，保持在 Stage 0 Mini`;
@@ -800,11 +849,13 @@ async function trigger59997Stage1Ignition(host) {
 }
 
 async function runStage0DiscoverySequence() {
+  if (isMiniInactive()) return;
   // If user explicitly asked for ?mode=mini, stay cleanly in Stage 0 without auto-upgrading/auto-booting!
   if (runtime.explicitMini) {
     rocketPhase = "stay_mini";
     rocketDetail = "已按 ?mode=mini 锁定停留在 Stage 0 纯浏览器模式（不自动跳转）";
     render();
+    runMirrorProbe();
     return;
   }
 
@@ -814,24 +865,26 @@ async function runStage0DiscoverySequence() {
 
   const hosts = recon.isMuMu ? ["10.0.2.2", "127.0.0.1"] : ["127.0.0.1"];
 
-  // Step 1: Check :18999 Full WebOS first
+  // Step 1: Check :18999 Full WebOS first (fast loopback probe; upgrade immediately before running mirror probes!)
   for (const h of hosts) {
     const p = await probeSinglePort(h, bootPort, "WebOS", "wb");
+    if (isMiniInactive()) return;
     if (p.status === "open" && p.wbType === "webos") {
       discoveredBackend = { url: p.url, type: "webos", detail: p.detail };
       rocketPhase = "upgrading";
       rocketDetail = `已检测到 Stage 2 完整 WebOS (${p.url})，正在升级加载完整工作台...`;
-      render();
-      if (typeof runtime.upgradeToFull === "function") {
-        runtime.upgradeToFull({ agentBaseUrl: p.url });
-      }
+      requestUpgradeToFull({ agentBaseUrl: p.url });
       return;
     }
   }
 
+  // Only start mirror speed probe when staying in Stage 0 or staging through :18998 / :59997
+  runMirrorProbe();
+
   // Step 2: Check :18998 Stage 1 Keeper
   for (const h of hosts) {
     const k = await probeSinglePort(h, 18998, "Keeper", "wb");
+    if (isMiniInactive()) return;
     if (k.status === "open" && k.wbType === "keeper") {
       discoveredBackend = { url: k.url, type: "keeper", detail: k.detail };
       rocketPhase = "watching_keeper";
@@ -845,6 +898,7 @@ async function runStage0DiscoverySequence() {
   let tmHit = null;
   for (const h of hosts) {
     const hit = await probeTaskManager59997(h);
+    if (isMiniInactive()) return;
     if (hit) {
       tmHit = hit;
       break;
@@ -854,6 +908,7 @@ async function runStage0DiscoverySequence() {
   if (tmHit) {
     discoveredBackend = { url: tmHit.url, type: "taskmanager", detail: "59997 引导通道在线" };
     const policy = await fetchRepoAutoBootPolicy();
+    if (isMiniInactive()) return;
     if (policy.repoEnabled && policy.userEnabled) {
       let recent = false;
       try {
@@ -880,7 +935,7 @@ async function runStage0DiscoverySequence() {
   render();
 }
 
-function stopWatch() {
+function stopWatch(silent = false) {
   if (watchTimer) {
     clearInterval(watchTimer);
     watchTimer = null;
@@ -889,10 +944,11 @@ function stopWatch() {
     rocketPhase = "stay_mini";
     rocketDetail = "已停止自动监听，保持在 Stage 0 纯浏览器模式";
   }
-  render();
+  if (!silent && !isMiniInactive()) render();
 }
 
 function startWatch(preferredHost) {
+  if (isMiniInactive()) return;
   if (watchTimer) clearInterval(watchTimer);
   watchAttempts = 0;
   keeperKickSent = false;
@@ -901,19 +957,19 @@ function startWatch(preferredHost) {
   rocketPhase = "watching_keeper";
 
   const tick = async () => {
+    if (isMiniInactive()) {
+      stopWatch(true);
+      return;
+    }
     watchAttempts += 1;
     // 1. Check if :18999 Full WebOS is now online -> immediately upgrade to Full WebOS!
     const p18999 = await probeSinglePort(host, port, "WebOS", "wb");
+    if (isMiniInactive()) return;
     if (p18999.status === "open" && p18999.wbType === "webos") {
-      if (watchTimer) { clearInterval(watchTimer); watchTimer = null; }
       discoveredBackend = { url: p18999.url, type: "webos", detail: p18999.detail };
       rocketPhase = "upgrading";
       rocketDetail = `🎉 Stage 2 完整 WebOS (${p18999.url}) 已上线，正在热加载完整工作台！`;
-      render();
-      toast(`🎉 检测到 WebOS (${p18999.url}) 已上线，正在升级完整工作台！`, 3200);
-      if (typeof runtime.upgradeToFull === "function") {
-        runtime.upgradeToFull({ agentBaseUrl: p18999.url });
-      }
+      requestUpgradeToFull({ agentBaseUrl: p18999.url });
       return;
     }
 
@@ -923,8 +979,10 @@ function startWatch(preferredHost) {
       const t = setTimeout(() => ctrl.abort(), 1600);
       const r = await fetch(`http://${host}:18998/api/keeper/status`, { mode: "cors", cache: "no-store", signal: ctrl.signal });
       clearTimeout(t);
+      if (isMiniInactive()) return;
       if (r.ok) {
         const ks = await r.json();
+        if (isMiniInactive()) return;
         discoveredBackend = { url: `http://${host}:18998`, type: "keeper", detail: `Keeper v${ks.version || "?"}` };
         const phaseLabel =
           ks.opPhase === "uninstalling_defender"
@@ -962,6 +1020,7 @@ function startWatch(preferredHost) {
       }
     } catch (_) {}
 
+    if (isMiniInactive()) return;
     const el = document.getElementById("wbm-watch-cnt");
     if (el) el.textContent = String(watchAttempts);
   };
@@ -1475,7 +1534,7 @@ function renderToolsTab() {
 }
 
 function render() {
-  if (!rootEl) return;
+  if (!rootEl || isMiniInactive()) return;
   rootEl.innerHTML = `
     <div class="wbm-shell">
       <header class="wbm-header">
@@ -1566,14 +1625,7 @@ function bindEvents() {
   const forceFullBtn = rootEl.querySelector("#wbm-btn-force-full");
   if (forceFullBtn) {
     forceFullBtn.onclick = () => {
-      stopWatch();
-      if (typeof runtime.upgradeToFull === "function") {
-        runtime.upgradeToFull({});
-      } else {
-        const u = new URL(location.href);
-        u.searchParams.set("mode", "full");
-        location.href = u.toString();
-      }
+      requestUpgradeToFull({});
     };
   }
 
@@ -1846,6 +1898,7 @@ render();
 
 if (navigator.storage && typeof navigator.storage.estimate === "function") {
   navigator.storage.estimate().then((est) => {
+    if (isMiniInactive()) return;
     if (est && est.quota) {
       storageQuotaText = `已用 ${fmtBytes(est.usage || 0)} / 可用 ${fmtBytes(est.quota)}`;
       render();
@@ -1853,7 +1906,7 @@ if (navigator.storage && typeof navigator.storage.estimate === "function") {
   }).catch(() => {});
 }
 
-// Run Stage 0 sequential backend discovery (:18999 -> :18998 -> :59997 -> stay in Stage 0)
-// and lightweight mirror probe; keep 14-port localhost scan strictly manual-on-click to minimize noise!
+// Run Stage 0 sequential backend discovery (:18999 -> :18998 -> :59997 -> stay in Stage 0);
+// mirror speed probe is deferred inside runStage0DiscoverySequence() until :18999 is not already online
+// so an immediate upgrade to Full WebOS never races with async Stage 0 renders!
 runStage0DiscoverySequence();
-runMirrorProbe();

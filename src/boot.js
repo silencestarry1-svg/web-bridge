@@ -248,22 +248,45 @@
     link.id = "wb-v3-style";
     link.rel = "stylesheet";
     link.href = baseRoot + "styles/workbench.css" + q;
-    // Remove Stage 0 inline style only AFTER full workbench.css finishes loading (zero FOUC!)
+    // Remove Stage 0 inline style once full workbench.css finishes loading (zero FOUC)
     link.onload = function () {
       var ms = document.getElementById("wb-mini-style");
       if (ms) ms.remove();
     };
     document.head.appendChild(link);
 
+    var existingEntry = document.getElementById("wb-full-entry");
+    if (existingEntry) existingEntry.remove();
+
+    window.__WEB_BRIDGE_FULL_MOUNTED__ = false;
     var script = document.createElement("script");
     script.id = "wb-full-entry";
     script.type = "module";
     script.crossOrigin = "anonymous";
     script.src = baseRoot + "src/main.js" + q;
     script.onerror = function () {
-      renderBootStatus("主模块加载失败: " + script.src, true);
+      renderBootStatus(
+        "主模块加载失败: " + script.src +
+        '<br><a href="http://127.0.0.1:18999/" style="color:#2563eb">↗ 直接打开本地同源 http://127.0.0.1:18999/</a>',
+        true
+      );
     };
     document.head.appendChild(script);
+
+    // Watchdog: if main.js or any ES sub-module stalls on CDN, surface a clear recovery link
+    setTimeout(function () {
+      if (window.__WEB_BRIDGE_FULL_MOUNTED__) return;
+      var app = document.getElementById("app");
+      if (app && app.querySelector(".wbd-app")) return;
+      renderBootStatus(
+        "完整 WebOS 模块加载耗时过长（可能是 CDN 节点抖动）：" + script.src +
+        '<br><div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">' +
+        '<a href="http://127.0.0.1:18999/" style="padding:6px 12px;border-radius:6px;background:#059669;color:#fff;text-decoration:none;font-weight:600">💻 直接打开本地 http://127.0.0.1:18999/</a>' +
+        '<a href="?refresh=1&mode=full" style="padding:6px 12px;border-radius:6px;background:#2563eb;color:#fff;text-decoration:none;font-weight:600">🔄 强制刷新重试</a>' +
+        "</div>",
+        true
+      );
+    }, 18000);
   }
 
   function injectMiniEntry(baseRoot, cacheQuery) {
@@ -284,7 +307,14 @@
 
   function attachUpgradeHelper(rt, baseRoot, cacheQuery) {
     rt.upgradeToFull = function (opts) {
+      if (rt._upgrading) return;
+      rt._upgrading = true;
       opts = opts || {};
+      rt.stage = "full";
+      // Immediately tear down Stage 0 Mini timers, in-flight probes, and render rights BEFORE swapping DOM
+      if (typeof rt._unmountMini === "function") {
+        try { rt._unmountMini(); } catch (_) {}
+      }
       if (opts.agentBaseUrl) {
         try {
           var prev = JSON.parse(localStorage.getItem("web_bridge_v3_state") || "{}");
@@ -294,7 +324,6 @@
           localStorage.setItem("web_bridge_v3_state", JSON.stringify(prev));
         } catch (_) {}
       }
-      rt.stage = "full";
       renderBootStatus("🚀 已检测到可用后端，正在按需加载完整 WebOS 工作台...", false);
       var q = cacheQuery || ("_up=" + Date.now());
       injectStylesAndEntry(baseRoot, q);

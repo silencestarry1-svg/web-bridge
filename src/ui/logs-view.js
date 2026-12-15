@@ -926,7 +926,7 @@ export function createLogsView({ container, store, logBlackBox, onJumpToSystem }
                       pushing || sched.pushing
                         ? "⏳ 推送中..."
                         : sched.enabled
-                        ? `🟢 远端定时 ${cfg.intervalSec || 180}s (${nextInSec}s后)`
+                        ? `🟢 远端定时 ${cfg.intervalSec || 30}s (${nextInSec}s后)`
                         : "⚪ 远端定时未开"
                     }
                   </span>
@@ -983,9 +983,10 @@ export function createLogsView({ container, store, logBlackBox, onJumpToSystem }
                     </select>
                   </div>
                   <div class="param-field">
-                    <label>定时间隔（秒，最低 30s）</label>
+                    <label>定时间隔（秒，默认 30s，最低 15s）</label>
                     <div style="display:flex;gap:4px;align-items:center">
-                      <input type="number" id="lcfg-interval" class="fs-path-input" min="30" max="86400" value="${Number(cfg.intervalSec || 180)}" />
+                      <input type="number" id="lcfg-interval" class="fs-path-input" min="15" max="86400" value="${Number(cfg.intervalSec || 30)}" />
+                      <button type="button" class="btn btn-ghost btn-xs" data-iv-preset="15">15s</button>
                       <button type="button" class="btn btn-ghost btn-xs" data-iv-preset="30">30s</button>
                       <button type="button" class="btn btn-ghost btn-xs" data-iv-preset="60">60s</button>
                       <button type="button" class="btn btn-ghost btn-xs" data-iv-preset="180">3m</button>
@@ -1237,8 +1238,8 @@ export function createLogsView({ container, store, logBlackBox, onJumpToSystem }
     if (toggleSchedBtn) {
       toggleSchedBtn.onclick = () =>
         saveArchiveConfig(
-          { enabled: !sched.enabled },
-          !sched.enabled ? `⏰ 已开启远端定时归档（每 ${cfg.intervalSec || 180}s）` : "⏸ 已暂停远端定时归档"
+          { enabled: !sched.enabled, pushImmediately: !sched.enabled },
+          !sched.enabled ? `⏰ 已开启远端定时归档（每 ${cfg.intervalSec || 30}s，立即首推）` : "⏸ 已暂停远端定时归档"
         );
     }
 
@@ -1272,7 +1273,7 @@ export function createLogsView({ container, store, logBlackBox, onJumpToSystem }
         saveCfgBtn.onclick = () => {
           const patch = {
             remoteType: container.querySelector("#lcfg-type").value,
-            intervalSec: Number(container.querySelector("#lcfg-interval").value || 180),
+            intervalSec: Number(container.querySelector("#lcfg-interval").value || 30),
             mode: container.querySelector("#lcfg-mode").value,
             initialTailKb: Number(container.querySelector("#lcfg-tailkb").value || 512),
             redactSecrets: container.querySelector("#lcfg-redact").checked

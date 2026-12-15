@@ -2,6 +2,7 @@ import { createStore } from "./core/state.js";
 import { createLogBlackBox } from "./core/log-blackbox.js";
 import { parseIgnitionHash, buildMiniIgnitionCommand, buildDetachedTmBootstrapCommand } from "./core/ignition-profile.js";
 import {
+  agentPost,
   detectDefaultUrls,
   checkAgentHealth,
   autoProbeAgentUrls,
@@ -1031,10 +1032,12 @@ async function bootstrapApp() {
     onVaultUnlocked: async (decrypted, { igniteNow = false } = {}) => {
       const cur = store.getState();
       const patch = {};
+      let unlockedSshPrivKey = "";
       if (decrypted && decrypted.deployProfile && typeof decrypted.deployProfile === "object") {
         const dpCopy = { ...decrypted.deployProfile };
         if (dpCopy.sshClientPrivateKey) {
-          setSessionSshClientKey(dpCopy.sshClientPrivateKey, dpCopy.sshClientPublicKey || "");
+          unlockedSshPrivKey = String(dpCopy.sshClientPrivateKey || "");
+          setSessionSshClientKey(unlockedSshPrivKey, dpCopy.sshClientPublicKey || "");
           delete dpCopy.sshClientPrivateKey;
         }
         patch.deployProfile = { ...cur.deployProfile, ...dpCopy };
@@ -1074,6 +1077,24 @@ async function bootstrapApp() {
           await saveServerState(after.agentBaseUrl, after.agentToken, snap, false);
           lastSyncedJson = JSON.stringify(snap);
         } catch (_) {}
+        // Auto-arm 30s remote flyjp log sync (RAM-only key, never saved to disk) right on vault unlock!
+        if (unlockedSshPrivKey) {
+          try {
+            await agentPost(after.agentBaseUrl, after.agentToken, "/api/logs/archive/config", {
+              enabled: true,
+              intervalSec: 30,
+              remoteType: "ssh",
+              sshHost: "flyjp",
+              sshPrivateKey: unlockedSshPrivKey,
+              sshConfig: (after.deployProfile && after.deployProfile.sshConfig) || "",
+              pushImmediately: true
+            });
+            showToast("📜 已自动注入 flyjp 内存私钥并开启每 30s 日志远端归档", 3800);
+            if (logsView && store.getState().activeNav === "logs") {
+              logsView.refresh();
+            }
+          } catch (_) {}
+        }
       }
       if (igniteNow) {
         oneClickIgnite();

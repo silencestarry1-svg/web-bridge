@@ -26,7 +26,7 @@ from pathlib import Path
 
 DEFAULT_ARCHIVE_CONFIG = {
     "enabled": False,
-    "intervalSec": 180,
+    "intervalSec": 30,
     "mode": "incremental",  # incremental | tail
     "initialTailKb": 512,
     "maxBytesPerFileMb": 8,
@@ -248,6 +248,9 @@ class LogWatchManager:
                     cfg.update(raw.get("archive") or {})
                     # Strip any accidentally saved secret fields
                     cfg.pop("sshPrivateKey", None)
+                    # Migrate legacy untouched 180s default -> 30s
+                    if int(cfg.get("intervalSec") or 0) == 180 and not cfg.get("enabled") and not (raw.get("history") or []):
+                        cfg["intervalSec"] = 30
                     items = raw.get("items")
                     if not isinstance(items, list) or len(items) == 0:
                         items = self._build_default_items()
@@ -592,10 +595,11 @@ class LogWatchManager:
 
         with self._lock:
             cfg = dict(self.data.get("archive") or DEFAULT_ARCHIVE_CONFIG)
+            was_enabled = bool(cfg.get("enabled"))
             if "enabled" in payload:
                 cfg["enabled"] = bool(payload["enabled"])
             if "intervalSec" in payload:
-                cfg["intervalSec"] = max(30, min(86400, int(payload["intervalSec"] or 180)))
+                cfg["intervalSec"] = max(15, min(86400, int(payload["intervalSec"] or 30)))
             if "mode" in payload and payload["mode"] in ("incremental", "tail"):
                 cfg["mode"] = payload["mode"]
             if "initialTailKb" in payload:
@@ -621,7 +625,10 @@ class LogWatchManager:
 
             self.data["archive"] = cfg
             if cfg["enabled"]:
-                self._next_run_at = time.time() + cfg["intervalSec"]
+                if (not was_enabled) or payload.get("pushImmediately"):
+                    self._next_run_at = time.time() + 1.5
+                else:
+                    self._next_run_at = time.time() + cfg["intervalSec"]
             else:
                 self._next_run_at = 0.0
             self._save_locked()
@@ -1077,7 +1084,7 @@ class LogWatchManager:
             with self._lock:
                 cfg = self.data.get("archive") or DEFAULT_ARCHIVE_CONFIG
                 enabled = bool(cfg.get("enabled"))
-                interval = max(30, int(cfg.get("intervalSec") or 180))
+                interval = max(15, int(cfg.get("intervalSec") or 30))
                 if enabled and self._next_run_at <= 0:
                     self._next_run_at = time.time() + interval
                 next_at = self._next_run_at
@@ -1099,5 +1106,5 @@ class LogWatchManager:
             except Exception:
                 pass
             with self._lock:
-                interval_now = max(30, int((self.data.get("archive") or {}).get("intervalSec") or 180))
+                interval_now = max(15, int((self.data.get("archive") or {}).get("intervalSec") or 30))
                 self._next_run_at = time.time() + interval_now

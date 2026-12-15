@@ -980,6 +980,8 @@ button, input, select, textarea {
   overflow-wrap: anywhere;
   margin: 0;
   color: #e2e8f0;
+  user-select: text;
+  -webkit-user-select: text;
 }
 .term-screen.ok { color: #a7f3d0; }
 .term-screen.fail { color: #fca5a5; }
@@ -1253,6 +1255,8 @@ button, input, select, textarea {
   overflow-y: auto;
   white-space: pre-wrap;
   word-break: break-all;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 @media (max-width: 1180px) {

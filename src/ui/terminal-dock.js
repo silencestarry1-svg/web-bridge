@@ -151,7 +151,7 @@ export function createTerminalDock({
       <div style="display:flex;align-items:center;gap:5px">
         <button type="button" class="wbd-top-btn ${activeTab === "output" ? "active" : ""}" id="term-tab-out" style="height:24px;padding:0 7px;font-size:11px">输出</button>
         <button type="button" class="wbd-top-btn ${activeTab === "history" ? "active" : ""}" id="term-tab-hist" style="height:24px;padding:0 7px;font-size:11px">历史 (${history.length})</button>
-        <button type="button" class="wbd-top-btn" id="term-btn-copy" style="height:24px;padding:0 7px;font-size:11px" title="复制终端输出">📋</button>
+        <button type="button" class="wbd-top-btn" id="term-btn-copy" style="height:24px;padding:0 7px;font-size:11px" title="一键复制终端全部输出">📋 复制</button>
         <button type="button" class="wbd-top-btn" id="term-btn-clear" style="height:24px;padding:0 7px;font-size:11px" title="清空屏幕">🗑</button>
       </div>
     `;
@@ -167,10 +167,13 @@ export function createTerminalDock({
       render();
     };
     topSlot.querySelector("#term-btn-copy").onclick = async () => {
-      const txt = running ? running.liveText || "" : (last && last.outputText) || "";
-      if (!txt) return showToast("暂无输出可复制");
+      const txt = running
+        ? running.liveText || screenSlot.textContent || ""
+        : (last && last.outputText) || screenSlot.textContent || "";
+      if (!txt || !txt.trim()) return showToast("暂无输出可复制");
       const ok = await copyTextSafe(txt);
-      showToast(ok ? "已复制终端输出" : "复制失败");
+      const lineCount = txt.trim().split(/\r?\n/).length;
+      showToast(ok ? `✅ 已复制终端输出（${lineCount} 行）` : "复制失败，请手动选中按 Ctrl+C");
     };
     topSlot.querySelector("#term-btn-clear").onclick = () => {
       store.setState({ lastResult: null }, { persist: false, notify: true });
@@ -312,8 +315,9 @@ export function createTerminalDock({
                 <span style="font-size:11px;color:#94a3b8">${escapeHtml(item.timestamp)} · ${escapeHtml(item.durationMs)}ms</span>
               </div>
               <div class="term-hist-cmd" title="${escapeHtml(item.command)}">${escapeHtml(item.command)}</div>
-              <div style="display:flex;gap:6px">
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
                 <button type="button" class="wbd-top-btn" style="height:22px;font-size:11px" data-h-view="${idx}">查看输出</button>
+                <button type="button" class="wbd-top-btn" style="height:22px;font-size:11px" data-h-copy="${idx}">📋 复制输出</button>
                 <button type="button" class="wbd-top-btn" style="height:22px;font-size:11px" data-h-fill="${idx}">填入输入</button>
                 <button type="button" class="wbd-top-btn active" style="height:22px;font-size:11px" data-h-rerun="${idx}">▶ 重跑</button>
               </div>
@@ -331,6 +335,15 @@ export function createTerminalDock({
               activeTab = "output";
               store.setState({ lastResult: item }, { persist: false, notify: true });
             }
+          };
+        });
+        histSlot.querySelectorAll("[data-h-copy]").forEach((btn) => {
+          btn.onclick = async () => {
+            const item = history[Number(btn.getAttribute("data-h-copy"))];
+            const txt = (item && item.outputText) || "";
+            if (!txt) return showToast("该记录暂无输出可复制");
+            const ok = await copyTextSafe(txt);
+            showToast(ok ? `✅ 已复制 [${item.title}] 输出` : "复制失败");
           };
         });
         histSlot.querySelectorAll("[data-h-fill]").forEach((btn) => {

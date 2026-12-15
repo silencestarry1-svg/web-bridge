@@ -1138,9 +1138,12 @@ export function createWebOsView({
           ${
             showIgnLog
               ? `<div style="margin-top:10px">
-                   <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px">
+                   <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:4px">
                      <span style="font-size:11.5px;font-weight:600;color:var(--text-secondary)">📜 后端点火实时日志（自动持久化至 ~/.web-bridge/ignition.log）</span>
-                     <button type="button" class="btn btn-ghost btn-xs" id="wos-ign-log-to-term">📟 发到右侧终端</button>
+                     <div style="display:flex;gap:5px;align-items:center">
+                       <button type="button" class="btn btn-secondary btn-xs" id="wos-ign-log-copy">📋 复制日志</button>
+                       <button type="button" class="btn btn-ghost btn-xs" id="wos-ign-log-to-term">📟 发到右侧终端</button>
+                     </div>
                    </div>
                    <pre id="wos-ign-log-pre" class="ign-log-pre">${escapeHtml(ignLogText || "(等待点火输出...)")}</pre>
                  </div>`
@@ -1418,6 +1421,18 @@ export function createWebOsView({
       const pre = container.querySelector("#wos-ign-log-pre");
       if (pre) pre.scrollTop = pre.scrollHeight;
     };
+
+    const logCopyBtn = container.querySelector("#wos-ign-log-copy");
+    if (logCopyBtn) {
+      logCopyBtn.onclick = async () => {
+        const pre = container.querySelector("#wos-ign-log-pre");
+        const txt = (ignLogText || (pre && pre.textContent) || "").trim();
+        if (!txt || txt === "(等待点火输出...)") return showToast("暂无点火日志可复制");
+        const ok = await copyTextSafe(txt);
+        const lineCount = txt.split(/\r?\n/).length;
+        showToast(ok ? `✅ 已复制点火日志（${lineCount} 行）` : "复制失败，请手动选中日志按 Ctrl+C");
+      };
+    }
 
     const logToTerm = container.querySelector("#wos-ign-log-to-term");
     if (logToTerm) {

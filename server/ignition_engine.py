@@ -21,6 +21,7 @@ import json
 import os
 import queue
 import re
+import socket
 import subprocess
 import threading
 import time
@@ -851,9 +852,38 @@ class IgnitionOrchestrator:
                 except Exception as exc:
                     return False, str(exc)
 
+            def _probe_ssh_banner(port: int) -> str:
+                s = None
+                try:
+                    s = socket.create_connection(("127.0.0.1", int(port)), timeout=3)
+                    s.settimeout(3)
+                    raw = s.recv(128)
+                    return raw.decode("utf-8", errors="ignore").strip().splitlines()[0] if raw else ""
+                except Exception:
+                    return ""
+                finally:
+                    if s is not None:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+
+            def _ensure_ssh_firewall(port: int):
+                if not has_admin:
+                    return
+                try:
+                    fw_res = self.hooks["open_firewall_port"](port)
+                    if fw_res and fw_res.get("ok"):
+                        self._log("SSHD", f"🛡️ 防火墙 TCP {port} 规则已就绪 ({fw_res.get('output') or 'ok'})")
+                    else:
+                        self._log("SSHD", f"⚠️ 防火墙 TCP {port} 规则异常: {(fw_res or {}).get('output') or 'failed'}")
+                except Exception as exc:
+                    self._log("SSHD", f"⚠️ 防火墙 TCP {port} 跳过: {exc}")
+
             def _sync_keys_and_config(sshd_bin_dir: Path = None):
                 ssh_dir = home / ".ssh"
                 ssh_dir.mkdir(parents=True, exist_ok=True)
+                cur_user = os.environ.get("USERNAME") or "cloudgame0"
                 if ssh_cfg:
                     (ssh_dir / "config").write_text(ssh_cfg.rstrip() + "\r\n", encoding="utf-8")
                     self._log("SSHD", f"✅ 已写入 ~/.ssh/config -> {ssh_dir / 'config'}")
@@ -867,6 +897,13 @@ class IgnitionOrchestrator:
                             if k not in merged:
                                 merged.append(k)
                         ak_user.write_text("\r\n".join(merged) + "\r\n", encoding="utf-8")
+                        if os.name == "nt":
+                            subprocess.call(
+                                ["icacls.exe", str(ak_user), "/inheritance:r", "/grant:r", f"{cur_user}:F", "/grant:r", "*S-1-5-32-544:F", "/grant:r", "*S-1-5-18:F"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                creationflags=0x08000000,
+                            )
                         self._log("SSHD", f"✅ 已写入 {len(merged)} 条公钥 -> {ak_user}")
                         if has_admin:
                             prog_ssh = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "ssh"
@@ -879,7 +916,7 @@ class IgnitionOrchestrator:
                                     merged_a.append(k)
                             ak_admin.write_text("\r\n".join(merged_a) + "\r\n", encoding="utf-8")
                             subprocess.call(
-                                ["icacls.exe", str(ak_admin), "/inheritance:r", "/grant", "Administrators:F", "/grant", "SYSTEM:F"],
+                                ["icacls.exe", str(ak_admin), "/inheritance:r", "/grant:r", "*S-1-5-32-544:F", "/grant:r", "*S-1-5-18:F"],
                                 stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL,
                                 creationflags=0x08000000 if os.name == "nt" else 0,
@@ -892,9 +929,13 @@ class IgnitionOrchestrator:
 
             already_up = _is_port22_listening() and not force
             if already_up:
-                self._log("SSHD", "✅ 检测到端口 22 已在监听，执行快速公钥与 ~/.ssh/config 同步...")
-                self._update_stage(sid, detail="端口 22 已在线，正在同步授权公钥与 ~/.ssh/config...")
+                self._log("SSHD", "✅ 检测到端口 22 已在监听，执行快速公钥、防火墙与握手自检...")
+                self._update_stage(sid, detail="端口 22 已在线，正在同步授权公钥与防火墙...")
                 _sync_keys_and_config()
+                _ensure_ssh_firewall(22)
+                banner = _probe_ssh_banner(22)
+                if banner:
+                    self._log("SSHD", f"✅ SSH 本地握手验证通过 (127.0.0.1:22): {banner}")
                 username = os.environ.get("USERNAME") or "cloudgame0"
                 key_cnt = len([ln for ln in pub_keys.splitlines() if ln.strip() and not ln.strip().startswith("#")])
                 self._update_stage(
@@ -902,7 +943,7 @@ class IgnitionOrchestrator:
                     status="done",
                     finishedAt=int(time.time() * 1000),
                     detail=f"端口 22 监听中 · 已同步 {key_cnt} 条公钥",
-                    meta={"port": 22, "mode": "existing", "username": username, "keysCount": key_cnt, "listening": True},
+                    meta={"port": 22, "mode": "existing", "username": username, "keysCount": key_cnt, "listening": True, "banner": banner},
                 )
                 return
 
@@ -968,13 +1009,7 @@ class IgnitionOrchestrator:
 
             # 3. Sync keys, ~/.ssh/config, firewall TCP 22, DefaultShell, and User PATH
             _sync_keys_and_config(sshd_exe.parent)
-
-            if has_admin:
-                try:
-                    self.hooks["open_firewall_port"](22)
-                    self._log("SSHD", "🛡️ 防火墙 TCP 22 规则已就绪")
-                except Exception as exc:
-                    self._log("SSHD", f"⚠️ 防火墙 TCP 22 跳过: {exc}")
+            _ensure_ssh_firewall(22)
 
             listening = False
             sshd_mode = "service"
@@ -991,8 +1026,9 @@ class IgnitionOrchestrator:
                 esc_dir = str(sshd_exe.parent).replace("'", "''")
                 esc_inst = str(install_ps1).replace("'", "''")
                 esc_shell = shell_resolved.replace("'", "''")
+                esc_def_cfg = str(sshd_exe.parent / "sshd_config_default").replace("'", "''")
                 svc_setup_ps = (
-                    f"Add-PathIfMissing '{esc_dir}' | Out-Null\n"
+                    f"Add-SandboxUserPath @('{esc_dir}') | Out-Null\n"
                     f"New-Item -Path 'HKLM:\\SOFTWARE\\OpenSSH' -Force | Out-Null\n"
                     f"New-ItemProperty -Path 'HKLM:\\SOFTWARE\\OpenSSH' -Name DefaultShell -Value '{esc_shell}' -PropertyType String -Force | Out-Null\n"
                     f"$ErrorActionPreference = 'Continue'\n"
@@ -1005,10 +1041,15 @@ class IgnitionOrchestrator:
                     f"  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File '{esc_inst}' 2>&1 | Out-String | Write-Output\n"
                     f"}}\n"
                     f"$cfg = 'C:\\ProgramData\\ssh\\sshd_config'\n"
-                    f"if (Test-Path $cfg) {{\n"
-                    f"  $txt = Get-Content $cfg -Raw\n"
+                    f"if ((-not (Test-Path -LiteralPath $cfg)) -and (Test-Path -LiteralPath '{esc_def_cfg}')) {{\n"
+                    f"  New-Item -ItemType Directory -Force -Path 'C:\\ProgramData\\ssh' | Out-Null\n"
+                    f"  Copy-Item -LiteralPath '{esc_def_cfg}' -Destination $cfg -Force\n"
+                    f"}}\n"
+                    f"if (Test-Path -LiteralPath $cfg) {{\n"
+                    f"  $txt = [IO.File]::ReadAllText($cfg)\n"
+                    f"  $txt = $txt.TrimStart([char]0xFEFF)\n"
                     f"  $txt = $txt -replace '(?m)^#?PubkeyAuthentication\\s+.*','PubkeyAuthentication yes'\n"
-                    f"  Set-Content -Path $cfg -Value $txt -Encoding UTF8\n"
+                    f"  [IO.File]::WriteAllText($cfg, $txt, (New-Object Text.UTF8Encoding($false)))\n"
                     f"}}\n"
                     f"Set-Service -Name sshd -StartupType Automatic -ErrorAction SilentlyContinue\n"
                     f"try {{ Start-Service -Name sshd -ErrorAction Stop; Write-Output 'SVC_STARTED=1' }} catch {{ Write-Output ('SVC_START_ERR=' + $_.Exception.Message) }}\n"
@@ -1127,13 +1168,20 @@ class IgnitionOrchestrator:
 
             if listening:
                 listen_p = 2222 if sshd_mode == "standalone:2222" else 22
+                if listen_p != 22:
+                    _ensure_ssh_firewall(listen_p)
+                banner = _probe_ssh_banner(listen_p)
+                if banner:
+                    self._log("SSHD", f"✅ SSH 本地握手验证通过 (127.0.0.1:{listen_p}): {banner}")
+                else:
+                    self._log("SSHD", f"⚠️ 端口 {listen_p} 已监听但未读到 SSH-2.0 Banner（请检查 sshd 日志或防火墙）")
                 mode_lbl = "系统服务" if sshd_mode == "service" else f"便携独立守护 (:{listen_p})"
                 self._update_stage(
                     sid,
                     status="done",
                     finishedAt=int(time.time() * 1000),
                     detail=f"端口 {listen_p} 监听中 ({mode_lbl} · {sshd_origin}) · 已同步 {key_cnt} 条公钥",
-                    meta={"port": listen_p, "mode": sshd_mode, "origin": sshd_origin, "username": username, "keysCount": key_cnt, "listening": True},
+                    meta={"port": listen_p, "mode": sshd_mode, "origin": sshd_origin, "username": username, "keysCount": key_cnt, "listening": True, "banner": banner},
                 )
             else:
                 self._update_stage(

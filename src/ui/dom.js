@@ -35,9 +35,22 @@ export async function copyTextSafe(text) {
     ta.value = str;
     ta.setAttribute("readonly", "readonly");
     ta.style.position = "fixed";
-    ta.style.top = "-9999px";
+    ta.style.left = "0";
+    ta.style.top = "0";
+    ta.style.width = "2px";
+    ta.style.height = "2px";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
     document.body.appendChild(ta);
+    try {
+      ta.focus({ preventScroll: true });
+    } catch (_) {
+      ta.focus();
+    }
     ta.select();
+    try {
+      ta.setSelectionRange(0, str.length);
+    } catch (_) {}
     const ok = document.execCommand("copy");
     document.body.removeChild(ta);
     return Boolean(ok);

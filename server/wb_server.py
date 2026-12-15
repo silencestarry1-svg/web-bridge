@@ -45,7 +45,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "4.6.1"
+SERVER_VERSION = "4.6.2"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -1330,10 +1330,28 @@ def open_firewall_port(port: int) -> dict:
     port = max(1, min(65535, int(port)))
     rule_name = f"WebBridge-Agent-{port}"
     ps_cmd = (
-        f"if (-not (Get-NetFirewallRule -Name '{rule_name}' -ErrorAction SilentlyContinue)) {{ "
-        f"New-NetFirewallRule -Name '{rule_name}' -DisplayName 'Web Bridge Agent ({port})' "
-        f"-Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort {port} | Out-Null; "
-        f"'added' }} else {{ 'exists' }}"
+        f"$ErrorActionPreference = 'Stop'; "
+        f"$res = ''; "
+        f"try {{ "
+        f"  $r = Get-NetFirewallRule -Name '{rule_name}' -ErrorAction SilentlyContinue; "
+        f"  if (-not $r) {{ "
+        f"    New-NetFirewallRule -Name '{rule_name}' -DisplayName 'Web Bridge Agent ({port})' "
+        f"      -Enabled True -Direction Inbound -Protocol TCP -Action Allow -Profile Any -LocalPort {port} | Out-Null; "
+        f"    $res = 'added(Profile=Any)' "
+        f"  }} else {{ "
+        f"    Set-NetFirewallRule -Name '{rule_name}' -Enabled True -Profile Any -Action Allow -ErrorAction SilentlyContinue | Out-Null; "
+        f"    $res = 'verified(Profile=Any)' "
+        f"  }} "
+        f"}} catch {{ "
+        f"  & netsh.exe advfirewall firewall delete rule name='{rule_name}' 2>$null | Out-Null; "
+        f"  & netsh.exe advfirewall firewall add rule name='{rule_name}' dir=in action=allow protocol=TCP localport={port} profile=any 2>&1 | Out-Null; "
+        f"  if ($LASTEXITCODE -eq 0) {{ $res = 'netsh-added(Profile=Any)' }} else {{ Write-Output ('ERR:' + $_.Exception.Message); exit 1 }} "
+        f"}}; "
+        f"$blk = @(Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object {{ $_.LocalPort -eq '{port}' }} | "
+        f"  ForEach-Object {{ Get-NetFirewallRule -AssociatedNetFirewallPortFilter $_ -ErrorAction SilentlyContinue }} | "
+        f"  Where-Object {{ $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' -and $_.Enabled -eq 'True' }}); "
+        f"if ($blk.Count -gt 0) {{ $res += ' [WARN:block-rules=' + (($blk | ForEach-Object {{ $_.DisplayName }}) -join ',') + ']' }}; "
+        f"Write-Output $res"
     )
     args, tmp = build_shell_command(ps_cmd, "ps")
     try:
@@ -1342,7 +1360,7 @@ def open_firewall_port(port: int) -> dict:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             env=get_process_env(),
-            timeout=12,
+            timeout=15,
         )
         out = decode_console_line(proc.stdout).strip()
         return {"ok": proc.returncode == 0, "rule": rule_name, "port": port, "output": out}
@@ -1419,20 +1437,40 @@ def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_
             pass
         if log_cb:
             log_cb(f"downloading: {u}")
+        curl_rc = None
         if curl:
             try:
-                subprocess.run(
-                    [curl, "-fsSL", "--ssl-no-revoke", "--connect-timeout", "12", "--max-time", "300", "--retry", "1", "-A", ua, u, "-o", str(tmp)],
+                cp = subprocess.run(
+                    [
+                        curl,
+                        "-fsSL",
+                        "--ssl-no-revoke",
+                        "--connect-timeout",
+                        "8",
+                        "--speed-limit",
+                        "20480",
+                        "--speed-time",
+                        "15",
+                        "--max-time",
+                        "180",
+                        "-A",
+                        ua,
+                        u,
+                        "-o",
+                        str(tmp),
+                    ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=320,
+                    timeout=190,
                 )
+                curl_rc = cp.returncode
             except Exception as exc:
                 errors.append(f"{u} (curl: {exc})")
-        if not validate_downloaded_file(tmp, expected_type, min_bytes):
+        # Skip redundant urllib retry on the same stalled/timed-out mirror (curl exit 28/7) to fail over fast
+        if (not validate_downloaded_file(tmp, expected_type, min_bytes)) and (curl_rc not in (28, 7)):
             try:
                 req = urllib.request.Request(u, headers={"User-Agent": ua})
-                with urllib.request.urlopen(req, timeout=45) as resp, open(str(tmp), "wb") as out_f:
+                with urllib.request.urlopen(req, timeout=18) as resp, open(str(tmp), "wb") as out_f:
                     shutil.copyfileobj(resp, out_f)
             except Exception as exc:
                 errors.append(f"{u} (urllib: {exc})")

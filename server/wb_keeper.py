@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-KEEPER_VERSION = "4.5.2"
+KEEPER_VERSION = "4.6.2"
 STARTED_AT = time.time()
 
 AUTH_TOKEN = ""
@@ -594,7 +594,7 @@ RESCUE_HTML = """<!doctype html>
   button.okbtn{background:#059669;border-color:#10b981}
   button.warn{background:#b45309;border-color:#f59e0b}
   button:disabled{opacity:.5;cursor:not-allowed}
-  pre{background:#020617;color:#cbd5e1;padding:12px;border-radius:8px;overflow:auto;max-height:320px;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-all}
+  pre{background:#020617;color:#cbd5e1;padding:12px;border-radius:8px;overflow:auto;max-height:320px;font-size:12px;line-height:1.5;white-space:pre-wrap;word-break:break-all;user-select:text;-webkit-user-select:text}
   input{background:#0f172a;color:#f8fafc;border:1px solid #475569;border-radius:6px;padding:6px 9px;font-size:12.5px}
 </style>
 </head>
@@ -617,7 +617,10 @@ RESCUE_HTML = """<!doctype html>
     </div>
   </div>
   <div class="card">
-    <strong style="font-size:13.5px">📄 实时装机 / 升级日志 &amp; server.log</strong>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+      <strong style="font-size:13.5px">📄 实时装机 / 升级日志 &amp; server.log</strong>
+      <button id="btn-copy-log" style="padding:4px 10px;font-size:12px">📋 复制日志</button>
+    </div>
     <pre id="out">加载中...</pre>
   </div>
 </div>
@@ -668,6 +671,25 @@ async function act(path, label, extra){
   }
 }
 document.getElementById('btn-refresh').onclick = refresh;
+document.getElementById('btn-copy-log').onclick = async () => {
+  const txt = document.getElementById('out').textContent || '';
+  const btn = document.getElementById('btn-copy-log');
+  let ok = false;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try { await navigator.clipboard.writeText(txt); ok = true; } catch (_) {}
+  }
+  if (!ok) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = txt; ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0';
+      document.body.appendChild(ta); ta.focus(); ta.select();
+      ok = document.execCommand('copy'); document.body.removeChild(ta);
+    } catch (_) {}
+  }
+  btn.textContent = ok ? '✅ 已复制日志' : '❌ 复制失败';
+  setTimeout(() => { btn.textContent = '📋 复制日志'; }, 2000);
+};
 document.getElementById('btn-restart').onclick = () => act('/api/keeper/restart', '重启 WebOS');
 document.getElementById('btn-rollback').onclick = () => act('/api/keeper/rollback', '回滚上一版');
 document.getElementById('btn-upgrade').onclick = () => act('/api/keeper/upgrade', '原子拉取最新版', {async: true});

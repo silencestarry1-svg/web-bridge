@@ -499,6 +499,7 @@ try { Start-Service sshd -ErrorAction Stop; Write-Output '[ok] Scoop sshd starte
 function Get-TailscaleExe {
     $uHome = Get-SandboxUserHome
     foreach ($p in @(
+        (Join-Path $uHome 'Tools\tailscale\tailscale.exe'),
         (Join-Path $uHome 'scoop\apps\tailscale\current\tailscale.exe'),
         (Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'),
         (Join-Path $uHome 'scoop\shims\tailscale.exe')
@@ -513,12 +514,137 @@ function Get-TailscaleExe {
 function Get-TailscaledExe {
     $uHome = Get-SandboxUserHome
     foreach ($p in @(
+        (Join-Path $uHome 'Tools\tailscale\tailscaled.exe'),
         (Join-Path $uHome 'scoop\apps\tailscale\current\tailscaled.exe'),
         (Join-Path $env:ProgramFiles 'Tailscale\tailscaled.exe')
     )) {
         if (Test-Path -LiteralPath $p) { return $p }
     }
     throw "未找到 tailscaled.exe，请先执行: wb tailscale"
+}
+
+# Ignition userspace daemon (authoritative): same named pipe / state dir as server/ignition_engine.py
+function Test-WbUserspaceTsPipe {
+    try {
+        foreach ($n in [System.IO.Directory]::GetFiles('\\.\pipe\')) {
+            if ($n -like '*wb-tailscale-userspace') { return $true }
+        }
+    } catch {}
+    return $false
+}
+
+# Every CLI call must target the userspace pipe while it is alive; otherwise tailscale.exe
+# would talk to the Windows service socket (absent, or a conflicting second daemon).
+function Get-TailscaleCliPrefix {
+    if (Test-WbUserspaceTsPipe) { return @('--socket=\\.\pipe\wb-tailscale-userspace') }
+    return @()
+}
+
+function Get-TailscaledCandidates {
+    $uHome = Get-SandboxUserHome
+    $out = @()
+    foreach ($p in @(
+        (Join-Path $uHome 'Tools\tailscale\tailscaled.exe'),
+        (Join-Path $uHome 'scoop\apps\tailscale\current\tailscaled.exe'),
+        (Join-Path $env:ProgramFiles 'Tailscale\tailscaled.exe')
+    )) {
+        if ($p -and (Test-Path -LiteralPath $p)) { $out += $p }
+    }
+    if ($out.Count -eq 0) {
+        $cmd = Get-Command tailscaled.exe -ErrorAction SilentlyContinue
+        if ($cmd) { $out += $cmd.Source }
+    }
+    return $out
+}
+
+# Service mode (Scoop/MSI install) keeps its login state in ProgramData; userspace uses
+# ~/.web-bridge/tailscale. Copy the state over when switching so the node stays logged in
+# instead of coming up "Logged out" and looking like Tailscale is off.
+function Sync-TailscaleServiceStateToUserspace {
+    $uHome = Get-SandboxUserHome
+    $stateDir = Join-Path $uHome '.web-bridge\tailscale'
+    New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+    $svcState = Join-Path $env:ProgramData 'Tailscale\tailscaled.state'
+    $usState = Join-Path $stateDir 'tailscaled.state'
+    try {
+        if (-not (Test-Path -LiteralPath $svcState)) { return }
+        $svcLen = (Get-Item -LiteralPath $svcState).Length
+        $usLen = 0
+        if (Test-Path -LiteralPath $usState) { $usLen = (Get-Item -LiteralPath $usState).Length }
+        # A logged-out state file is tiny (<1 KB); a logged-in one carries keys/prefs (several KB).
+        if ($svcLen -ge 1024 -and $usLen -lt 1024) {
+            if ($usLen -gt 0) { Copy-Item -LiteralPath $usState -Destination ($usState + '.bak') -Force -ErrorAction SilentlyContinue }
+            Copy-Item -LiteralPath $svcState -Destination $usState -Force -ErrorAction Stop
+            Write-Host "已把系统服务 Tailscale 的登录态迁移到用户态（保留原节点身份，无需重新登录）" -ForegroundColor Green
+        }
+    } catch {
+        Write-Host ("迁移系统服务登录态失败（可忽略）: " + $_.Exception.Message) -ForegroundColor Yellow
+    }
+}
+
+function Start-WbUserspaceTailscaled {
+    $uHome = Get-SandboxUserHome
+    if (Test-WbUserspaceTsPipe) { return $true }
+    $candidates = @(Get-TailscaledCandidates)
+    if ($candidates.Count -eq 0) { return $false }
+
+    $svc = Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue
+    if ($svc) {
+        if ($svc.Status -eq 'Running') {
+            try {
+                Stop-Service -Name 'Tailscale' -Force -ErrorAction Stop
+                Write-Host "已停止 Windows 系统服务 Tailscale，避免与用户态 daemon 冲突" -ForegroundColor Yellow
+            } catch {
+                Write-Host ("停止系统服务 Tailscale 失败: " + $_.Exception.Message) -ForegroundColor Yellow
+            }
+        }
+        # Userspace is authoritative: never let the old service auto-start at boot and grab the node key again.
+        try { Set-Service -Name 'Tailscale' -StartupType Manual -ErrorAction SilentlyContinue } catch {}
+        $svcNow = Get-Service -Name 'Tailscale' -ErrorAction SilentlyContinue
+        if ($svcNow -and $svcNow.Status -eq 'Running') {
+            Write-Host "系统服务 Tailscale 仍在运行，无法切换用户态（可能权限不足）" -ForegroundColor Red
+            return $false
+        }
+    }
+
+    $stateDir = Join-Path $uHome '.web-bridge\tailscale'
+    New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+    Sync-TailscaleServiceStateToUserspace
+
+    $binDir = Join-Path $uHome 'Tools\bin'
+    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    $socketArg = '--socket=\\.\pipe\wb-tailscale-userspace'
+    $argLine = "--windows-mode=dev --tun=userspace-networking --statedir=`"$stateDir`" $socketArg --socks5-server=127.0.0.1:1055 --outbound-http-proxy-listen=127.0.0.1:1056 --port=0"
+    foreach ($tsd in $candidates) {
+        $proc = $null
+        try {
+            $proc = Start-Process -FilePath $tsd -ArgumentList $argLine -WindowStyle Hidden -PassThru -ErrorAction Stop
+        } catch {
+            Write-Host ("启动失败 " + $tsd + ": " + $_.Exception.Message) -ForegroundColor Yellow
+            continue
+        }
+        $started = $false
+        for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 250
+            if (Test-WbUserspaceTsPipe) { $started = $true; break }
+            if ($proc -and $proc.HasExited) { break }
+        }
+        if ($started) {
+            # Prefer the CLI that sits next to the daemon binary that actually started.
+            $okTs = Join-Path (Split-Path -Parent $tsd) 'tailscale.exe'
+            if (-not (Test-Path -LiteralPath $okTs)) { try { $okTs = Get-TailscaleExe } catch { $okTs = $tsd } }
+            $wrapper = "@echo off`r`n`"$okTs`" $socketArg %*`r`n"
+            try {
+                [IO.File]::WriteAllText((Join-Path $binDir 'ts.cmd'), $wrapper, (New-Object System.Text.UTF8Encoding($false)))
+                # Shadow the scoop shim so a plain `tailscale` in a workbench terminal also targets the userspace pipe.
+                [IO.File]::WriteAllText((Join-Path $binDir 'tailscale.cmd'), $wrapper, (New-Object System.Text.UTF8Encoding($false)))
+            } catch {}
+            return $true
+        }
+        Write-Host ("该二进制未能拉起用户态 tailscaled，尝试下一个候选: " + $tsd) -ForegroundColor Yellow
+        if ($proc -and -not $proc.HasExited) { try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {} }
+    }
+    return $false
 }
 
 # 统一出口：所有 tailscale 子命令都走这里，保证「无输出」被翻译成人话，
@@ -531,10 +657,11 @@ function Invoke-TailscaleCli {
         [switch]$AllowEmpty
     )
     $ts = Get-TailscaleExe
+    $cliArgs = @(Get-TailscaleCliPrefix) + @($Arguments)
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $out = (& $ts @Arguments 2>&1)
+        $out = (& $ts @cliArgs 2>&1)
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prev
@@ -551,56 +678,84 @@ function Invoke-TailscaleCli {
 }
 
 function Install-TailscaleDaemon {
-    # 已经装过就别再走一遍 Scoop 引导：这张卡会被反复点，重复装一次要几分钟
-    $tsdExe = $null
-    try { $tsdExe = Get-TailscaledExe } catch {}
+    # Install method (Scoop or direct download) only OBTAINS the binaries.
+    # The daemon is ALWAYS started in userspace-networking mode (no Wintun driver, no Windows service):
+    # registering the system service (install-system-daemon / Start-Service Tailscale) requires a kernel
+    # driver and drops the cloud sandbox network, so it must never run here.
+    if (Test-WbUserspaceTsPipe) {
+        Write-Host "检测到用户态 Tailscale（免驱动）正在运行，直接复用，跳过重复安装" -ForegroundColor Green
+        return
+    }
+    $uHome = Get-SandboxUserHome
+    $portableTsd = Join-Path $uHome 'Tools\tailscale\tailscaled.exe'
+    if (-not (Test-Path -LiteralPath $portableTsd)) {
+        # 已经装过就别再走一遍 Scoop 引导：这张卡会被反复点，重复装一次要几分钟
+        $tsdExe = $null
+        try { $tsdExe = Get-TailscaledExe } catch {}
 
-    if (-not $tsdExe) {
-        $scoopPs1 = Ensure-ScoopCore
-        Ensure-ScoopBuckets @('main', 'extras')
-        & $scoopPs1 install --no-update-scoop 7zip dark sudo
+        if (-not $tsdExe) {
+            $scoopPs1 = Ensure-ScoopCore
+            Ensure-ScoopBuckets @('main', 'extras')
+            & $scoopPs1 install --no-update-scoop 7zip dark sudo
 
-        Write-Step "安装 Tailscale"
+            Write-Step "安装 Tailscale"
+            $scoopTsd = Join-Path $uHome 'scoop\apps\tailscale\current\tailscaled.exe'
+            if (-not (Test-Path -LiteralPath $scoopTsd)) {
+                $escapedScoop = $scoopPs1.Replace("'", "''")
+                Invoke-ElevatedBlock "& '$escapedScoop' install --no-update-scoop extras/tailscale"
+            }
+
+            if (-not (Test-Path -LiteralPath $scoopTsd)) {
+                # Scoop 版不可用：直连官方 MSI 仅做管理解包 (msiexec /a) 到便携目录，不执行 /i 安装，
+                # 这样不会注册 Tailscale 系统服务 / Wintun 驱动（避免沙箱掉线）。
+                Write-Host "Scoop 版不可用，回退官方 MSI 便携解包..." -ForegroundColor Yellow
+                $msi = Join-Path (Get-SandboxDownloadsDir) 'tailscale-setup-latest-amd64.msi'
+                Invoke-RobustDownload -Urls @('https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi') -DestPath $msi -ExpectedType 'MSI' -MinBytes 20000000 | Out-Null
+                $escExtract = Join-Path $uHome 'Tools\tailscale-extract'
+                $escTools = Join-Path $uHome 'Tools\tailscale'
+                $escapedMsi = $msi.Replace("'", "''")
+                $qExtract = $escExtract.Replace("'", "''")
+                $qTools = $escTools.Replace("'", "''")
+                $msiCmd = "Remove-Item -LiteralPath '$qExtract' -Recurse -Force -EA SilentlyContinue; New-Item -ItemType Directory -Force -Path '$qExtract','$qTools' | Out-Null; Start-Process 'msiexec.exe' -ArgumentList '/a','$escapedMsi','/qn','TARGETDIR=$qExtract' -Wait"
+                Invoke-ElevatedBlock $msiCmd
+                foreach ($bn in @('tailscale.exe', 'tailscaled.exe')) {
+                    $found = Get-ChildItem -LiteralPath $escExtract -Recurse -Filter $bn -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($found) { Copy-Item -LiteralPath $found.FullName -Destination (Join-Path $escTools $bn) -Force }
+                }
+                Remove-Item -LiteralPath $escExtract -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        } else {
+            Write-Host "已检测到 tailscaled：$tsdExe，跳过安装" -ForegroundColor Green
+        }
+    }
+
+    Write-Step "启动用户态 tailscaled（免驱动 · 不注册 Windows 系统服务）"
+    if (-not (Start-WbUserspaceTailscaled)) {
+        # Existing binaries (e.g. an incomplete portable extract) failed to start: fetch the
+        # official binaries through Scoop as a fallback source, still running them in userspace.
         $uHome = Get-SandboxUserHome
         $scoopTsd = Join-Path $uHome 'scoop\apps\tailscale\current\tailscaled.exe'
         if (-not (Test-Path -LiteralPath $scoopTsd)) {
-            $escapedScoop = $scoopPs1.Replace("'", "''")
-            Invoke-ElevatedBlock "& '$escapedScoop' install --no-update-scoop extras/tailscale"
+            Write-Host "现有二进制无法拉起用户态 daemon，尝试用 Scoop 补齐二进制（仍为免驱动用户态）..." -ForegroundColor Yellow
+            try {
+                $scoopPs1 = Ensure-ScoopCore
+                Ensure-ScoopBuckets @('main', 'extras')
+                $escapedScoop = $scoopPs1.Replace("'", "''")
+                Invoke-ElevatedBlock "& '$escapedScoop' install --no-update-scoop extras/tailscale"
+            } catch {
+                Write-Host ("Scoop 兜底安装失败: " + $_.Exception.Message) -ForegroundColor Yellow
+            }
         }
-
-        if (-not (Test-Path -LiteralPath $scoopTsd)) {
-            # Scoop 没解出 MSI 时直接装官方 MSI。用 -latest- 而不是钉死版本号，
-            # 否则这里迟早指向一个已下架的旧包。
-            Write-Host "Scoop 版不可用，回退官方 MSI..." -ForegroundColor Yellow
-            $msi = Join-Path (Get-SandboxDownloadsDir) 'tailscale-setup-latest-amd64.msi'
-            Invoke-RobustDownload -Urls @('https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi') -DestPath $msi -ExpectedType 'MSI' -MinBytes 20000000 | Out-Null
-            $escapedMsi = $msi.Replace("'", "''")
-            Invoke-ElevatedBlock "Start-Process 'msiexec.exe' -ArgumentList '/i','$escapedMsi','/qn','/norestart','TS_NOLAUNCH=1','TS_UNATTENDEDMODE=always' -Wait"
-            try { Stop-Process -Name 'tailscale-ipn' -Force -ErrorAction SilentlyContinue } catch {}
+        if (-not (Start-WbUserspaceTailscaled)) {
+            throw "用户态 tailscaled 启动失败（未安装任何驱动 / 系统服务）。可运行 wb ts-status 或查看 $uHome\.web-bridge\services\tailscale-userspace.log"
         }
-        $tsdExe = Get-TailscaledExe
-    } else {
-        Write-Host "已检测到 tailscaled：$tsdExe，跳过安装" -ForegroundColor Green
     }
-
-    Write-Step "注册并启动 tailscaled 系统服务"
-    $escapedTsd = $tsdExe.Replace("'", "''")
-    $svcCode = @"
-if (-not (Get-Service Tailscale -ErrorAction SilentlyContinue)) {
-    & '$escapedTsd' install-system-daemon
-}
-try { Set-Service -Name Tailscale -StartupType Automatic -ErrorAction Stop } catch { Write-Output ('startup type failed: ' + `$_.Exception.Message) }
-if ((Get-Service Tailscale -ErrorAction SilentlyContinue).Status -ne 'Running') {
-    try { Start-Service Tailscale -ErrorAction Stop } catch { Write-Output ('start failed: ' + `$_.Exception.Message) }
-}
-"@
-    Invoke-ElevatedBlock $svcCode
-    Get-Service Tailscale -ErrorAction SilentlyContinue | Select-Object Name, Status, StartType | Format-Table -AutoSize
+    Write-Host "用户态 tailscaled 已就绪（\\.\pipe\wb-tailscale-userspace · SOCKS5 127.0.0.1:1055 · HTTP 127.0.0.1:1056）" -ForegroundColor Green
 }
 
 function Connect-Tailscale([string]$Key = '', [string]$HostName = '', [switch]$AcceptRoutes, [switch]$EnableSsh) {
     $ts = Get-TailscaleExe
-    $cliArgs = @('up', '--accept-dns=false')
+    $cliArgs = @(Get-TailscaleCliPrefix) + @('up', '--accept-dns=false')
     if ($Key.Trim()) { $cliArgs += @('--auth-key', $Key.Trim(), '--unattended') }
     if ($HostName.Trim()) { $cliArgs += @('--hostname', $HostName.Trim()) }
     if ($AcceptRoutes) { $cliArgs += '--accept-routes' }

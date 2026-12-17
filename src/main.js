@@ -26,6 +26,7 @@ import {
   assembleCatalog,
   buildPreludePreamble
 } from "./core/template-engine.js";
+import { executeFrontendTemplate, previewFrontendTemplate } from "./core/frontend-lab.js";
 import { showToast } from "./ui/dom.js";
 import { setSessionSshClientKey } from "./core/vault.js";
 import { createTopbar } from "./ui/topbar.js";
@@ -546,6 +547,64 @@ async function bootstrapApp() {
       store.addHistoryEntry(result);
       return result;
     });
+  }
+
+  async function runFrontendTemplate({ template, values } = {}) {
+    if (!template) return null;
+    const timestamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+    const startedAt = performance.now();
+    const taskId = "fe_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6);
+    const commandPreview = previewFrontendTemplate(template, values || {});
+    const headerPrefix = `$ [${timestamp}] ${template.title} (Frontend · 纯前端/无需后端)\n${"─".repeat(44)}\n`;
+
+    store.setState(
+      {
+        runningTask: {
+          taskId,
+          title: template.title,
+          backend: "frontend",
+          startedAt: Date.now(),
+          liveText: headerPrefix + "⏳ 正在浏览器内执行（不请求后端）...\n"
+        },
+        mobilePane: window.innerWidth <= 960 ? "terminal" : store.getState().mobilePane
+      },
+      { persist: false, notify: true }
+    );
+    if (terminalDock) terminalDock.showOutputTab();
+
+    const res = await executeFrontendTemplate(template, values || {}, {
+      onLog: (text) => {
+        const cur = store.getState().runningTask;
+        if (cur && cur.taskId === taskId) {
+          cur.liveText = headerPrefix + text;
+          if (terminalDock) terminalDock.updateLiveOutput(cur.liveText);
+        }
+      }
+    });
+
+    const result = {
+      id: taskId,
+      backend: "frontend",
+      ok: Boolean(res.ok),
+      httpStatus: 0,
+      exitCode: res.ok ? 0 : 1,
+      durationMs: Math.round(performance.now() - startedAt),
+      timestamp,
+      title: template.title,
+      apiLabel: "Frontend · 纯前端",
+      baseUrl: "",
+      cwd: "",
+      command: commandPreview,
+      outputText: res.outputText || "",
+      rawText: res.outputText || "",
+      rawJson: null,
+      isJson: false,
+      diagnostics: null
+    };
+    store.setState({ runningTask: null }, { persist: false, notify: false });
+    store.addHistoryEntry(result);
+    if (terminalDock) terminalDock.showOutputTab();
+    return result;
   }
 
   async function upgradeOwnServer({ port, token } = {}) {
@@ -1163,6 +1222,7 @@ async function bootstrapApp() {
     store,
     getCatalog: () => catalog,
     onRunCommand: (opts) => runCommand(opts),
+    onRunFrontend: (opts) => runFrontendTemplate(opts),
     onRunMultiThreadDeploy: (opts) => runMultiThreadDeploy(opts),
     onSendToTerminal: ({ command, shell }) => {
       terminalDock.setDraft(command, shell);

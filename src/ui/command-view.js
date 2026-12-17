@@ -4,12 +4,14 @@ import {
   compileTemplateCommand,
   shouldRequireConfirm
 } from "../core/template-engine.js";
+import { isFrontendTemplate, previewFrontendTemplate } from "../core/frontend-lab.js";
 
 export function createCommandView({
   container,
   store,
   getCatalog,
   onRunCommand,
+  onRunFrontend,
   onRunMultiThreadDeploy,
   onSendToTerminal,
   onOpenDeployCenter
@@ -220,10 +222,31 @@ export function createCommandView({
     `;
   }
 
+  function buildPreviewText(tpl, vals, strictTm) {
+    if (isFrontendTemplate(tpl)) {
+      return previewFrontendTemplate(tpl, vals);
+    }
+    try {
+      return compileTemplateCommand(tpl, vals, { includePrelude: false, strictTaskManager: strictTm });
+    } catch (e) {
+      return "# " + e.message;
+    }
+  }
+
   function executeTemplate(tpl) {
     const state = store.getState();
     const savedVals = state.paramValues[tpl.id] || {};
     const vals = getDefaultParamsForTemplate(tpl, savedVals);
+
+    // Pure-frontend templates (api: "frontend") run entirely in the browser — never touch :18999 / :59997
+    if (isFrontendTemplate(tpl)) {
+      if (typeof onRunFrontend === "function") {
+        onRunFrontend({ template: tpl, values: vals });
+      } else {
+        showToast("当前环境不支持纯前端执行");
+      }
+      return;
+    }
 
     // If this is the unified software deploy card and :18999 is online, run true Python ThreadPoolExecutor deploy!
     if (
@@ -285,15 +308,11 @@ export function createCommandView({
     const isStarred = state.favorites.includes(tpl.id);
     const needConfirm = shouldRequireConfirm(tpl, vals);
     const isArmed = armedId === tpl.id;
-    const isRunning = Boolean(state.runningTask);
+    const isFe = isFrontendTemplate(tpl);
+    const isRunning = Boolean(state.runningTask) && !isFe;
     const strictTm = state.backendMode === "taskmanager";
 
-    let previewText = "";
-    try {
-      previewText = compileTemplateCommand(tpl, vals, { includePrelude: false, strictTaskManager: strictTm });
-    } catch (e) {
-      previewText = "# " + e.message;
-    }
+    const previewText = buildPreviewText(tpl, vals, strictTm);
 
     inspectorSlot.innerHTML = `
       <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:8px">
@@ -308,10 +327,22 @@ export function createCommandView({
 
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
         <span class="badge badge-blue">${escapeHtml(tpl.groupIcon || "📦")} ${escapeHtml(tpl.groupName || "")}</span>
-        <span class="badge">${tpl.api === "cmd-exec" ? "CMD" : "PowerShell"}</span>
-        ${tpl.usePrelude ? `<span class="badge">prelude</span>` : ""}
+        ${
+          isFe
+            ? `<span class="badge badge-green">🧩 纯前端 · 无需后端</span>`
+            : `<span class="badge">${tpl.api === "cmd-exec" ? "CMD" : "PowerShell"}</span>`
+        }
+        ${tpl.usePrelude && !isFe ? `<span class="badge">prelude</span>` : ""}
         ${needConfirm ? `<span class="badge badge-red" id="insp-confirm-badge">需二次确认</span>` : `<span class="badge badge-red" id="insp-confirm-badge" style="display:none">需二次确认</span>`}
       </div>
+
+      ${
+        isFe
+          ? `<div style="background:#ecfdf5;border:1px solid #a7f3d0;border-radius:7px;padding:8px 10px;font-size:12px;color:#065f46">
+               💡 此卡片完全在浏览器内执行，<strong>不会请求 :18999 / :59997 后端</strong>；即使后端不可达（沙箱/静态预览）也能运行，结果输出到右侧终端。
+             </div>`
+          : ""
+      }
 
       ${
         tpl.openDeployCenter
@@ -338,13 +369,17 @@ export function createCommandView({
           style="flex:1;min-height:38px"
           ${isRunning ? "disabled" : ""}
         >
-          ${isRunning ? "⏳ 终端执行中..." : isArmed ? "⚠️ 再点一次确认执行" : "▶ 执行到右侧终端"}
+          ${isRunning ? "⏳ 终端执行中..." : isArmed ? "⚠️ 再点一次确认执行" : isFe ? "▶ 在浏览器内执行（无需后端）" : "▶ 执行到右侧终端"}
         </button>
-        <button type="button" class="btn btn-secondary" id="insp-draft" title="填入右侧终端输入框以便手动微调">↗ 填入终端</button>
+        ${
+          isFe
+            ? ""
+            : `<button type="button" class="btn btn-secondary" id="insp-draft" title="填入右侧终端输入框以便手动微调">↗ 填入终端</button>`
+        }
       </div>
 
       <div style="display:flex;gap:6px;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:10px">
-        <button type="button" class="btn btn-ghost btn-xs" id="insp-toggle-preview">${showPreview ? "隐藏命令源码" : "{ } 查看命令源码"}</button>
+        <button type="button" class="btn btn-ghost btn-xs" id="insp-toggle-preview">${showPreview ? "隐藏命令源码" : isFe ? "{ } 查看动作说明" : "{ } 查看命令源码"}</button>
         <button type="button" class="btn btn-ghost btn-xs" id="insp-edit">${tpl.isCustom ? "✎ 编辑/删除模板" : "⧉ 克隆为自定义模板"}</button>
       </div>
 
@@ -361,14 +396,7 @@ export function createCommandView({
         const nextVals = getDefaultParamsForTemplate(tpl, store.getState().paramValues[tpl.id] || {});
         const pre = inspectorSlot.querySelector("#insp-preview");
         if (pre) {
-          try {
-            pre.textContent = compileTemplateCommand(tpl, nextVals, {
-              includePrelude: false,
-              strictTaskManager: store.getState().backendMode === "taskmanager"
-            });
-          } catch (e) {
-            pre.textContent = "# " + e.message;
-          }
+          pre.textContent = buildPreviewText(tpl, nextVals, store.getState().backendMode === "taskmanager");
         }
         const badge = inspectorSlot.querySelector("#insp-confirm-badge");
         if (badge) {
@@ -405,14 +433,7 @@ export function createCommandView({
       const nextVals = getDefaultParamsForTemplate(tpl, store.getState().paramValues[tpl.id] || {});
       const pre = inspectorSlot.querySelector("#insp-preview");
       if (pre) {
-        try {
-          pre.textContent = compileTemplateCommand(tpl, nextVals, {
-            includePrelude: false,
-            strictTaskManager: store.getState().backendMode === "taskmanager"
-          });
-        } catch (e) {
-          pre.textContent = "# " + e.message;
-        }
+        pre.textContent = buildPreviewText(tpl, nextVals, store.getState().backendMode === "taskmanager");
       }
     };
 
@@ -490,18 +511,21 @@ export function createCommandView({
       renderInspector(tpl, store.getState());
     };
 
-    inspectorSlot.querySelector("#insp-draft").onclick = () => {
-      try {
-        const curVals = store.getState().paramValues[tpl.id] || {};
-        const cmd = compileTemplateCommand(tpl, curVals, {
-          includePrelude: true,
-          strictTaskManager: false
-        });
-        onSendToTerminal({ command: cmd, shell: tpl.api === "cmd-exec" ? "cmd" : "ps" });
-      } catch (err) {
-        showToast(err.message);
-      }
-    };
+    const draftBtn = inspectorSlot.querySelector("#insp-draft");
+    if (draftBtn) {
+      draftBtn.onclick = () => {
+        try {
+          const curVals = store.getState().paramValues[tpl.id] || {};
+          const cmd = compileTemplateCommand(tpl, curVals, {
+            includePrelude: true,
+            strictTaskManager: false
+          });
+          onSendToTerminal({ command: cmd, shell: tpl.api === "cmd-exec" ? "cmd" : "ps" });
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    }
 
     inspectorSlot.querySelector("#insp-edit").onclick = () => {
       if (tpl.isCustom) {
@@ -585,13 +609,14 @@ export function createCommandView({
           const isStar = state.favorites.includes(tpl.id);
           const hasParams = Array.isArray(tpl.params) && tpl.params.length > 0;
           const needConfirm = Boolean(tpl.confirm || tpl.confirmWhen);
+          const rowFe = isFrontendTemplate(tpl);
           return `
             <div class="cmd-row ${isSel ? "selected" : ""}" data-select-id="${escapeHtml(tpl.id)}">
               <div class="cmd-row-main">
                 <div class="cmd-row-title">${escapeHtml(tpl.title)}</div>
                 <div class="cmd-row-meta">
                   <span>${escapeHtml(tpl.groupIcon || "📦")} ${escapeHtml(tpl.groupName || "")}</span>
-                  ${hasParams ? `<span>· ${tpl.params.length} 参数</span>` : `<span>· 一键直执</span>`}
+                  ${rowFe ? `<span style="color:#047857">· 纯前端/离线</span>` : hasParams ? `<span>· ${tpl.params.length} 参数</span>` : `<span>· 一键直执</span>`}
                   ${needConfirm ? `<span style="color:#dc2626">· 需确认</span>` : ""}
                 </div>
               </div>

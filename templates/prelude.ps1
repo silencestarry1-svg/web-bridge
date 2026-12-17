@@ -319,6 +319,7 @@ function Ensure-ScoopBucketsReady([string[]]$BucketNames = @('main','extras','ve
 # Resolve the tailscale.exe that is actually present, so templates stay one-liners.
 function Get-TailscaleExe {
     $candidates = @(
+        (Join-Path (Get-SandboxUserHome) 'Tools\tailscale\tailscale.exe'),
         (Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'),
         (Join-Path ${env:ProgramFiles(x86)} 'Tailscale\tailscale.exe'),
         (Join-Path (Get-SandboxUserHome) 'scoop\shims\tailscale.exe'),
@@ -333,6 +334,22 @@ function Get-TailscaleExe {
     $g = Get-Command tailscale.exe -ErrorAction SilentlyContinue
     if ($g) { return $g.Source }
     throw 'tailscale not installed, run the install template first'
+}
+
+# Ignition runs Tailscale in userspace-networking mode (no Wintun driver, no Windows
+# service) and listens on a dedicated named pipe. When that pipe is alive every CLI
+# call must target it explicitly, otherwise tailscale.exe talks to the (absent or
+# conflicting) system service socket. Returns @('--socket=...') or an empty array.
+function Get-TailscaleCliPrefix {
+    $us = '\\.\pipe\wb-tailscale-userspace'
+    try {
+        foreach ($n in [System.IO.Directory]::GetFiles('\\.\pipe\')) {
+            if ($n -like '*wb-tailscale-userspace') { return @("--socket=$us") }
+        }
+    } catch {}
+    $sockFile = Join-Path (Get-SandboxUserHome) '.web-bridge\tailscale\tailscaled.sock'
+    if (Test-Path -LiteralPath $sockFile) { return @("--socket=$sockFile") }
+    return @()
 }
 
 # Known application registry. One place to add an entry; used by both the list and

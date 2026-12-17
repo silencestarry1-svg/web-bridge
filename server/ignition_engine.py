@@ -502,15 +502,27 @@ class IgnitionOrchestrator:
                 try:
                     self._log("Tailscale", f"正在配置 Tailscale Serve HTTP :80 -> 127.0.0.1:{listen_port} ...")
                     self._run_ps_prelude(
-                        f"$t=Get-TailscaleExe; & $t serve --http=80 --bg 'http://127.0.0.1:{listen_port}' 2>&1 | Out-String | Write-Output",
+                        f"$t=Get-TailscaleExe;$pfx=Get-TailscaleCliPrefix; & $t @pfx serve --http=80 --bg 'http://127.0.0.1:{listen_port}' 2>&1 | Out-String | Write-Output",
                         "Tailscale",
                         timeout_sec=45,
                     )
                 except Exception as exc:
                     self._log("Tailscale", f"⚠️ Tailscale Serve 跳过: {exc}")
 
-            # Fast idempotent path: already running with 100.x IP (either Admin service or Userspace!)
-            if cur.get("installed") and cur.get("backendState") == "Running" and str(cur.get("selfIp") or "").startswith("100.") and not force:
+            has_admin = bool(self.hooks.get("is_admin", lambda: True)())
+            ts_mode_pref = str(cfg.get("tailscaleMode") or "userspace").strip().lower()
+            want_userspace = (ts_mode_pref == "userspace") or (ts_mode_pref == "auto" and not has_admin)
+
+            # Fast idempotent path: already running with 100.x IP. When userspace is preferred but
+            # the live daemon is the Windows service (Scoop/MSI leftover), fall through so we can
+            # stop it, migrate its login state and switch to userspace (no Wintun driver).
+            if (
+                cur.get("installed")
+                and cur.get("backendState") == "Running"
+                and str(cur.get("selfIp") or "").startswith("100.")
+                and not force
+                and not (want_userspace and (cur.get("mode") or "service") == "service")
+            ):
                 ip = cur["selfIp"]
                 peers_on = cur.get("onlinePeers", 0)
                 cur_mode = cur.get("mode") or "service"
@@ -533,9 +545,22 @@ class IgnitionOrchestrator:
                 )
                 return
 
-            has_admin = bool(self.hooks.get("is_admin", lambda: True)())
-            ts_mode_pref = str(cfg.get("tailscaleMode") or "userspace").strip().lower()
-            use_userspace = (ts_mode_pref == "userspace") or (ts_mode_pref == "auto" and not has_admin)
+            use_userspace = want_userspace
+
+            # Userspace is the authoritative mode. A Windows service daemon (left over from a
+            # Scoop/MSI install) would compete for the same node identity, so stop it first.
+            # If it cannot be stopped (e.g. non-admin), reuse it instead of starting a second daemon.
+            if use_userspace and os.name == "nt":
+                stop_svc = self.hooks.get("stop_windows_tailscale_service")
+                if stop_svc:
+                    try:
+                        if stop_svc():
+                            self._log("Tailscale", "已确保 Windows 系统服务 Tailscale 停止并设为手动启动（避免与用户态 daemon 争抢节点身份）")
+                        else:
+                            self._log("Tailscale", "⚠️ 系统服务 Tailscale 无法停止（可能权限不足），改为复用现有系统服务，避免启动第二个 daemon")
+                            use_userspace = False
+                    except Exception as exc:
+                        self._log("Tailscale", f"⚠️ 检查/停止系统服务 Tailscale 失败: {exc}")
 
             # ── Userspace Networking Mode (Zero Wintun kernel driver, Zero Windows Service!) ──
             if use_userspace:
@@ -593,6 +618,36 @@ class IgnitionOrchestrator:
                     except Exception as exc:
                         self._log("Tailscale", f"❌ MSI 便携解包失败: {exc}")
                 if not ts_exe or not tsd_exe:
+                    # Fallback: MSI administrative extract failed -> let Scoop fetch extras/tailscale.
+                    # Only the binaries are used; we still run them in userspace mode (no Windows service registered here).
+                    try:
+                        self._log("Tailscale", "⚠️ 便携解包未得到可执行文件，尝试 Scoop 兜底安装 extras/tailscale（仅取二进制，仍走用户态）...")
+                        scoop_cmd = None
+                        scoop_ps1 = home / "scoop" / "shims" / "scoop.ps1"
+                        if scoop_ps1.is_file():
+                            scoop_cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(scoop_ps1)]
+                        else:
+                            scoop_exe = shutil.which("scoop")
+                            if scoop_exe:
+                                scoop_cmd = [scoop_exe]
+                        if scoop_cmd:
+                            if self.cancel_ev.is_set():
+                                raise RuntimeError("cancelled")
+                            sp = subprocess.run(
+                                scoop_cmd + ["install", "--no-update-scoop", "extras/tailscale"],
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT,
+                                timeout=240,
+                                creationflags=0x08000000 if os.name == "nt" else 0,
+                            )
+                            self._log("Tailscale", f"Scoop 安装返回码: {sp.returncode}")
+                            ts_exe = self.hooks["find_tailscale_exe"]()
+                            tsd_exe = self.hooks["find_tailscaled_exe"]()
+                        else:
+                            self._log("Tailscale", "未找到 Scoop（scoop.ps1 / scoop 命令），跳过兜底")
+                    except Exception as exc:
+                        self._log("Tailscale", f"⚠️ Scoop 兜底安装失败: {exc}")
+                if not ts_exe or not tsd_exe:
                     self._update_stage(
                         sid,
                         status="blocked",
@@ -604,45 +659,71 @@ class IgnitionOrchestrator:
 
                 state_dir = home / ".web-bridge" / "tailscale"
                 state_dir.mkdir(parents=True, exist_ok=True)
-                sock_path = self.hooks["get_userspace_tailscale_socket"]()
-                # Write handy `ts.cmd` CLI wrapper so user terminals automatically target the userspace named pipe
+                # Switching from the old Windows service (Scoop/MSI) to userspace must carry the login
+                # state over, otherwise the fresh userspace daemon comes up "Logged out" and Tailscale
+                # looks stopped even though the process is running.
+                migrate_state = self.hooks.get("migrate_tailscale_state_to_userspace")
+                if migrate_state:
+                    try:
+                        if migrate_state():
+                            self._log("Tailscale", "📋 已把系统服务 Tailscale 的登录态迁移到用户态（保留原节点身份，无需重新登录）")
+                    except Exception as exc:
+                        self._log("Tailscale", f"⚠️ 迁移系统服务登录态失败（可忽略，可填 AuthKey 重新入网）: {exc}")
+                sock_getter = self.hooks.get("get_userspace_tailscale_socket")
+                sock_path = sock_getter() if callable(sock_getter) else "\\\\.\\pipe\\wb-tailscale-userspace"
+                # Write handy CLI wrappers so user terminals automatically target the userspace named pipe
+                # (plain `tailscale` would otherwise talk to the stopped service socket and fail).
                 try:
                     bin_dir = home / "Tools" / "bin"
                     bin_dir.mkdir(parents=True, exist_ok=True)
-                    (bin_dir / "ts.cmd").write_text(
-                        f'@echo off\r\n"{ts_exe}" --socket={sock_path} %*\r\n',
-                        encoding="utf-8",
-                    )
+                    wrapper = f'@echo off\r\n"{ts_exe}" --socket={sock_path} %*\r\n'
+                    (bin_dir / "ts.cmd").write_text(wrapper, encoding="utf-8")
+                    (bin_dir / "tailscale.cmd").write_text(wrapper, encoding="utf-8")
                 except OSError:
                     pass
                 svc_mgr = self.hooks.get("service_manager")
-                if svc_mgr:
-                    esc_q = lambda s: str(s).replace("'", "''")
-                    # Every Go flag MUST be single-quoted for PowerShell 5.1 (otherwise 127.0.0.1 splits on '.')!
-                    tsd_cmd = (
-                        f"& '{esc_q(tsd_exe)}' '--windows-mode=dev' '--tun=userspace-networking' "
-                        f"'--statedir={esc_q(state_dir)}' '--socket={esc_q(sock_path)}' "
-                        "'--socks5-server=127.0.0.1:1055' '--outbound-http-proxy-listen=127.0.0.1:1056' '--port=0'"
-                    )
-                    svc_mgr.start_service(
-                        {"id": "tailscale-userspace", "name": "Tailscale Userspace (免驱动)", "command": tsd_cmd, "port": 1055},
-                        str(home),
-                    )
-                    self._log("Tailscale", "🚀 已启动用户态 tailscaled（零 Wintun 驱动 · SOCKS5 :1055 · HTTP :1056）")
-                pipe_ready = False
-                for _ in range(40):
+                esc_q = lambda s: str(s).replace("'", "''")
+                tsd_candidates = [str(tsd_exe)]
+                for cand in (
+                    home / "Tools" / "tailscale" / "tailscaled.exe",
+                    home / "scoop" / "apps" / "tailscale" / "current" / "tailscaled.exe",
+                    Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Tailscale" / "tailscaled.exe",
+                ):
+                    cs = str(cand)
+                    if cand.is_file() and cs.lower() not in [x.lower() for x in tsd_candidates]:
+                        tsd_candidates.append(cs)
+
+                def _us_pipe_alive() -> bool:
                     if os.name == "nt" and sock_path.startswith("\\\\.\\pipe\\"):
                         pn = sock_path[len("\\\\.\\pipe\\"):].lower()
                         try:
-                            if any(n.lower() == pn for n in os.listdir("\\\\.\\pipe")):
+                            return any(n.lower() == pn for n in os.listdir("\\\\.\\pipe"))
+                        except OSError:
+                            return False
+                    return os.path.exists(sock_path)
+
+                pipe_ready = False
+                if svc_mgr:
+                    for cand_tsd in tsd_candidates:
+                        # Every Go flag MUST be single-quoted for PowerShell 5.1 (otherwise 127.0.0.1 splits on '.')!
+                        tsd_cmd = (
+                            f"& '{esc_q(cand_tsd)}' '--windows-mode=dev' '--tun=userspace-networking' "
+                            f"'--statedir={esc_q(state_dir)}' '--socket={esc_q(sock_path)}' "
+                            "'--socks5-server=127.0.0.1:1055' '--outbound-http-proxy-listen=127.0.0.1:1056' '--port=0'"
+                        )
+                        svc_mgr.start_service(
+                            {"id": "tailscale-userspace", "name": "Tailscale Userspace (免驱动)", "command": tsd_cmd, "port": 1055},
+                            str(home),
+                        )
+                        self._log("Tailscale", f"🚀 已启动用户态 tailscaled（{cand_tsd} · 零 Wintun 驱动 · SOCKS5 :1055 · HTTP :1056）")
+                        for _ in range(40):
+                            if _us_pipe_alive():
                                 pipe_ready = True
                                 break
-                        except OSError:
-                            pass
-                    elif os.path.exists(sock_path):
-                        pipe_ready = True
-                        break
-                    time.sleep(0.2)
+                            time.sleep(0.2)
+                        if pipe_ready:
+                            break
+                        self._log("Tailscale", f"⚠️ 该 tailscaled 未能拉起用户态管道，尝试下一个候选: {cand_tsd}")
                 if not pipe_ready:
                     self._log("Tailscale", "⚠️ 用户态 Named Pipe 启动超时，请查看 Stage 3 托管服务 tailscale-userspace 日志")
 
@@ -1586,6 +1667,19 @@ class IgnitionOrchestrator:
                 return {"ok": True, "started": False, "alreadyRunning": True, "state": self._snapshot_locked()}
 
             cfg, deploy_profile, custom_software, software_overrides = self._resolve_effective_inputs(req_body)
+            if stage_filter:
+                # Explicit retry / per-stage refresh (the ↻ button on a stage card) must run the
+                # stage even when its blueprint toggle is off (e.g. Stage 2A was unchecked earlier).
+                _stage_toggle = {
+                    "kernel": "enableKernel",
+                    "tailscale": "enableTailscale",
+                    "sshd": "enableSshd",
+                    "software": "enableSoftware",
+                    "webos": "enableWebos",
+                }
+                for _sid, _key in _stage_toggle.items():
+                    if _sid in stage_filter:
+                        cfg[_key] = True
             self.config = cfg
             self.deploy_profile = deploy_profile
             self._save_profile(cfg, deploy_profile)

@@ -4,7 +4,7 @@
     {
       "id": "ts-install",
       "title": "🌐 一键安装 / 登录 Tailscale",
-      "subtitle": "整合安装服务 + 注册自启 + 入网登录：填 AuthKey 自动入网，留空非阻塞返回网页授权链接，也支持仅装服务或重连改参",
+      "subtitle": "Scoop / 直连仅用于获取二进制；启动阶段始终走用户态 tailscaled（免驱动、不注册 Windows 系统服务，避免沙箱掉线）。填 AuthKey 自动入网，留空非阻塞返回网页授权链接",
       "api": "ps-exec",
       "usePrelude": true,
       "timeoutMs": 600000,
@@ -18,7 +18,7 @@
           "options": [
             { "label": "🚀 一键装服务 + 立即入网登录（推荐）", "value": "full" },
             { "label": "⬆️ 已装好，仅重新登录 / 改参数 (tailscale up)", "value": "up-only" },
-            { "label": "⚙️ 仅安装并启动 tailscaled 服务（暂不登录）", "value": "service-only" }
+            { "label": "⚙️ 仅安装并启动用户态 tailscaled（免驱动，暂不登录）", "value": "service-only" }
           ]
         },
         {
@@ -51,7 +51,7 @@
       "api": "ps-exec",
       "usePrelude": true,
       "tags": ["Tailscale", "状态", "节点"],
-      "command": "$t=Get-TailscaleExe;$r=(& $t status --json 2>$null|Out-String);if(-not $r.Trim()){throw 'tailscale status returned nothing, is tailscaled running?'};$j=$r|ConvertFrom-Json;$p=@($j.Peer.PSObject.Properties.Value);$ip4=@($j.Self.TailscaleIPs|Where-Object{$_ -match '^100\\.'})|Select-Object -First 1;[PSCustomObject]@{Backend=$j.BackendState;Self=$j.Self.HostName;IPv4=$ip4;WebOS_URL=$(if($ip4){'http://'+$ip4+':18999/'}else{'-'});SSH_Cmd=$(if($ip4){'ssh '+$env:USERNAME+'@'+$ip4}else{'-'});Peers=$p.Count;Online=@($p|Where-Object{$_.Online}).Count;AuthURL=$j.AuthURL;Version=$j.Version}|Format-List|Out-String;'--- peers ---';if($p.Count -eq 0){'no peers'}else{$p|Select-Object HostName,@{N='IP';E={$_.TailscaleIPs[0]}},OS,Online|Sort-Object Online -Descending|Format-Table -AutoSize|Out-String}"
+      "command": "$t=Get-TailscaleExe;$pfx=Get-TailscaleCliPrefix;$r=(& $t @pfx status --json 2>$null|Out-String);if(-not $r.Trim()){throw 'tailscale status returned nothing, is tailscaled running?'};$j=$r|ConvertFrom-Json;$p=@($j.Peer.PSObject.Properties.Value);$ip4=@($j.Self.TailscaleIPs|Where-Object{$_ -match '^100\\.'})|Select-Object -First 1;[PSCustomObject]@{Backend=$j.BackendState;Self=$j.Self.HostName;IPv4=$ip4;WebOS_URL=$(if($ip4){'http://'+$ip4+':18999/'}else{'-'});SSH_Cmd=$(if($ip4){'ssh '+$env:USERNAME+'@'+$ip4}else{'-'});Peers=$p.Count;Online=@($p|Where-Object{$_.Online}).Count;AuthURL=$j.AuthURL;Version=$j.Version}|Format-List|Out-String;'--- peers ---';if($p.Count -eq 0){'no peers'}else{$p|Select-Object HostName,@{N='IP';E={$_.TailscaleIPs[0]}},OS,Online|Sort-Object Online -Descending|Format-Table -AutoSize|Out-String}"
     },
     {
       "id": "ts-serve",
@@ -91,7 +91,7 @@
           "max": 65535
         }
       ],
-      "command": "$t=Get-TailscaleExe;$op={{ps:op}};$p={{num:port}};$h={{num:httpPort}};if($op -eq 'expose-http'){& $t serve --http=$h --bg (\"http://127.0.0.1:$p\") 2>&1|Out-String}elseif($op -eq 'expose-https'){$j=(& $t status --json 2>$null|Out-String)|ConvertFrom-Json;if(@($j.CertDomains|Where-Object{$_}).Count -eq 0){throw 'tailnet has no HTTPS cert domain; use HTTP mode or enable HTTPS Certificates in admin console'};& $t serve --bg (\"http://127.0.0.1:$p\") 2>&1|Out-String}elseif($op -eq 'reset'){& $t serve reset 2>&1|Out-String};'--- current serve config ---';& $t serve status 2>&1|Out-String"
+      "command": "$t=Get-TailscaleExe;$pfx=Get-TailscaleCliPrefix;$op={{ps:op}};$p={{num:port}};$h={{num:httpPort}};if($op -eq 'expose-http'){& $t @pfx serve --http=$h --bg (\"http://127.0.0.1:$p\") 2>&1|Out-String}elseif($op -eq 'expose-https'){$j=(& $t @pfx status --json 2>$null|Out-String)|ConvertFrom-Json;if(@($j.CertDomains|Where-Object{$_}).Count -eq 0){throw 'tailnet has no HTTPS cert domain; use HTTP mode or enable HTTPS Certificates in admin console'};& $t @pfx serve --bg (\"http://127.0.0.1:$p\") 2>&1|Out-String}elseif($op -eq 'reset'){& $t @pfx serve reset 2>&1|Out-String};'--- current serve config ---';& $t @pfx serve status 2>&1|Out-String"
     },
     {
       "id": "ts-net-ops",
@@ -123,18 +123,18 @@
           "placeholder": "peer-hostname 或 100.x.x.x"
         }
       ],
-      "command": "$t=Get-TailscaleExe;$act={{ps:action}};$g={{ps:target}}.Trim();switch($act){'ping'{if(-not $g){throw 'target is required for ping'};& $t ping -c 4 $g 2>&1|Out-String}'exit-adv'{& $t set --advertise-exit-node 2>&1|Out-String}'exit-use'{if(-not $g){throw 'target is required for exit-use'};& $t set --exit-node=$g 2>&1|Out-String}'exit-off'{& $t set --exit-node= 2>&1|Out-String}'down'{& $t down 2>&1|Out-String}}"
+      "command": "$t=Get-TailscaleExe;$pfx=Get-TailscaleCliPrefix;$act={{ps:action}};$g={{ps:target}}.Trim();switch($act){'ping'{if(-not $g){throw 'target is required for ping'};& $t @pfx ping -c 4 $g 2>&1|Out-String}'exit-adv'{& $t @pfx set --advertise-exit-node 2>&1|Out-String}'exit-use'{if(-not $g){throw 'target is required for exit-use'};& $t @pfx set --exit-node=$g 2>&1|Out-String}'exit-off'{& $t @pfx set --exit-node= 2>&1|Out-String}'down'{& $t @pfx down 2>&1|Out-String}}"
     },
     {
       "id": "ts-uninstall",
       "title": "🗑️ 卸载 Tailscale",
-      "subtitle": "提权停止 Tailscale 服务并静默卸载（保留登录态数据）",
+      "subtitle": "提权停止系统服务与用户态 tailscaled，卸载 MSI / Scoop / 点火便携目录（保留登录态数据）",
       "api": "ps-exec",
       "usePrelude": true,
       "confirm": true,
       "timeoutMs": 300000,
       "tags": ["Tailscale", "卸载"],
-      "command": "$uHome=Get-SandboxUserHome;$s=@('if(Get-Service Tailscale -EA SilentlyContinue){try{Stop-Service Tailscale -Force -EA Stop}catch{}}','$u=Join-Path $env:ProgramFiles ''Tailscale\\uninstall.exe''','if(Test-Path -LiteralPath $u){Start-Process -FilePath $u -ArgumentList ''/S'' -Wait}else{$u2='''+(Join-Path $uHome 'scoop\\apps\\tailscale')+''';if(Test-Path -LiteralPath $u2){Remove-Item -LiteralPath $u2 -Recurse -Force -EA SilentlyContinue}}','Get-Service Tailscale -EA SilentlyContinue|Select-Object Name,Status|Format-Table -AutoSize');Invoke-ElevatedBlock ($s -join \"`n\")"
+      "command": "$uHome=Get-SandboxUserHome;$s=@('if(Get-Service Tailscale -EA SilentlyContinue){try{Stop-Service Tailscale -Force -EA Stop}catch{}}','Get-Process tailscaled,tailscale-ipn -EA SilentlyContinue|Stop-Process -Force -EA SilentlyContinue','$u=Join-Path $env:ProgramFiles ''Tailscale\\uninstall.exe''','if(Test-Path -LiteralPath $u){Start-Process -FilePath $u -ArgumentList ''/S'' -Wait}else{$u2='''+(Join-Path $uHome 'scoop\\apps\\tailscale')+''';if(Test-Path -LiteralPath $u2){Remove-Item -LiteralPath $u2 -Recurse -Force -EA SilentlyContinue}}','$u3='''+(Join-Path $uHome 'Tools\\tailscale')+''';if(Test-Path -LiteralPath $u3){Remove-Item -LiteralPath $u3 -Recurse -Force -EA SilentlyContinue};''userspace portable removed: ''+(-not (Test-Path -LiteralPath $u3))','Get-Service Tailscale -EA SilentlyContinue|Select-Object Name,Status|Format-Table -AutoSize');Invoke-ElevatedBlock ($s -join \"`n\")"
     }
   ]
 }

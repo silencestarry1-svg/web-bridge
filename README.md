@@ -8,7 +8,7 @@
 
 | 阶段 | 定位 | 职责与能力 |
 | --- | --- | --- |
-| **Stage 0 · 固定浏览器入口** | 短链 / CDN / 专属 `#ignite=` 链接 | 自动探测 `59997` 与 `:18998` 守护端口：有 `59997` 一键点火，无 `59997` 提供 **~200 字符极简通用 Mini 命令（PowerShell / CMD / Python 三选一）** 并自动监听接管 |
+| **Stage 0 · 固定浏览器入口** | 短链 / CDN / 专属 `#ignite=` 链接 | 自动探测 `59997` 与 `:18998` 守护端口：有 `59997` 一键点火，无 `59997` 提供 **~200 字符极简通用 Mini 命令（PowerShell / CMD / Python 三选一）** 并自动监听接管。**Stage 0 全部功能纯浏览器、零后端依赖**，含「🧪 协议触发实验室」：单条/批量协议触发（`window.open` / `location.href` / 隐藏 iframe）、焦点与可见性变化判定、URI 组装、剪贴板自检、环境自检与记录导出；`?mode=mini` 可在任何地址（含 GitHub Pages）强制进入该入口 |
 | **Stage 1 · 原子引导 + 独立守护** | `server/start-server.ps1` + `server/wb_keeper.py` (`:18998`) | 纯 ASCII、零依赖；**影子目录预检 `py_compile` + 原子切换 + 健康失败自动回滚 `web-bridge.prev`**；常驻独立 `:18998` 守护端口（运行于 `~/.web-bridge/keeper/`，崩溃看门狗 + 带外 HTML 救援台 + 远程 Tailscale 一键重启/回滚/原子热更） |
 | **Stage 2 · 后端自主点火内核** | `server/wb_server.py` (`:18999`) + `server/ignition_engine.py` + `server/webos_runtime.py` | 后端持久化多级点火（刷新/切换不中断，日志自动脱敏 AuthKey，动态扫描便携目录注入 `PATH`）：**Wave 1** 同步 `wb.ps1` 与防火墙 → **Wave 2 并行**自动配置 **Tailscale（管理员走 Wintun 系统服务；非管理员自动降级 `-windows-mode=dev -tun=userspace-networking` 免驱动模式 + `serve`）**、**SSHD（非管理员优雅标 `blocked` 保留 WebOS 终端）**、**常用软件多线程装机** → **Wave 3** 加载插件与全项体检 |
 | **Stage 3 · 稳态可扩展 WebOS** | `server/plugins/*.py` + `/api/services` | 完全脱离外网本地同源运行；`/api/health` 暴露 `capabilities` 能力清单；托管常驻服务 + 热插拔 Python 插件（内置 `sys_tools` 与 `sandbox_doctor` `/api/ext/doctor` 含 Keeper 巡检） |

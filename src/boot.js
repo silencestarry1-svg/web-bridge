@@ -338,6 +338,8 @@
     // - Self-hosted (:18999 local/LAN/Tailscale) -> already Stage 2+, load Full WebOS directly (unless ?mode=mini)
     // - Remote fixed URL (GitHub Pages / shortlink) -> ALWAYS enter Stage 0 Mini first (unless ?mode=full);
     //   Stage 0 itself detects :18999 / :18998 / :59997, runs Stage 1 ignition if needed, and upgrades to Full WebOS!
+    // - ?mode=mini forces Stage 0 on ANY host (including GitHub Pages), so the pure-browser entry
+    //   (recon / bootstrap / files / offline tools / protocol trigger lab) is always reachable without a backend.
     var shouldLoadMini = modeParam === "mini" || (!rt.isSelfHosted && modeParam !== "full");
     rt.explicitMini = modeParam === "mini";
     if (shouldLoadMini) {

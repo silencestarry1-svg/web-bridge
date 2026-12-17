@@ -318,8 +318,12 @@ export function createTerminalDock({
               <div style="display:flex;gap:6px;flex-wrap:wrap">
                 <button type="button" class="wbd-top-btn" style="height:22px;font-size:11px" data-h-view="${idx}">查看输出</button>
                 <button type="button" class="wbd-top-btn" style="height:22px;font-size:11px" data-h-copy="${idx}">📋 复制输出</button>
-                <button type="button" class="wbd-top-btn" style="height:22px;font-size:11px" data-h-fill="${idx}">填入输入</button>
-                <button type="button" class="wbd-top-btn active" style="height:22px;font-size:11px" data-h-rerun="${idx}">▶ 重跑</button>
+                ${
+                  item.backend === "frontend"
+                    ? ""
+                    : `<button type="button" class="wbd-top-btn" style="height:22px;font-size:11px" data-h-fill="${idx}">填入输入</button>
+                       <button type="button" class="wbd-top-btn active" style="height:22px;font-size:11px" data-h-rerun="${idx}">▶ 重跑</button>`
+                }
               </div>
             </div>
           `

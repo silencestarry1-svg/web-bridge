@@ -13,6 +13,10 @@
  *   4. Cross-Platform Stage 1 Mini Bootstrapper (Windows PS / Python / Linux·macOS) + auto-watch
  *      + on-demand Vault unlock + direct remote Tailscale :18999 upgrade into Full WebOS
  *   5. Pure-JS Offline Toolkit (Base64 / URL / JSON / SHA-256 / KeyGen / Clipboard)
+ *   6. Pure-Browser Protocol Trigger Lab (browser-side protocol handler attempts, batch probing,
+ *      focus/visibility watcher, URI compose, env self-check) — the Stage 0 entry point of the
+ *      same "frontend-lab" capability that the full workbench exposes via templates/frontend-lab.json,
+ *      usable before any backend exists.
  */
 
 const runtime = window.__WEB_BRIDGE_RUNTIME__ || {
@@ -429,7 +433,7 @@ function injectMiniStyles() {
 
 // ── State ───────────────────────────────────────────────────────────────────
 const recon = collectBrowserRecon();
-let activeTab = "recon"; // "recon" | "bootstrap" | "files" | "tools"
+let activeTab = "recon"; // "recon" | "bootstrap" | "files" | "tools" | "protocol"
 let remoteInput = (() => {
   try {
     const saved = JSON.parse(localStorage.getItem("web_bridge_v3_state") || "{}");
@@ -480,6 +484,37 @@ let opfsMode = false;
 let toolInput = "";
 let toolOutput = "";
 let toolMode = "b64enc";
+
+// Protocol Lab state (pure browser, no backend) — Stage 0 entry for the frontend-lab capability
+const DEFAULT_PROTO_SCHEMES = [
+  "mailto:support@example.com?subject=Hello",
+  "ms-calculator:",
+  "ms-settings:",
+  "ms-msdt:",
+  "search-ms:",
+  "ms-officecmd:",
+  "ms-appinstaller:",
+  "ms-launchremotedesktop:",
+  "ms-rdx-document:",
+  "ms-mmsys:",
+  "ldap:",
+  "res:",
+  "mhtml:",
+  "shell:StartMenu"
+].join("\n");
+let protoUri = "mailto:support@example.com?subject=Hello";
+let protoMethod = "new-tab";
+let protoWaitMs = 2500;
+let protoSchemesText = DEFAULT_PROTO_SCHEMES;
+let protoIntervalMs = 1500;
+let protoComposeScheme = "ms-msdt:";
+let protoComposePayload = "";
+let protoComposeEncode = false;
+let protoComposeCopy = true;
+let protoComposeOpen = false;
+let protoLog = ""; // append-only output of the latest run
+let protoBusy = false; // true while a trigger/batch run is observing focus
+let protoLastVerdict = ""; // short tag of the latest run, shown as a pill
 
 const rootEl = document.getElementById("app");
 let miniUnmounted = false;
@@ -1219,6 +1254,506 @@ function runTool(mode) {
   render();
 }
 
+// ── Protocol Lab (pure browser, zero backend) ───────────────────────────────
+// Mirrors the full workbench's src/core/frontend-lab.js so the same capability is
+// reachable at Stage 0, before :18999 / :18998 / :59997 exist.
+
+function miniStamp() {
+  try {
+    return new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  } catch (_) {
+    return new Date().toISOString().slice(11, 19);
+  }
+}
+
+function miniSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
+}
+
+function miniNormalizeUri(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return "";
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*$/.test(s)) s += ":";
+  }
+  return s;
+}
+
+function miniParseSchemeList(text) {
+  return String(text || "")
+    .split(/\r?\n|,/)
+    .map((s) => s.trim())
+    .filter((s) => s && !s.startsWith("#"));
+}
+
+/** Count blur / hidden / pagehide transitions for the current run. */
+function miniFocusWatcher() {
+  let blurCount = 0;
+  let hidden = false;
+  let pagehide = false;
+  const onBlur = () => { blurCount += 1; };
+  const onVis = () => { if (document.visibilityState === "hidden") hidden = true; };
+  const onPagehide = () => { pagehide = true; };
+  window.addEventListener("blur", onBlur);
+  document.addEventListener("visibilitychange", onVis);
+  window.addEventListener("pagehide", onPagehide);
+  return {
+    snapshot() {
+      let focused = true;
+      try { focused = document.hasFocus(); } catch (_) {}
+      return { blurCount, hidden, pagehide, focused };
+    },
+    stop() {
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVis);
+      window.removeEventListener("pagehide", onPagehide);
+    }
+  };
+}
+
+/** Hand a URI to the OS from the browser itself (no backend involved). */
+function miniTriggerUri(uri, method) {
+  const info = { method, popup: "", note: "", error: "" };
+  try {
+    if (method === "same-tab") {
+      info.note = "已设置 location.href（页面可能跳转/离开工作台）";
+      window.location.href = uri;
+    } else if (method === "iframe") {
+      const frame = document.createElement("iframe");
+      frame.style.display = "none";
+      frame.setAttribute("aria-hidden", "true");
+      frame.src = uri;
+      document.body.appendChild(frame);
+      setTimeout(() => { try { frame.remove(); } catch (_) {} }, 4000);
+      info.note = "已写入隐藏 iframe（多数浏览器会静默拦截子框架的外部协议）";
+    } else {
+      let win = null;
+      try { win = window.open(uri, "_blank"); } catch (e) { info.error = String((e && e.message) || e); }
+      info.popup = win ? "opened" : "blocked-or-handled";
+      if (win) { try { win.opener = null; } catch (_) {} }
+      info.note = win
+        ? "已 window.open 新标签页（保留当前工作台）"
+        : "window.open 返回 null：被弹窗拦截，或浏览器直接交给了外部协议处理器";
+    }
+  } catch (e) {
+    info.error = String((e && e.message) || e);
+  }
+  return info;
+}
+
+function miniFocusVerdict(before, after, info) {
+  if (after.pagehide || after.hidden) {
+    return "页面被隐藏/卸载：浏览器很可能已把该 URI 交给外部协议处理器（或跳转到了新页面）";
+  }
+  if (after.blurCount > before.blurCount) {
+    return "页面失去过焦点：可能弹出了「打开外部应用?」确认框，或已拉起外部应用窗口";
+  }
+  if (info.popup === "opened") {
+    return "仅创建了新标签页，页面未失焦：可能停在确认提示或新标签页内，请肉眼确认是否弹出了外部应用";
+  }
+  return "未观察到焦点变化：可能被浏览器/策略拦截，或该协议没有可用处理器";
+}
+
+async function miniProbeBackend(url) {
+  const started = performance.now();
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), 1500) : null;
+  try {
+    const res = await fetch(url, { method: "GET", mode: "cors", cache: "no-store", signal: ctrl ? ctrl.signal : undefined });
+    return { url, ok: res.ok, status: res.status, ms: Math.round(performance.now() - started), error: "" };
+  } catch (e) {
+    const msg = e && e.name === "AbortError" ? "timeout" : (e && e.message) || "unreachable";
+    return { url, ok: false, status: 0, ms: Math.round(performance.now() - started), error: msg };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function runProtocolEnvReport() {
+  const lines = [];
+  lines.push(`[${miniStamp()}] 浏览器环境 / 离线能力自检（纯前端，不依赖后端）`);
+  lines.push("");
+  lines.push("--- 页面上下文 ---");
+  lines.push(`href        : ${location.href}`);
+  lines.push(`origin      : ${location.origin}`);
+  lines.push(`protocol    : ${location.protocol}`);
+  lines.push(`host        : ${location.host || "(空)"}`);
+  let inIframe = false;
+  try { inIframe = window.self !== window.top; } catch (_) { inIframe = true; }
+  lines.push(`inIframe    : ${inIframe ? "是（跨源 iframe 可能拦截 local-network / 剪贴板）" : "否"}`);
+  lines.push(`hasFocus    : ${typeof document.hasFocus === "function" ? document.hasFocus() : "unknown"}`);
+  lines.push(`visibility  : ${document.visibilityState}`);
+  lines.push(`online      : ${navigator.onLine}`);
+  lines.push("");
+  lines.push("--- 浏览器 ---");
+  lines.push(`userAgent   : ${navigator.userAgent}`);
+  lines.push(`platform    : ${navigator.platform || "(空)"}`);
+  lines.push(`language    : ${navigator.language}`);
+  lines.push(`screen      : ${screen.width}x${screen.height} @${window.devicePixelRatio || 1}x`);
+  lines.push(`viewport    : ${window.innerWidth}x${window.innerHeight}`);
+  lines.push("");
+  lines.push("--- 前端能力 ---");
+  lines.push(`clipboard.writeText : ${Boolean(navigator.clipboard && navigator.clipboard.writeText)}`);
+  lines.push(`clipboard.readText  : ${Boolean(navigator.clipboard && navigator.clipboard.readText)}`);
+  lines.push(`registerProtocolHandler : ${typeof navigator.registerProtocolHandler === "function"}`);
+  lines.push(`localStorage        : ${(() => { try { localStorage.setItem("__wb_fe__", "1"); localStorage.removeItem("__wb_fe__"); return true; } catch (_) { return false; } })()}`);
+  lines.push(`Blob/download       : ${typeof Blob === "function" && typeof URL.createObjectURL === "function"}`);
+  lines.push("");
+  lines.push("--- 后端连通性探测（1.5s 超时；失败可能是未启动或跨域被拦截） ---");
+  const targets = [`${location.origin}/api/health`, "http://127.0.0.1:18999/api/health", "http://127.0.0.1:18998/api/keeper/status"];
+  for (const url of targets) {
+    const r = await miniProbeBackend(url);
+    lines.push(`${r.ok ? "✅" : "❌"} ${url} -> ${r.ok ? `HTTP ${r.status}` : r.error || `HTTP ${r.status}`} (${r.ms}ms)`);
+  }
+  lines.push("");
+  lines.push("结论：即使上面全部 ❌，本页所有协议触发动作仍可在浏览器内直接执行。");
+  protoLog = lines.join("\n");
+  protoLastVerdict = "自检完成";
+  render();
+}
+
+async function runProtocolTrigger() {
+  if (protoBusy) return;
+  const uriEl = rootEl.querySelector("#wbm-proto-uri");
+  if (uriEl) protoUri = uriEl.value;
+  const waitEl = rootEl.querySelector("#wbm-proto-wait");
+  if (waitEl && Number(waitEl.value)) protoWaitMs = Number(waitEl.value);
+  const uri = miniNormalizeUri(protoUri);
+  const method = protoMethod;
+  const waitMs = Math.max(300, Math.min(15000, Number(protoWaitMs) || 2500));
+  const lines = [];
+  lines.push(`[${miniStamp()}] 纯前端协议触发尝试（不经过后端 ShellExecuteW）`);
+  lines.push(`URI     : ${uri || "(空)"}`);
+  lines.push(`方式    : ${method}   观察窗口: ${waitMs}ms`);
+  if (!uri) {
+    lines.push("❌ 未填写 URI");
+    protoLog = lines.join("\n");
+    protoLastVerdict = "URI 为空";
+    render();
+    return;
+  }
+  if (method === "same-tab") {
+    lines.push("⚠️ same-tab 会直接跳转当前页面，若浏览器调起外部协议，工作台页面可能离开；结果已写入本地历史。");
+  }
+  protoBusy = true;
+  protoLog = lines.join("\n");
+  protoLastVerdict = "观察焦点中…";
+  render();
+  const watcher = miniFocusWatcher();
+  const before = watcher.snapshot();
+  const info = miniTriggerUri(uri, method);
+  await miniSleep(waitMs);
+  const after = watcher.snapshot();
+  watcher.stop();
+  lines.push("");
+  lines.push(`触发返回: popup=${info.popup || "-"}${info.error ? " error=" + info.error : ""}`);
+  if (info.note) lines.push(`说明    : ${info.note}`);
+  lines.push(`焦点变化: blur ${before.blurCount} -> ${after.blurCount}；hidden=${after.hidden ? "是" : "否"}；pagehide=${after.pagehide ? "是" : "否"}；当前 hasFocus=${after.focused}`);
+  const verdict = miniFocusVerdict(before, after, info);
+  lines.push(`判断    : ${verdict}`);
+  lines.push("");
+  lines.push("提示：浏览器侧触发与后端 ShellExecuteW 的差异在于浏览器会先弹「打开 xx?」确认，且受弹窗/协议策略限制。");
+  protoLog = lines.join("\n");
+  protoLastVerdict = (after.pagehide || after.hidden)
+    ? "疑似已调起（页面隐藏）"
+    : after.blurCount > before.blurCount
+    ? "疑似弹框/调起（失焦）"
+    : info.popup === "opened"
+    ? "仅新标签页"
+    : "无反应";
+  protoBusy = false;
+  render();
+}
+
+async function runProtocolBatch() {
+  if (protoBusy) return;
+  const listEl = rootEl.querySelector("#wbm-proto-schemes");
+  if (listEl) protoSchemesText = listEl.value;
+  const intervalEl = rootEl.querySelector("#wbm-proto-interval");
+  if (intervalEl && Number(intervalEl.value)) protoIntervalMs = Number(intervalEl.value);
+  const list = miniParseSchemeList(protoSchemesText).map(miniNormalizeUri).filter(Boolean);
+  const method = protoMethod;
+  const intervalMs = Math.max(300, Math.min(10000, Number(protoIntervalMs) || 1500));
+  const lines = [];
+  lines.push(`[${miniStamp()}] 纯前端协议批量试探（共 ${list.length} 项，方式 ${method}，间隔 ${intervalMs}ms）`);
+  if (!list.length) {
+    lines.push("❌ 列表为空");
+    protoLog = lines.join("\n");
+    protoLastVerdict = "列表为空";
+    render();
+    return;
+  }
+  if (method === "same-tab" && list.length > 1) {
+    lines.push("⚠️ same-tab 模式下第一条若引发页面跳转，后续项将无法继续；建议改用 new-tab。");
+  }
+  protoBusy = true;
+  protoLog = lines.join("\n");
+  protoLastVerdict = "批量试探中…";
+  render();
+  const watcher = miniFocusWatcher();
+  let prevBlur = watcher.snapshot().blurCount;
+  const results = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const uri = list[i];
+    const info = miniTriggerUri(uri, method);
+    await miniSleep(intervalMs);
+    const snap = watcher.snapshot();
+    const blurDelta = snap.blurCount - prevBlur;
+    prevBlur = snap.blurCount;
+    let tag = "无反应";
+    if (snap.pagehide || snap.hidden) tag = "页面隐藏/卸载(疑似已调起)";
+    else if (blurDelta > 0) tag = "失焦(疑似弹框/调起)";
+    else if (info.popup === "opened") tag = "仅新标签页";
+    else if (info.error) tag = "异常:" + info.error;
+    lines.push(`[${i + 1}/${list.length}] ${tag.padEnd(18, " ")} ${uri}  (popup=${info.popup || "-"} blur+${blurDelta})`);
+    results.push({ uri, tag });
+    protoLog = lines.join("\n");
+    render();
+    if (snap.pagehide || snap.hidden) {
+      lines.push("检测到页面已隐藏/卸载，停止后续项。");
+      break;
+    }
+  }
+  watcher.stop();
+  const triggered = results.filter((r) => r.tag.includes("调起")).length;
+  lines.push("");
+  lines.push(`--- 汇总: 共尝试 ${results.length}/${list.length}，疑似触发 ${triggered} ---`);
+  lines.push("注：结果基于页面失焦/可见性变化推断，最终以肉眼观察到的弹框或外部应用为准。");
+  protoLog = lines.join("\n");
+  protoLastVerdict = `批量完成：疑似触发 ${triggered}/${results.length}`;
+  protoBusy = false;
+  render();
+}
+
+async function runProtocolCompose() {
+  const schemeEl = rootEl.querySelector("#wbm-proto-cscheme");
+  if (schemeEl) protoComposeScheme = schemeEl.value;
+  const payloadEl = rootEl.querySelector("#wbm-proto-cpayload");
+  if (payloadEl) protoComposePayload = payloadEl.value;
+  let base = String(protoComposeScheme || "").trim();
+  if (base && !base.endsWith(":") && !base.includes("://")) base += ":";
+  const payload = String(protoComposePayload || "");
+  const body = protoComposeEncode ? encodeURIComponent(payload) : payload;
+  const uri = base + body;
+  const lines = [];
+  lines.push(`[${miniStamp()}] URI 组装`);
+  lines.push(`scheme  : ${protoComposeScheme || "(空)"}`);
+  lines.push(`payload : ${payload || "(空)"}${protoComposeEncode ? "（已 URL 编码）" : "（原样拼接）"}`);
+  lines.push(`URI     : ${uri}`);
+  if (protoComposeCopy) {
+    const ok = await copySafe(uri);
+    lines.push(`复制到剪贴板: ${ok ? "✅ 成功" : "❌ 失败（需手动选中复制）"}`);
+  }
+  if (protoComposeOpen && uri) {
+    const watcher = miniFocusWatcher();
+    const before = watcher.snapshot();
+    const info = miniTriggerUri(uri, protoMethod);
+    protoBusy = true;
+    protoLog = lines.join("\n");
+    render();
+    await miniSleep(Math.max(500, Math.min(10000, Number(protoWaitMs) || 2000)));
+    const after = watcher.snapshot();
+    watcher.stop();
+    protoBusy = false;
+    lines.push(`window.open 触发: popup=${info.popup || "-"}${info.error ? " error=" + info.error : ""}`);
+    lines.push(`焦点变化: blur ${before.blurCount} -> ${after.blurCount}；hidden=${after.hidden ? "是" : "否"}`);
+    lines.push(`判断    : ${miniFocusVerdict(before, after, info)}`);
+  }
+  protoLog = lines.join("\n");
+  protoLastVerdict = uri ? "已组装" : "URI 为空";
+  render();
+}
+
+async function runProtocolClipboard() {
+  const text = String(protoUri || "");
+  const lines = [];
+  lines.push(`[${miniStamp()}] 纯前端剪贴板测试`);
+  lines.push(`待写入长度: ${text.length} 字符`);
+  const ok = await copySafe(text);
+  lines.push(`写入剪贴板: ${ok ? "✅ 成功" : "❌ 失败（浏览器未授权或被 iframe 策略拦截）"}`);
+  if (ok && navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+    try {
+      const back = await navigator.clipboard.readText();
+      lines.push(`回读校验  : ${back === text ? "✅ 一致" : "⚠️ 不一致（可能读取到旧内容或被拒绝）"}，回读长度 ${back.length}`);
+    } catch (e) {
+      lines.push(`回读校验  : ⚠️ 读取被拒绝（${(e && e.message) || e}），写入本身已成功`);
+    }
+  }
+  lines.push("");
+  lines.push("--- 写入内容 ---");
+  lines.push(text);
+  protoLog = lines.join("\n");
+  protoLastVerdict = ok ? "剪贴板写入成功" : "剪贴板写入失败";
+  render();
+}
+
+function runProtocolDownload() {
+  const filename = `wb-protocol-lab-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.txt`;
+  const content = protoLog || "";
+  const lines = [];
+  lines.push(`[${miniStamp()}] 导出前端测试记录`);
+  lines.push(`文件名: ${filename}  大小: ${new Blob([content]).size} 字节`);
+  try {
+    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { try { a.remove(); URL.revokeObjectURL(url); } catch (_) {} }, 2000);
+    lines.push("✅ 已触发浏览器下载（纯前端 Blob，不经过后端）");
+  } catch (e) {
+    lines.push(`❌ 下载失败: ${(e && e.message) || e}`);
+  }
+  protoLog = lines.join("\n");
+  protoLastVerdict = "已导出";
+  render();
+}
+
+function renderProtocolTab() {
+  return `
+    <div class="wbm-card" style="border-color:#bfdbfe;background:linear-gradient(180deg,#ffffff 0%,#f8fbff 100%)">
+      <div class="wbm-card-head" style="margin-bottom:6px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <h3>🧪 纯前端协议触发实验室（零后端 · Stage 0 直接可用）</h3>
+          <span class="wbm-pill ${protoBusy ? "warn" : "ok"}">${protoBusy ? "观察中…" : "就绪"}</span>
+          ${protoLastVerdict ? `<span class="wbm-pill gray">${esc(protoLastVerdict)}</span>` : ""}
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="wbm-btn xs" id="wbm-proto-env">🧩 环境自检</button>
+          <button type="button" class="wbm-btn xs" id="wbm-proto-clip">📋 剪贴板测试</button>
+          <button type="button" class="wbm-btn xs" id="wbm-proto-download">💾 导出记录</button>
+          <button type="button" class="wbm-btn xs" id="wbm-proto-clear">🗑 清空输出</button>
+        </div>
+      </div>
+      <div style="font-size:12.5px;color:var(--m-sub)">
+        由浏览器自己把 URI 交给系统协议处理器：<code>window.open</code> 新标签页保留工作台，<code>location.href</code> 直接跳转，隐藏 iframe 多被拦截；
+        通过失焦 / 页面隐藏变化推断是否疑似调起。全程不请求 :18999 / :18998 / :59997，后端不在也能用。
+      </div>
+    </div>
+
+    <div class="wbm-grid2">
+      <div class="wbm-card">
+        <div class="wbm-card-head"><h3>🔫 单条协议触发</h3></div>
+        <label style="font-size:12px;color:var(--m-sub)">要触发的 URI（任意协议，如 mailto: / ms-msdt: / ms-calculator: / search-ms:）</label>
+        <input type="text" id="wbm-proto-uri" class="wbm-input" style="margin:4px 0 8px" value="${esc(protoUri)}" placeholder="mailto:support@example.com?subject=Hello" spellcheck="false" />
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+          <div style="flex:1;min-width:150px">
+            <label style="font-size:12px;color:var(--m-sub)">触发方式</label>
+            <select id="wbm-proto-method" class="wbm-input" style="margin-top:4px">
+              <option value="new-tab" ${protoMethod === "new-tab" ? "selected" : ""}>window.open 新标签页（推荐）</option>
+              <option value="same-tab" ${protoMethod === "same-tab" ? "selected" : ""}>location.href 当前页跳转</option>
+              <option value="iframe" ${protoMethod === "iframe" ? "selected" : ""}>隐藏 iframe（多被拦截）</option>
+            </select>
+          </div>
+          <div style="width:120px">
+            <label style="font-size:12px;color:var(--m-sub)">观察等待 (ms)</label>
+            <input type="number" id="wbm-proto-wait" class="wbm-input" style="margin-top:4px" min="300" max="15000" step="100" value="${esc(protoWaitMs)}" />
+          </div>
+        </div>
+        <div style="margin-top:10px">
+          <button type="button" class="wbm-btn primary" id="wbm-proto-fire" ${protoBusy ? "disabled" : ""}>🚀 浏览器触发</button>
+        </div>
+      </div>
+
+      <div class="wbm-card">
+        <div class="wbm-card-head"><h3>🔁 批量协议试探</h3></div>
+        <label style="font-size:12px;color:var(--m-sub)">协议列表（每行一个，可用 # 注释）</label>
+        <textarea id="wbm-proto-schemes" class="wbm-textarea" style="min-height:150px;margin:4px 0 8px" spellcheck="false">${esc(protoSchemesText)}</textarea>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+          <div style="width:120px">
+            <label style="font-size:12px;color:var(--m-sub)">每项间隔 (ms)</label>
+            <input type="number" id="wbm-proto-interval" class="wbm-input" style="margin-top:4px" min="300" max="10000" step="100" value="${esc(protoIntervalMs)}" />
+          </div>
+          <div style="flex:1;display:flex;align-items:flex-end">
+            <button type="button" class="wbm-btn primary" id="wbm-proto-batch" ${protoBusy ? "disabled" : ""}>▶ 开始批量试探</button>
+          </div>
+        </div>
+        <div style="font-size:11.5px;color:var(--m-muted);margin-top:6px">会连续弹「打开外部应用?」确认框或拉起多个应用；使用上方选择的触发方式。</div>
+      </div>
+    </div>
+
+    <div class="wbm-card">
+      <div class="wbm-card-head"><h3>🧷 URI 组装 + 复制 / 触发</h3></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+        <div style="width:170px">
+          <label style="font-size:12px;color:var(--m-sub)">协议前缀</label>
+          <input type="text" id="wbm-proto-cscheme" class="wbm-input" style="margin-top:4px" value="${esc(protoComposeScheme)}" placeholder="ms-msdt:" spellcheck="false" />
+        </div>
+        <div style="flex:1;min-width:200px">
+          <label style="font-size:12px;color:var(--m-sub)">协议负载</label>
+          <input type="text" id="wbm-proto-cpayload" class="wbm-input" style="margin-top:4px" value="${esc(protoComposePayload)}" placeholder="原样或编码后拼在 scheme 后面" spellcheck="false" />
+        </div>
+      </div>
+      <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:10px;font-size:12.5px">
+        <label><input type="checkbox" id="wbm-proto-cencode" ${protoComposeEncode ? "checked" : ""} /> URL 编码负载</label>
+        <label><input type="checkbox" id="wbm-proto-ccopy" ${protoComposeCopy ? "checked" : ""} /> 复制到剪贴板</label>
+        <label><input type="checkbox" id="wbm-proto-copen" ${protoComposeOpen ? "checked" : ""} /> 组装后立即触发（用上方触发方式）</label>
+      </div>
+      <div style="margin-top:10px">
+        <button type="button" class="wbm-btn primary" id="wbm-proto-compose" ${protoBusy ? "disabled" : ""}>🧷 组装 / 执行</button>
+      </div>
+    </div>
+
+    <div class="wbm-card">
+      <div class="wbm-card-head">
+        <h3>📜 输出</h3>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="wbm-btn xs" id="wbm-proto-copy-out">📋 复制输出</button>
+        </div>
+      </div>
+      <pre class="wbm-pre" id="wbm-proto-log" style="max-height:340px">${esc(protoLog || "(尚未运行。点击上方按钮，全程不依赖后端。)")}</pre>
+    </div>
+  `;
+}
+
+function bindProtocolEvents() {
+  const uriEl = rootEl.querySelector("#wbm-proto-uri");
+  if (uriEl) uriEl.addEventListener("input", () => { protoUri = uriEl.value; });
+  const methodEl = rootEl.querySelector("#wbm-proto-method");
+  if (methodEl) methodEl.addEventListener("change", () => { protoMethod = methodEl.value; });
+  const waitEl = rootEl.querySelector("#wbm-proto-wait");
+  if (waitEl) waitEl.addEventListener("input", () => { protoWaitMs = Number(waitEl.value) || 2500; });
+  const schemesEl = rootEl.querySelector("#wbm-proto-schemes");
+  if (schemesEl) schemesEl.addEventListener("input", () => { protoSchemesText = schemesEl.value; });
+  const intervalEl = rootEl.querySelector("#wbm-proto-interval");
+  if (intervalEl) intervalEl.addEventListener("input", () => { protoIntervalMs = Number(intervalEl.value) || 1500; });
+  const csEl = rootEl.querySelector("#wbm-proto-cscheme");
+  if (csEl) csEl.addEventListener("input", () => { protoComposeScheme = csEl.value; });
+  const cpEl = rootEl.querySelector("#wbm-proto-cpayload");
+  if (cpEl) cpEl.addEventListener("input", () => { protoComposePayload = cpEl.value; });
+  const encEl = rootEl.querySelector("#wbm-proto-cencode");
+  if (encEl) encEl.addEventListener("change", () => { protoComposeEncode = encEl.checked; });
+  const copyEl = rootEl.querySelector("#wbm-proto-ccopy");
+  if (copyEl) copyEl.addEventListener("change", () => { protoComposeCopy = copyEl.checked; });
+  const openEl = rootEl.querySelector("#wbm-proto-copen");
+  if (openEl) openEl.addEventListener("change", () => { protoComposeOpen = openEl.checked; });
+
+  const fireBtn = rootEl.querySelector("#wbm-proto-fire");
+  if (fireBtn) fireBtn.onclick = () => runProtocolTrigger();
+  const batchBtn = rootEl.querySelector("#wbm-proto-batch");
+  if (batchBtn) batchBtn.onclick = () => runProtocolBatch();
+  const composeBtn = rootEl.querySelector("#wbm-proto-compose");
+  if (composeBtn) composeBtn.onclick = () => runProtocolCompose();
+  const envBtn = rootEl.querySelector("#wbm-proto-env");
+  if (envBtn) envBtn.onclick = () => runProtocolEnvReport();
+  const clipBtn = rootEl.querySelector("#wbm-proto-clip");
+  if (clipBtn) clipBtn.onclick = () => runProtocolClipboard();
+  const dlBtn = rootEl.querySelector("#wbm-proto-download");
+  if (dlBtn) dlBtn.onclick = () => runProtocolDownload();
+  const clearBtn = rootEl.querySelector("#wbm-proto-clear");
+  if (clearBtn) clearBtn.onclick = () => { protoLog = ""; protoLastVerdict = ""; render(); };
+  const copyOutBtn = rootEl.querySelector("#wbm-proto-copy-out");
+  if (copyOutBtn) {
+    copyOutBtn.onclick = async () => {
+      const ok = await copySafe(protoLog || "");
+      toast(ok ? "✅ 已复制输出" : "复制失败");
+    };
+  }
+}
+
 // ── Render Views ────────────────────────────────────────────────────────────
 function renderReconTab() {
   const openCount = portResults.filter((x) => x.status === "open").length;
@@ -1556,6 +2091,7 @@ function render() {
         <button type="button" class="wbm-tab ${activeTab === "bootstrap" ? "active" : ""}" data-tab="bootstrap">🚀 跨平台 Mini 引导</button>
         <button type="button" class="wbm-tab ${activeTab === "files" ? "active" : ""}" data-tab="files">📂 纯浏览器本地文件</button>
         <button type="button" class="wbm-tab ${activeTab === "tools" ? "active" : ""}" data-tab="tools">🧰 离线工具箱</button>
+        <button type="button" class="wbm-tab ${activeTab === "protocol" ? "active" : ""}" data-tab="protocol">🧪 协议触发实验室</button>
       </nav>
 
       <main class="wbm-main">
@@ -1604,6 +2140,8 @@ function render() {
             ? renderBootstrapTab()
             : activeTab === "files"
             ? renderFilesTab()
+            : activeTab === "protocol"
+            ? renderProtocolTab()
             : renderToolsTab()
         }
       </main>
@@ -1890,6 +2428,9 @@ function bindEvents() {
       }
     };
   }
+
+  // Protocol Lab events (Stage 0 pure-browser protocol trigger)
+  if (activeTab === "protocol") bindProtocolEvents();
 }
 
 // ── Boot Stage 0 Mini ───────────────────────────────────────────────────────

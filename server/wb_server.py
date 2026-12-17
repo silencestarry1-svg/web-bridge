@@ -441,6 +441,8 @@ def init_webos_runtime():
                     "find_tailscale_exe": find_tailscale_exe,
                     "find_tailscaled_exe": find_tailscaled_exe,
                     "get_userspace_tailscale_socket": get_userspace_tailscale_socket,
+                    "stop_windows_tailscale_service": stop_windows_tailscale_service,
+                    "migrate_tailscale_state_to_userspace": migrate_tailscale_state_to_userspace,
                     "open_firewall_port": open_firewall_port,
                     "start_ssh_reverse_tunnel": start_ssh_reverse_tunnel,
                     "get_tailscale_status": lambda: get_tailscale_status(LISTEN_PORT),
@@ -1265,6 +1267,89 @@ def _ts_pipe_present(sock_path: str) -> bool:
     return os.path.exists(sock_path)
 
 
+def _tailscale_service_state() -> str:
+    if os.name != "nt":
+        return "absent"
+    try:
+        out = subprocess.check_output(
+            ["sc.exe", "query", "Tailscale"],
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+            creationflags=0x08000000,
+        )
+        txt = decode_console_line(out).upper()
+        if "RUNNING" in txt:
+            return "running"
+        if "STOPPED" in txt or "STOP_PENDING" in txt:
+            return "stopped"
+        return "unknown"
+    except Exception:
+        return "absent"
+
+
+def stop_windows_tailscale_service(wait_sec: float = 8.0) -> bool:
+    """Stop the Windows service daemon (left over from a Scoop/MSI install) so it never competes
+    with the userspace daemon. Returns True when no service daemon is running anymore."""
+    if os.name != "nt":
+        return True
+    if _tailscale_service_state() == "absent":
+        return True
+    try:
+        if _tailscale_service_state() == "running":
+            subprocess.run(
+                ["sc.exe", "stop", "Tailscale"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=20,
+                creationflags=0x08000000,
+            )
+            deadline = time.time() + wait_sec
+            while time.time() < deadline:
+                time.sleep(0.5)
+                if not _ts_pipe_present(get_service_tailscale_socket()):
+                    break
+        # Userspace is authoritative: never let the old service auto-start at boot and grab the node key again.
+        subprocess.run(
+            ["sc.exe", "config", "Tailscale", "start=", "demand"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            creationflags=0x08000000,
+        )
+    except Exception:
+        pass
+    return not _ts_pipe_present(get_service_tailscale_socket())
+
+
+def migrate_tailscale_state_to_userspace() -> bool:
+    """Copy the Windows service login state (ProgramData\\Tailscale\\tailscaled.state) into the
+    userspace state dir when the userspace state is missing or logged-out. Keeps the same node
+    identity, so switching service -> userspace does not come up as 'Logged out'."""
+    home = get_sandbox_user_home()
+    state_dir = home / ".web-bridge" / "tailscale"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    us_state = state_dir / "tailscaled.state"
+    pd = os.environ.get("ProgramData") or r"C:\ProgramData"
+    svc_state = Path(pd) / "Tailscale" / "tailscaled.state"
+    try:
+        if not svc_state.is_file():
+            return False
+        svc_size = svc_state.stat().st_size
+        us_size = us_state.stat().st_size if us_state.is_file() else 0
+        # A logged-out state file is tiny (~119 bytes); a logged-in one carries keys/prefs (several KB).
+        if svc_size >= 1024 and us_size < 1024:
+            if us_state.is_file():
+                try:
+                    shutil.copy2(str(us_state), str(us_state) + ".bak")
+                except OSError:
+                    pass
+            shutil.copy2(str(svc_state), str(us_state))
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _get_active_ts_prefix() -> tuple:
     ts = find_tailscale_exe()
     if not ts:
@@ -1464,9 +1549,16 @@ def tailscale_up(auth_key: str = "", hostname: str = "", accept_routes: bool = F
     if use_userspace:
         us_sock = get_userspace_tailscale_socket()
         if not _ts_pipe_present(us_sock):
+            # Userspace is authoritative: stop a leftover Windows service daemon first; if it
+            # cannot be stopped (non-admin), reuse it instead of starting a second daemon.
+            if not stop_windows_tailscale_service():
+                use_userspace = False
+                mode = "service" if _ts_pipe_present(get_service_tailscale_socket()) else "stopped"
+        if use_userspace and not _ts_pipe_present(us_sock):
             tsd = find_tailscaled_exe()
             if not tsd or not SERVICE_MANAGER:
                 return {"ok": False, "error": "未找到 tailscaled.exe 或 WebOS 托管服务不可用"}
+            migrate_tailscale_state_to_userspace()
             home = get_sandbox_user_home()
             state_dir = home / ".web-bridge" / "tailscale"
             state_dir.mkdir(parents=True, exist_ok=True)

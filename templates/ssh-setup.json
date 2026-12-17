@@ -9,7 +9,10 @@
       "usePrelude": true,
       "timeoutMs": 900000,
       "confirm": true,
-      "tags": ["SSHD", "一键部署"],
+      "tags": [
+        "SSHD",
+        "一键部署"
+      ],
       "params": [
         {
           "key": "strategy",
@@ -17,8 +20,14 @@
           "type": "select",
           "default": "auto",
           "options": [
-            { "label": "🚀 智能兜底：系统内置 OpenSSH 优先，失败自动退回 Scoop", "value": "auto" },
-            { "label": "🖥️ 仅启用系统内置 OpenSSH（不装 Scoop）", "value": "builtin-only" }
+            {
+              "label": "🚀 智能兜底：系统内置 OpenSSH 优先，失败自动退回 Scoop",
+              "value": "auto"
+            },
+            {
+              "label": "🖥️ 仅启用系统内置 OpenSSH（不装 Scoop）",
+              "value": "builtin-only"
+            }
           ]
         },
         {
@@ -39,7 +48,10 @@
       "api": "ps-exec",
       "usePrelude": true,
       "timeoutMs": 300000,
-      "tags": ["SSH", "公钥"],
+      "tags": [
+        "SSH",
+        "公钥"
+      ],
       "params": [
         {
           "key": "pubKeys",
@@ -58,7 +70,10 @@
       "subtitle": "覆盖写入客户端 ~/.ssh/config（自动备份旧版、UTF-8 无 BOM，默认含 flyjp），或查看当前配置与公钥统计",
       "api": "ps-exec",
       "usePrelude": true,
-      "tags": ["SSH", "config"],
+      "tags": [
+        "SSH",
+        "config"
+      ],
       "params": [
         {
           "key": "op",
@@ -66,16 +81,22 @@
           "type": "select",
           "default": "write",
           "options": [
-            { "label": "✍️ 覆盖写入下方配置（自动备份旧文件）", "value": "write" },
-            { "label": "🔎 查看当前 ~/.ssh/config 与已授权公钥数", "value": "view" }
+            {
+              "label": "✍️ 覆盖写入下方配置（自动备份旧文件）",
+              "value": "write"
+            },
+            {
+              "label": "🔎 查看当前 ~/.ssh/config 与已授权公钥数",
+              "value": "view"
+            }
           ]
         },
         {
           "key": "config",
           "label": ".ssh/config 内容（仅写入时生效）",
           "type": "textarea",
-          "rows": 7,
-          "default": "Host flyjp\n    HostName 20.89.120.152\n    Port 22\n    User azureuser\n    IdentityFile ~/.ssh/id_ed25519\n    IdentitiesOnly yes\n    StrictHostKeyChecking accept-new\n    ServerAliveInterval 30\n    ServerAliveCountMax 3\n    ExitOnForwardFailure yes\n",
+          "rows": 12,
+          "default": "Host flyjp\n    HostName 20.89.120.152\n    Port 22\n    User azureuser\n    IdentityFile ~/.ssh/id_ed25519\n    IdentitiesOnly yes\n    StrictHostKeyChecking accept-new\n    ServerAliveInterval 30\n    ServerAliveCountMax 3\n    ExitOnForwardFailure yes\n\n# --- Web Bridge SSH reverse tunnel (remote 18999/18998/2222 -> local 18999/18998/22) ---\n# Manual use: ssh -N flyjp-reverse\n# Do NOT put these RemoteForward lines under Host flyjp: wb_server.py passes -R explicitly,\n# duplicate forwards with ExitOnForwardFailure=yes will fail the tunnel.\nHost flyjp-reverse\n    HostName 20.89.120.152\n    Port 22\n    User azureuser\n    IdentityFile ~/.ssh/id_ed25519\n    IdentitiesOnly yes\n    StrictHostKeyChecking accept-new\n    ServerAliveInterval 30\n    ServerAliveCountMax 3\n    ExitOnForwardFailure yes\n    RemoteForward 18999 127.0.0.1:18999\n    RemoteForward 18998 127.0.0.1:18998\n    RemoteForward 2222 127.0.0.1:22\n",
           "placeholder": "Host name\n    HostName 1.2.3.4\n    User user\n    IdentityFile ~/.ssh/id_ed25519"
         }
       ],
@@ -87,7 +108,11 @@
       "subtitle": "查看 sshd 服务、22 端口监听与 Tailscale SSH 直连命令，或一键生成本机 ~/.ssh/id_ed25519 公钥",
       "api": "ps-exec",
       "usePrelude": true,
-      "tags": ["SSH", "状态", "密钥"],
+      "tags": [
+        "SSH",
+        "状态",
+        "密钥"
+      ],
       "params": [
         {
           "key": "op",
@@ -95,8 +120,14 @@
           "type": "select",
           "default": "status",
           "options": [
-            { "label": "🔎 检查 sshd 服务 / 22 端口 / Tailscale 直连命令", "value": "status" },
-            { "label": "🗝️ 生成本机 Ed25519 密钥并输出公钥", "value": "keygen" }
+            {
+              "label": "🔎 检查 sshd 服务 / 22 端口 / Tailscale 直连命令",
+              "value": "status"
+            },
+            {
+              "label": "🗝️ 生成本机 Ed25519 密钥并输出公钥",
+              "value": "keygen"
+            }
           ]
         }
       ],

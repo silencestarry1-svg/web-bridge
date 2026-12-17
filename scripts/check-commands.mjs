@@ -68,6 +68,13 @@ for (const group of manifest.groups || []) {
       problems.push(`${label}: uses {{b64asset}} (inline blob); use {{url:scripts/xxx}} instead`);
     }
 
+    // Pure-frontend templates (api: "frontend") never go through PowerShell / 59997:
+    // their `command` is only a human-readable action description, so skip ASCII & length rules.
+    if (tpl.api === "frontend" || tpl.api === "browser") {
+      rows.push({ label, chars: cmd.length, prelude: false, frontend: true });
+      continue;
+    }
+
     // Simulate compilation with default values to catch CJK leaking in via defaults
     let compiled = cmd;
     const params = Array.isArray(tpl.params) ? tpl.params : [];

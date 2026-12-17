@@ -1,0 +1,191 @@
+{
+  "groupId": "frontend-lab",
+  "templates": [
+    {
+      "id": "fe-env-report",
+      "title": "🧩 浏览器环境 / 离线能力自检",
+      "subtitle": "纯前端采集 UA、iframe、焦点/可见性、剪贴板/存储能力，并探测 :18999 / :18998 是否可达；后端不可达时也能运行",
+      "api": "frontend",
+      "frontend": { "action": "env-report" },
+      "tags": ["纯前端", "离线", "自检"],
+      "command": "browser.envReport()"
+    },
+    {
+      "id": "fe-proto-trigger",
+      "title": "🧪 纯前端协议触发尝试（不经过后端）",
+      "subtitle": "由浏览器自己把 URI 交给系统协议处理器：new-tab 用 window.open 保留工作台，same-tab 直接跳转，iframe 写入隐藏框架；通过失焦/可见性变化判断是否疑似调起",
+      "api": "frontend",
+      "frontend": { "action": "protocol-trigger" },
+      "tags": ["纯前端", "协议", "离线"],
+      "params": [
+        {
+          "key": "uri",
+          "label": "要触发的 URI（任意协议，如 mailto: / ms-msdt: / ms-calculator: / search-ms:）",
+          "type": "text",
+          "default": "mailto:support@example.com?subject=Hello"
+        },
+        {
+          "key": "method",
+          "label": "触发方式",
+          "type": "select",
+          "default": "new-tab",
+          "options": [
+            { "label": "🪟 window.open 新标签页（保留工作台，推荐）", "value": "new-tab" },
+            { "label": "➡️ location.href 当前页跳转（可能离开工作台）", "value": "same-tab" },
+            { "label": "🖼️ 隐藏 iframe（多数浏览器会静默拦截）", "value": "iframe" }
+          ]
+        },
+        {
+          "key": "waitMs",
+          "label": "观察焦点变化的等待时间 (ms)",
+          "type": "number",
+          "default": 2500,
+          "min": 300,
+          "max": 15000
+        }
+      ],
+      "command": "browser.protocolTrigger(uri={{uri}}, method={{method}}, waitMs={{waitMs}})"
+    },
+    {
+      "id": "fe-proto-batch",
+      "title": "🔁 纯前端协议批量试探",
+      "subtitle": "逐条从浏览器触发协议列表（每行一个），记录每条是否引起失焦/页面隐藏；会连续弹「打开外部应用?」确认框或拉起多个应用，默认 window.open 方式",
+      "api": "frontend",
+      "frontend": { "action": "protocol-batch" },
+      "confirm": true,
+      "tags": ["纯前端", "协议", "批量"],
+      "params": [
+        {
+          "key": "schemes",
+          "label": "协议列表（每行一个，可用 # 注释）",
+          "type": "textarea",
+          "rows": 8,
+          "default": "mailto:support@example.com?subject=Hello\nms-calculator:\nms-settings:\nms-msdt:\nsearch-ms:\nms-officecmd:\nms-appinstaller:\nms-launchremotedesktop:\nms-rdx-document:\nms-mmsys:\nldap:\nres:\nmhtml:\nshell:StartMenu"
+        },
+        {
+          "key": "method",
+          "label": "触发方式",
+          "type": "select",
+          "default": "new-tab",
+          "options": [
+            { "label": "🪟 window.open 新标签页（推荐，保留工作台）", "value": "new-tab" },
+            { "label": "➡️ location.href 当前页跳转（会中断后续项）", "value": "same-tab" },
+            { "label": "🖼️ 隐藏 iframe", "value": "iframe" }
+          ]
+        },
+        {
+          "key": "intervalMs",
+          "label": "每项间隔 (ms)",
+          "type": "number",
+          "default": 1500,
+          "min": 300,
+          "max": 10000
+        }
+      ],
+      "command": "browser.protocolBatch(schemes=<textarea {{schemes}}>, method={{method}}, intervalMs={{intervalMs}})"
+    },
+    {
+      "id": "fe-uri-compose",
+      "title": "🧷 URI 组装 + 复制 / 触发",
+      "subtitle": "把 scheme 与 payload 拼成完整 URI（可选 URL 编码），复制到剪贴板，并可选立刻用浏览器触发；纯前端离线可用",
+      "api": "frontend",
+      "frontend": { "action": "uri-compose" },
+      "tags": ["纯前端", "URI", "离线"],
+      "params": [
+        {
+          "key": "scheme",
+          "label": "协议前缀（如 ms-msdt: / search-ms: / mailto:）",
+          "type": "text",
+          "default": "ms-msdt:"
+        },
+        {
+          "key": "payload",
+          "label": "协议负载（原样或编码后拼在 scheme 后面）",
+          "type": "textarea",
+          "rows": 3,
+          "default": ""
+        },
+        {
+          "key": "encode",
+          "label": "对负载做 URL 编码 (encodeURIComponent)",
+          "type": "switch",
+          "default": false
+        },
+        {
+          "key": "copy",
+          "label": "复制结果到剪贴板",
+          "type": "switch",
+          "default": true
+        },
+        {
+          "key": "open",
+          "label": "组装后立即用浏览器触发",
+          "type": "switch",
+          "default": false
+        },
+        {
+          "key": "method",
+          "label": "触发方式（仅勾选「立即触发」时生效）",
+          "type": "select",
+          "default": "new-tab",
+          "options": [
+            { "label": "🪟 window.open 新标签页", "value": "new-tab" },
+            { "label": "➡️ location.href 当前页跳转", "value": "same-tab" },
+            { "label": "🖼️ 隐藏 iframe", "value": "iframe" }
+          ]
+        },
+        {
+          "key": "waitMs",
+          "label": "触发后观察时间 (ms)",
+          "type": "number",
+          "default": 2000,
+          "min": 300,
+          "max": 10000
+        }
+      ],
+      "command": "browser.uriCompose(scheme={{scheme}}, encode={{encode}}, copy={{copy}}, open={{open}}, method={{method}})"
+    },
+    {
+      "id": "fe-clipboard",
+      "title": "📋 纯前端剪贴板写入 / 回读校验",
+      "subtitle": "不依赖后端剪贴板接口，直接用浏览器 navigator.clipboard（失败时回退 execCommand），并尝试回读比对",
+      "api": "frontend",
+      "frontend": { "action": "clipboard" },
+      "tags": ["纯前端", "剪贴板", "离线"],
+      "params": [
+        {
+          "key": "text",
+          "label": "要写入剪贴板的文本",
+          "type": "textarea",
+          "rows": 3,
+          "default": "web-bridge frontend lab test"
+        }
+      ],
+      "command": "browser.clipboardWrite(len={{text}})"
+    },
+    {
+      "id": "fe-download-log",
+      "title": "💾 导出前端测试记录（离线下载）",
+      "subtitle": "把终端输出或任意文本打包为 .txt 通过浏览器 Blob 直接下载，不经过后端文件接口；适合保存离线测试结果",
+      "api": "frontend",
+      "frontend": { "action": "download-log" },
+      "tags": ["纯前端", "导出", "离线"],
+      "params": [
+        {
+          "key": "filename",
+          "label": "下载文件名",
+          "type": "text",
+          "default": "wb-frontend-lab.txt"
+        },
+        {
+          "key": "content",
+          "label": "文件内容（可粘贴终端输出）",
+          "type": "textarea",
+          "rows": 5,
+          "default": "web-bridge frontend lab offline note"
+        }
+      ],
+      "command": "browser.downloadLog(file={{filename}})"
+    }
+  ]
+}

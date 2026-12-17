@@ -207,7 +207,7 @@
       "autoLaunch": false,
       "launchExe": "",
       "launchArgs": "",
-      "configHint": "注册启动 tailscaled + 自动用 AuthKey 入网",
+      "configHint": "Scoop/直连仅取二进制，始终用户态 tailscaled（免驱动、不注册系统服务）；再用 AuthKey 入网",
       "postScript": "",
       "direct": {
         "url": "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi",

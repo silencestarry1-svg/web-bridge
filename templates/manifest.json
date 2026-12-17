@@ -4,6 +4,13 @@
   "prelude": "./prelude.ps1",
   "groups": [
     {
+      "id": "frontend-lab",
+      "name": "纯前端实验室（离线可用）",
+      "icon": "🧩",
+      "description": "不依赖后端（:18999/:59997）的浏览器内卡片：环境自检、协议触发尝试、URI 组装、剪贴板与离线导出；后端不可达的沙箱/静态预览中也能运行",
+      "file": "./frontend-lab.json"
+    },
+    {
       "id": "sandbox-quick",
       "name": "沙箱高频速启",
       "icon": "🚀",
@@ -37,6 +44,13 @@
       "icon": "📥",
       "description": "统一软件表多选下拉、多线程下载安装、自动环境配置与启动（完整表格维护与应用启动在左侧「🚀 应用」）",
       "file": "./china-apps.json"
+    },
+    {
+      "id": "protocol-probe",
+      "name": "URL 协议探测",
+      "icon": "🧪",
+      "description": "枚举本机 URL Protocol 处理器、校验 exe 可执行性、一键遍历测试 ShellExecuteW 触发（check/safe/all）",
+      "file": "./protocol-probe.json"
     }
   ]
 }

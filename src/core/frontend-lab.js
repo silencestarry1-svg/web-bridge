@@ -273,48 +273,151 @@ function parseSchemeList(text) {
     .filter((s) => s && !s.startsWith("#"));
 }
 
+function buildBatchLauncherHtml(list, method, intervalMs) {
+  const data = JSON.stringify(list).replace(/</g, "\\u003c");
+  const m = JSON.stringify(method);
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Web Bridge 批量协议启动器</title>
+<style>
+  body{margin:0;background:#0f172a;color:#e2e8f0;font:13px/1.5 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;padding:14px}
+  h1{font-size:15px;margin:0 0 6px}
+  .note{font-size:12px;color:#94a3b8;margin-bottom:10px}
+  .row{display:flex;align-items:center;gap:8px;padding:7px 9px;border:1px solid #1e293b;border-radius:8px;margin-bottom:6px;background:#111c33}
+  .idx{color:#64748b;width:34px;flex:none}
+  .uri{flex:1;font-family:Consolas,ui-monospace,monospace;font-size:12px;word-break:break-all}
+  .st{font-size:11.5px;color:#94a3b8;min-width:110px;flex:none}
+  button{height:27px;padding:0 10px;border-radius:6px;border:1px solid #334155;background:#2563eb;color:#fff;font-size:12px;font-weight:600;cursor:pointer}
+  button:disabled{opacity:.5;cursor:not-allowed}
+  .top{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+  .top button{background:#1e293b;border-color:#334155}
+</style></head><body>
+<h1>🧪 批量协议启动器</h1>
+<div class="note">浏览器规定一次点击只能拉起一次外部协议（脚本里 await 之后的 window.open 会被弹窗拦截），所以这里每条协议一个按钮：每次点击都是独立用户手势，逐条触发、逐条记录。<br>方式：${method} · 每条观察 ${intervalMs}ms</div>
+<div class="top"><button id="copy">📋 复制全部结果</button><span id="sum" class="note" style="margin:0;align-self:center"></span></div>
+<div id="list"></div>
+<pre id="out" style="white-space:pre-wrap;font-family:Consolas,ui-monospace,monospace;font-size:12px;color:#cbd5e1;margin-top:10px"></pre>
+<script>
+(function(){
+  var LIST = ${data};
+  var METHOD = ${m};
+  var WAIT = ${intervalMs};
+  var results = LIST.map(function(){ return null; });
+  function trigger(uri, method){
+    var info = { method: method, popup: "", note: "", error: "" };
+    try {
+      if (method === "same-tab") { info.note = "location.href"; window.location.href = uri; }
+      else if (method === "iframe") {
+        var f = document.createElement("iframe"); f.style.display = "none"; f.src = uri;
+        document.body.appendChild(f); setTimeout(function(){ try{f.remove();}catch(_){} }, 4000);
+        info.note = "hidden iframe";
+      } else {
+        var w = null;
+        try { w = window.open(uri, "_blank"); } catch(e){ info.error = String((e && e.message) || e); }
+        info.popup = w ? "opened" : "blocked-or-handled";
+        if (w) { try { w.opener = null; } catch(_){} }
+        info.note = w ? "new tab" : "null(blocked-or-handled)";
+      }
+    } catch(e){ info.error = String((e && e.message) || e); }
+    return info;
+  }
+  var blurCount = 0, pagehide = false;
+  window.addEventListener("blur", function(){ blurCount++; });
+  window.addEventListener("pagehide", function(){ pagehide = true; });
+  function snap(){ return { blur: blurCount, hidden: document.visibilityState === "hidden", pagehide: pagehide, focused: (function(){ try { return document.hasFocus(); } catch(_) { return true; } })() }; }
+  function esc(s){ return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+  var listEl = document.getElementById("list");
+  var outEl = document.getElementById("out");
+  var sumEl = document.getElementById("sum");
+  function renderRows(){
+    var html = "";
+    for (var i = 0; i < LIST.length; i++) {
+      var r = results[i];
+      var st = r ? (r.tag + " " + r.detail) : "待触发";
+      html += '<div class="row"><span class="idx">' + (i + 1) + "/" + LIST.length + '</span><span class="uri">' + esc(LIST[i]) + '</span><span class="st" id="st' + i + '">' + esc(st) + '</span><button data-i="' + i + '">▶ 触发</button></div>';
+    }
+    listEl.innerHTML = html;
+    Array.prototype.forEach.call(listEl.querySelectorAll("button[data-i]"), function(btn){
+      btn.onclick = function(){ run(parseInt(btn.getAttribute("data-i"), 10)); };
+    });
+  }
+  function updateSummary(){
+    var done = results.filter(function(r){ return !!r; }).length;
+    var hit = results.filter(function(r){ return r && r.tag.indexOf("调起") >= 0; }).length;
+    sumEl.textContent = "已触发 " + done + "/" + LIST.length + "，疑似调起 " + hit;
+  }
+  function rebuildOut(){
+    var lines = [];
+    for (var i = 0; i < LIST.length; i++) {
+      var r = results[i];
+      lines.push("[" + (i + 1) + "/" + LIST.length + "] " + (r ? r.tag + "  " + LIST[i] + "  " + r.detail : "待触发  " + LIST[i]));
+    }
+    outEl.textContent = lines.join("\\n");
+  }
+  async function run(i){
+    if (results[i]) return;
+    var btn = listEl.querySelector('button[data-i="' + i + '"]');
+    if (btn) btn.disabled = true;
+    var stEl = document.getElementById("st" + i);
+    if (stEl) stEl.textContent = "观察中…";
+    var before = snap();
+    var info = trigger(LIST[i], METHOD);
+    await new Promise(function(res){ setTimeout(res, WAIT); });
+    var after = snap();
+    var blurDelta = after.blur - before.blur;
+    var tag = "无反应";
+    if (after.pagehide || after.hidden) tag = "页面隐藏/卸载(疑似已调起)";
+    else if (blurDelta > 0) tag = "失焦(疑似弹框/调起)";
+    else if (info.popup === "opened") tag = "仅新标签页";
+    else if (info.error) tag = "异常:" + info.error;
+    var detail = "(popup=" + (info.popup || "-") + " blur+" + blurDelta + ")";
+    results[i] = { tag: tag, detail: detail };
+    if (stEl) stEl.textContent = tag + " " + detail;
+    if (btn) btn.disabled = false;
+    rebuildOut(); updateSummary();
+  }
+  document.getElementById("copy").onclick = function(){
+    var text = outEl.textContent;
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).catch(function(){});
+  };
+  renderRows(); rebuildOut(); updateSummary();
+})();
+<\/script></body></html>`;
+}
+
 async function actionProtocolBatch(vals, ctx) {
   const list = parseSchemeList(vals.schemes).map(normalizeUri).filter(Boolean);
   const method = String(vals.method || "new-tab");
   const intervalMs = Math.max(300, Math.min(10000, Number(vals.intervalMs) || 1500));
   const lines = [];
-  lines.push(`[${stamp()}] 纯前端协议批量试探（共 ${list.length} 项，方式 ${method}，间隔 ${intervalMs}ms）`);
+  lines.push(`[${stamp()}] 纯前端协议批量试探（共 ${list.length} 项，方式 ${method}，每条观察 ${intervalMs}ms）`);
   if (!list.length) {
     lines.push("❌ 列表为空");
     return { ok: false, outputText: lines.join("\n") };
   }
-  if (method === "same-tab" && list.length > 1) {
-    lines.push("⚠️ same-tab 模式下第一条若引发页面跳转，后续项将无法继续；建议改用 new-tab。");
+  // Browsers allow only ONE external-protocol launch per user gesture: window.open()
+  // after an await loses transient activation and is silently blocked, which is why
+  // the old scripted loop only ever triggered the first item. Open a launcher window
+  // once (this call is still inside the click gesture), then each item has its own
+  // button so every trigger gets a fresh gesture.
+  let win = null;
+  try {
+    win = window.open("", "wb_proto_batch_launcher", "width=600,height=700");
+  } catch (e) {
+    lines.push(`❌ 打开批量启动器窗口异常: ${(e && e.message) || e}`);
   }
-  const watcher = createFocusWatcher();
-  let prevBlur = watcher.snapshot().blurCount;
-  const results = [];
-  for (let i = 0; i < list.length; i += 1) {
-    const uri = list[i];
-    const info = triggerUri(uri, method);
-    await sleep(intervalMs);
-    const snap = watcher.snapshot();
-    const blurDelta = snap.blurCount - prevBlur;
-    prevBlur = snap.blurCount;
-    let tag = "无反应";
-    if (snap.pagehide || snap.hidden) tag = "页面隐藏/卸载(疑似已调起)";
-    else if (blurDelta > 0) tag = "失焦(疑似弹框/调起)";
-    else if (info.popup === "opened") tag = "仅新标签页";
-    else if (info.error) tag = "异常:" + info.error;
-    const line = `[${i + 1}/${list.length}] ${tag.padEnd(18, " ")} ${uri}  (popup=${info.popup || "-"} blur+${blurDelta})`;
-    lines.push(line);
-    results.push({ uri, tag });
-    ctx.onLog(lines.join("\n"));
-    if (snap.pagehide || snap.hidden) {
-      lines.push("检测到页面已隐藏/卸载，停止后续项。");
-      break;
-    }
+  if (!win) {
+    lines.push("❌ 批量启动器窗口被弹窗拦截。请允许本站弹出窗口后重试，或改用「单条协议触发」逐条发送。");
+    return { ok: false, outputText: lines.join("\n") };
   }
-  watcher.stop();
-  lines.push("");
-  const triggered = results.filter((r) => r.tag.includes("调起")).length;
-  lines.push(`--- 汇总: 共尝试 ${results.length}/${list.length}，疑似触发 ${triggered} ---`);
-  lines.push("注：结果基于页面失焦/可见性变化推断，最终以肉眼观察到的弹框或外部应用为准。");
+  try {
+    win.document.open();
+    win.document.write(buildBatchLauncherHtml(list, method, intervalMs));
+    win.document.close();
+    lines.push("✅ 已打开批量启动器窗口：每条协议一个「触发」按钮，点一次发一条（每次点击都是独立用户手势，不会被拦截）。");
+    lines.push("注：结果基于页面失焦/可见性变化推断，最终以肉眼观察到的弹框或外部应用为准。");
+  } catch (e) {
+    lines.push(`❌ 写入启动器窗口失败: ${(e && e.message) || e}`);
+    return { ok: false, outputText: lines.join("\n") };
+  }
   return { ok: true, outputText: lines.join("\n") };
 }
 

@@ -2640,6 +2640,48 @@ def _safe_extract_target(dest_root: Path, member_rel: str) -> Path:
     return target
 
 
+def _read_locked_file_bytes(fp: Path, max_bytes: int = 256 * 1024 * 1024):
+    """Best-effort shared-read copy for files currently opened/locked by running Windows processes.
+    Returns bytes on success, or None if the OS enforces an exclusive lock (e.g. flock.lock).
+    """
+    if os.name == "nt":
+        try:
+            k32 = ctypes.windll.kernel32
+            GENERIC_READ = 0x80000000
+            FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+            OPEN_EXISTING = 3
+            FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+            k32.CreateFileW.restype = ctypes.c_void_p
+            k32.CreateFileW.argtypes = [
+                ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
+                ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ]
+            h = k32.CreateFileW(str(fp), GENERIC_READ, FILE_SHARE_ALL, None, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, None)
+            if h and h != INVALID_HANDLE_VALUE:
+                try:
+                    chunks = []
+                    total = 0
+                    buf = ctypes.create_string_buffer(65536)
+                    read_n = ctypes.c_uint32(0)
+                    while True:
+                        ok = k32.ReadFile(ctypes.c_void_p(h), buf, 65536, ctypes.byref(read_n), None)
+                        if not ok:
+                            return None
+                        if read_n.value == 0:
+                            break
+                        chunks.append(buf.raw[:read_n.value])
+                        total += read_n.value
+                        if total > max_bytes:
+                            return None
+                    return b"".join(chunks)
+                finally:
+                    k32.CloseHandle(ctypes.c_void_p(h))
+        except Exception:
+            pass
+    return None
+
+
 def compress_paths(raw_paths, output_path: str = "", fmt: str = "zip", password: str = "") -> dict:
     if not isinstance(raw_paths, list) or not raw_paths:
         raise ValueError("请至少选择一个要压缩的文件或文件夹")
@@ -2682,6 +2724,8 @@ def compress_paths(raw_paths, output_path: str = "", fmt: str = "zip", password:
     pwd = str(password or "").strip()
     t0 = time.monotonic()
     files_packed = 0
+    copied_locked = 0
+    skipped_files = []
     engine = ""
 
     seven_z = _find_7z_exe()
@@ -2691,7 +2735,7 @@ def compress_paths(raw_paths, output_path: str = "", fmt: str = "zip", password:
             raise RuntimeError(f"{need_why}需要 7-Zip；可前往「🚀 应用 → 装机配置表」一键安装 7-Zip")
         if out_p.exists():
             out_p.unlink()
-        cmd = [seven_z, "a", f"-t{'7z' if fmt_norm == '7z' else 'zip'}", "-y"]
+        cmd = [seven_z, "a", f"-t{'7z' if fmt_norm == '7z' else 'zip'}", "-ssw", "-y"]
         if pwd:
             cmd.append(f"-p{pwd}")
             if fmt_norm == "7z":
@@ -2705,32 +2749,58 @@ def compress_paths(raw_paths, output_path: str = "", fmt: str = "zip", password:
             timeout=600,
             creationflags=0x08000000 if os.name == "nt" else 0,
         )
-        if proc.returncode != 0:
+        # 7-Zip exit code 1 = Warning (e.g. some locked files skipped, archive still created)
+        if proc.returncode not in (0, 1) or not out_p.is_file():
             err_txt = decode_console_line(proc.stdout or b"").strip()[-400:]
             raise RuntimeError(f"7z 压缩失败 (exit={proc.returncode}): {err_txt}")
+        if proc.returncode == 1:
+            skipped_files.append("(7z 警告：部分被独占锁定的文件已跳过)")
         engine = "7z"
         files_packed = len(sources)
     elif fmt_norm == "tar.gz":
+        import io as _io
         tmp_out = out_p.with_name(out_p.name + ".wbtmp")
+
+        def _tar_add_safe(tf_obj, fp_obj: Path, arc_name: str):
+            nonlocal files_packed, copied_locked
+            try:
+                tf_obj.add(str(fp_obj), arcname=arc_name)
+                files_packed += 1
+            except (PermissionError, OSError):
+                data = _read_locked_file_bytes(fp_obj)
+                if data is not None:
+                    ti = tarfile.TarInfo(name=arc_name.replace("\\", "/"))
+                    ti.size = len(data)
+                    try:
+                        ti.mtime = int(fp_obj.stat().st_mtime)
+                    except OSError:
+                        ti.mtime = int(time.time())
+                    tf_obj.addfile(ti, _io.BytesIO(data))
+                    files_packed += 1
+                    copied_locked += 1
+                else:
+                    skipped_files.append(arc_name)
+
         try:
             with tarfile.open(str(tmp_out), "w:gz") as tf:
                 for src in sources:
                     if src.resolve() == out_resolved:
                         continue
                     if src.is_file():
-                        tf.add(str(src), arcname=src.name)
-                        files_packed += 1
+                        _tar_add_safe(tf, src, src.name)
                     elif src.is_dir():
                         for root, dirs, files in os.walk(str(src)):
                             rel_root = os.path.relpath(root, str(src.parent))
                             if not files and not dirs:
-                                tf.add(root, arcname=rel_root, recursive=False)
+                                try:
+                                    tf.add(root, arcname=rel_root, recursive=False)
+                                except (PermissionError, OSError):
+                                    pass
                             for fn in files:
                                 fp = Path(root) / fn
                                 if fp.resolve() in (out_resolved, tmp_out.resolve()):
                                     continue
-                                tf.add(str(fp), arcname=os.path.join(rel_root, fn))
-                                files_packed += 1
+                                _tar_add_safe(tf, fp, os.path.join(rel_root, fn))
             os.replace(str(tmp_out), str(out_p))
         finally:
             if tmp_out.exists():
@@ -2741,14 +2811,37 @@ def compress_paths(raw_paths, output_path: str = "", fmt: str = "zip", password:
         engine = "python-tar"
     else:
         tmp_out = out_p.with_name(out_p.name + ".wbtmp")
+
+        def _zip_add_safe(zf_obj, fp_obj: Path, arc_name: str):
+            nonlocal files_packed, copied_locked
+            try:
+                zf_obj.write(str(fp_obj), arcname=arc_name)
+                files_packed += 1
+            except (PermissionError, OSError):
+                data = _read_locked_file_bytes(fp_obj)
+                if data is not None:
+                    try:
+                        st = fp_obj.stat()
+                        dt = time.localtime(st.st_mtime)[:6]
+                        if dt[0] < 1980:
+                            dt = (1980, 1, 1, 0, 0, 0)
+                    except OSError:
+                        dt = time.localtime()[:6]
+                    zi = zipfile.ZipInfo(filename=arc_name, date_time=dt)
+                    zi.compress_type = zipfile.ZIP_DEFLATED
+                    zf_obj.writestr(zi, data)
+                    files_packed += 1
+                    copied_locked += 1
+                else:
+                    skipped_files.append(arc_name)
+
         try:
             with zipfile.ZipFile(str(tmp_out), "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
                 for src in sources:
                     if src.resolve() == out_resolved:
                         continue
                     if src.is_file():
-                        zf.write(str(src), arcname=src.name)
-                        files_packed += 1
+                        _zip_add_safe(zf, src, src.name)
                     elif src.is_dir():
                         for root, dirs, files in os.walk(str(src)):
                             rel_root = os.path.relpath(root, str(src.parent)).replace("\\", "/")
@@ -2759,8 +2852,7 @@ def compress_paths(raw_paths, output_path: str = "", fmt: str = "zip", password:
                                 if fp.resolve() in (out_resolved, tmp_out.resolve()):
                                     continue
                                 arc = f"{rel_root}/{fn}" if rel_root != "." else fn
-                                zf.write(str(fp), arcname=arc)
-                                files_packed += 1
+                                _zip_add_safe(zf, fp, arc)
             os.replace(str(tmp_out), str(out_p))
         finally:
             if tmp_out.exists():
@@ -2779,6 +2871,9 @@ def compress_paths(raw_paths, output_path: str = "", fmt: str = "zip", password:
         "size": size,
         "itemsCount": len(sources),
         "filesPacked": files_packed,
+        "copiedLocked": copied_locked,
+        "skippedCount": len(skipped_files),
+        "skippedFiles": skipped_files[:20],
         "engine": engine,
         "durationMs": int((time.monotonic() - t0) * 1000),
     }

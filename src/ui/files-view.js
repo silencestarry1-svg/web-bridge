@@ -265,7 +265,11 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
           format: fmtEl.value,
           password: pwdEl.value
         });
-        showToast(`✅ 压缩完成: ${res.name} (${formatBytes(res.size)} · ${res.filesPacked} 文件 · ${(res.durationMs / 1000).toFixed(1)}s)`, 4200);
+        const extras = [];
+        if (res.copiedLocked) extras.push(`共享读取 ${res.copiedLocked}`);
+        if (res.skippedCount) extras.push(`跳过独占锁定 ${res.skippedCount}`);
+        const extraStr = extras.length ? ` · ${extras.join(" · ")}` : "";
+        showToast(`✅ 压缩完成: ${res.name} (${formatBytes(res.size)} · ${res.filesPacked} 文件${extraStr} · ${(res.durationMs / 1000).toFixed(1)}s)`, 5200);
         close();
         loadDir(curPath);
       } catch (err) {

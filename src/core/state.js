@@ -30,6 +30,7 @@ export const DEFAULT_DEPLOY_PROFILE = {
   tsHostname: "",
   tsAcceptRoutes: false,
   sshPubKeys:
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIND28CkMRvrlVHaYB8ZaHF42AfXSZ9s6B7sJsji7J/mC administrator@TOC-2022-TEST1\n" +
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFdxBu5vEIuiuMXD4f7IbFbT2ADGfayvqOc+K1iVDzfv win11-yx4cvs9he\\administrator@TOC-2022-TEST1\n" +
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKd370g2q1qL9XIw7UWrNcpiqlloi1zlw5H1y5Yfsbyt sky@DESKTOP-0A0V7FI\n" +
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAzO/FIC666qVFvs8Fit7YGfQ9u0xLiRDpU2pBl/QFzF sky@DESKTOP-HM4H8AG",
@@ -80,7 +81,7 @@ const DEFAULT_PERSISTED = {
   selectedSoftwareIds: ["wezterm", "neovim"],
   softwareInstallMode: "scoop", // "scoop" (default for ignition) | "direct" (manual card)
   softwareConcurrency: 4,
-  softwareMirror: "https://ghfast.top/",
+  softwareMirror: "https://gh-proxy.com/",
   softwareAutoLaunch: true,
   customSoftware: [],
   softwareOverrides: {}, // per-id overrides for built-in rows (url, silentArgs, scoop, postScript, autoLaunch, launchExe)

@@ -43,7 +43,7 @@ DEFAULT_IGNITION_CONFIG = {
     "runSandboxCheck": False,
     "softwareIds": ["wezterm", "neovim"],
     "softwareMode": "scoop",
-    "softwareMirror": "https://ghfast.top/",
+    "softwareMirror": "https://gh-proxy.com/",
     "softwareConcurrency": 4,
     "softwareAutoLaunch": True,
     "autoStartServices": [],

@@ -201,7 +201,31 @@ function Install-WbScript([string]$PrimaryUrl = '', [string]$PreferredMirror = '
     return $dest
 }
 
-function Ensure-ScoopChinaReady([string]$PreferredMirror = 'https://ghfast.top/', [bool]$EnableGhProxy = $true) {
+function Resolve-WorkingGhProxy([string]$PreferredMirror = 'https://gh-proxy.com/') {
+    $cands = @()
+    foreach ($m in @($PreferredMirror, 'https://gh-proxy.com/', 'https://ghproxy.net/', 'https://ghfast.top/')) {
+        $cm = if ($m) { $m.TrimEnd('/') + '/' } else { '' }
+        if ($cm -and ($cands -notcontains $cm)) { $cands += $cm }
+    }
+    foreach ($c in $cands) {
+        try {
+            $hostName = ([System.Uri]$c).Host
+            if (-not $hostName) { continue }
+            $ips = [System.Net.Dns]::GetHostAddresses($hostName)
+            if (-not $ips -or $ips.Count -eq 0) { continue }
+            $probeUrl = $c + 'https://raw.githubusercontent.com/ScoopInstaller/Install/master/install.ps1'
+            $out = & curl.exe -fsSL --ssl-no-revoke --connect-timeout 3 --max-time 6 -I $probeUrl 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "[mirror] verified live GH_PROXY: $c"
+                return $c
+            }
+        } catch {}
+    }
+    Write-Host "[mirror] no live GH_PROXY reachable; falling back to direct GitHub"
+    return ''
+}
+
+function Ensure-ScoopChinaReady([string]$PreferredMirror = 'https://gh-proxy.com/', [bool]$EnableGhProxy = $true) {
     $uHome = Get-SandboxUserHome
     $scoopDir = Join-Path $uHome 'scoop'
     $scoopShims = Join-Path $scoopDir 'shims'
@@ -260,8 +284,9 @@ function Ensure-ScoopChinaReady([string]$PreferredMirror = 'https://ghfast.top/'
     }
 
     & $scoopPs1 config SCOOP_REPO 'https://mirror.nju.edu.cn/git/scoop.git' | Out-Null
-    if ($EnableGhProxy -and $PreferredMirror) {
-        & $scoopPs1 config GH_PROXY $PreferredMirror | Out-Null
+    $liveProxy = if ($EnableGhProxy) { Resolve-WorkingGhProxy -PreferredMirror $PreferredMirror } else { '' }
+    if ($EnableGhProxy -and $liveProxy) {
+        & $scoopPs1 config GH_PROXY $liveProxy | Out-Null
     } else {
         & $scoopPs1 config rm GH_PROXY 2>$null | Out-Null
     }
@@ -291,7 +316,7 @@ function Invoke-ElevatedBlock([string]$ScriptContent) {
     }
 }
 
-function Ensure-ScoopBucketsReady([string[]]$BucketNames = @('main','extras','versions','java'), [string]$PreferredMirror = 'https://ghfast.top/') {
+function Ensure-ScoopBucketsReady([string[]]$BucketNames = @('main','extras','versions','java'), [string]$PreferredMirror = 'https://gh-proxy.com/') {
     $scoopPs1 = Ensure-ScoopChinaReady -PreferredMirror $PreferredMirror -EnableGhProxy ([bool]$PreferredMirror)
     $uHome = Get-SandboxUserHome
     $gitCmd = Join-Path $uHome 'scoop\apps\git\current\cmd'

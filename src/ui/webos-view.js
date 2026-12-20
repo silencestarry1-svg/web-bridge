@@ -666,7 +666,7 @@ export function createWebOsView({
     const ic = { ...DEFAULT_IGNITION_CONFIG, ...(state.ignitionConfig || {}) };
     const dp = state.deployProfile || {};
     const catalog = (typeof getSoftwareCatalog === "function" ? getSoftwareCatalog() : null) || { items: [] };
-    const swItems = (catalog.items || []).filter((it) => it.id !== "tailscale" && it.id !== "openssh");
+    const swItems = (catalog.items || []).filter((it) => it.id !== "tailscale" && it.id !== "openssh" && Boolean(it.scoop));
     const selSet = new Set(state.selectedSoftwareIds || []);
     const cmds = buildUniversalMiniCommands({
       baseRoot: state.runtime && state.runtime.baseRoot,
@@ -687,23 +687,18 @@ export function createWebOsView({
 
         <div class="ign-toggle-grid">
           <label class="ign-chk"><input type="checkbox" data-ic="enableKernel" ${ic.enableKernel ? "checked" : ""} /> Stage 1 · 内核 & wb CLI & 防火墙</label>
-          <label class="ign-chk"><input type="checkbox" data-ic="enableTailscale" ${ic.enableTailscale ? "checked" : ""} /> Stage 2A · Tailscale 自动安装与组网</label>
-          <label class="ign-chk"><input type="checkbox" data-ic="enableSshd" ${ic.enableSshd ? "checked" : ""} /> Stage 2B · SSHD + 双写公钥 + config</label>
+          <label class="ign-chk"><input type="checkbox" data-ic="enableSoftware" ${ic.enableSoftware ? "checked" : ""} /> Stage 2 · Scoop 镜像与软件装机</label>
+          <label class="ign-chk"><input type="checkbox" data-ic="enableSshd" ${ic.enableSshd ? "checked" : ""} /> Stage 3 · SSHD + 双写公钥 + config</label>
           <label class="ign-chk"><input type="checkbox" data-ic="enableReverseTunnel" ${ic.enableReverseTunnel ? "checked" : ""} /> 可选 · 点火后自动建立 SSH 反向隧道 (flyjp · 连上即删私钥)</label>
-          <label class="ign-chk"><input type="checkbox" data-ic="enableSoftware" ${ic.enableSoftware ? "checked" : ""} /> Stage 2C · 常用软件并发装机</label>
-          <label class="ign-chk"><input type="checkbox" data-ic="enableWebos" ${ic.enableWebos ? "checked" : ""} /> Stage 3 · 插件热加载 & 沙箱体检</label>
-          <label class="ign-chk"><input type="checkbox" data-ic="exposeTailscaleServe" ${ic.exposeTailscaleServe ? "checked" : ""} /> 可选 · Tailscale Serve 暴露 :${deployPort}</label>
+          <label class="ign-chk"><input type="checkbox" data-ic="enableWebos" ${ic.enableWebos ? "checked" : ""} /> Stage 4 · 插件热加载 & 沙箱体检</label>
           <label class="ign-chk"><input type="checkbox" data-ic="runSandboxCheck" ${ic.runSandboxCheck ? "checked" : ""} /> 可选 · 点火收官再执行一次 Defender uninstall.ps1（:18998 启动已自动跑过）</label>
         </div>
 
         <div style="margin-top:10px">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:5px">
-            <span style="font-size:12px;font-weight:600;color:var(--text-secondary)">自动装机软件清单（已选 ${swItems.filter((x) => selSet.has(x.id)).length} 项 · 装完自动写环境配置）</span>
-            <div style="display:flex;gap:6px;align-items:center">
-              <select id="bp-sw-mode" style="height:26px;font-size:11.5px;border:1px solid var(--border-strong);border-radius:6px;padding:0 6px">
-                <option value="direct" ${state.softwareInstallMode !== "scoop" ? "selected" : ""}>直链优先 (免 Scoop)</option>
-                <option value="scoop" ${state.softwareInstallMode === "scoop" ? "selected" : ""}>Scoop 优先 (南大源)</option>
-              </select>
+            <span style="font-size:12px;font-weight:600;color:var(--text-secondary)">Scoop 镜像自动装机清单（已选 ${swItems.filter((x) => selSet.has(x.id)).length} 项 · 装完自动写环境配置）</span>
+            <div style="display:flex;gap:8px;align-items:center">
+              <span class="badge badge-blue" style="font-size:11px">🪣 统一 Scoop 镜像源（直链装机 / Tailscale 已移至命令卡片手动按需使用）</span>
               <label style="font-size:11.5px;display:flex;align-items:center;gap:4px;cursor:pointer">
                 <input type="checkbox" id="bp-sw-autolaunch" ${state.softwareAutoLaunch !== false ? "checked" : ""} /> 装完启动
               </label>
@@ -719,25 +714,6 @@ export function createWebOsView({
             `
               )
               .join("")}
-          </div>
-        </div>
-
-        <div style="display:grid;grid-template-columns:1fr 165px 210px;gap:8px;margin-top:10px">
-          <div class="param-field">
-            <label for="bp-ts-key">Tailscale AuthKey（可选：填好全自动静默入网；留空自动给出 1 秒点击授权链接）</label>
-            <input type="text" id="bp-ts-key" value="${escapeHtml(dp.tsAuthKey || "")}" placeholder="tskey-auth-..." spellcheck="false" />
-          </div>
-          <div class="param-field">
-            <label for="bp-ts-host">Tailscale 节点名（可选）</label>
-            <input type="text" id="bp-ts-host" value="${escapeHtml(dp.tsHostname || "")}" placeholder="sandbox-01" spellcheck="false" />
-          </div>
-          <div class="param-field">
-            <label for="bp-ts-mode">Tailscale 运行模式</label>
-            <select id="bp-ts-mode" style="height:34px;border:1px solid var(--border-strong);border-radius:6px;padding:0 8px">
-              <option value="userspace" ${(ic.tailscaleMode || "userspace") === "userspace" ? "selected" : ""}>Userspace 免驱动（默认 · 零 Wintun 与服务）</option>
-              <option value="auto" ${ic.tailscaleMode === "auto" ? "selected" : ""}>自动（管理员服务 / 无权免驱动）</option>
-              <option value="service" ${ic.tailscaleMode === "service" ? "selected" : ""}>系统服务（安装 Wintun 虚拟网卡）</option>
-            </select>
           </div>
         </div>
 

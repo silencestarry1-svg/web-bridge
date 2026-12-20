@@ -1,28 +1,14 @@
 {
-  "version": "5.5.7",
-  "updatedAt": "2026-12-18",
+  "version": "5.5.9",
+  "updatedAt": "2026-12-20",
   "prelude": "./prelude.ps1",
   "groups": [
-    {
-      "id": "frontend-lab",
-      "name": "纯前端实验室（离线可用）",
-      "icon": "🧩",
-      "description": "不依赖后端（:18999/:59997）的浏览器内卡片：环境自检、协议触发尝试、URI 组装、剪贴板与离线导出；后端不可达的沙箱/静态预览中也能运行",
-      "file": "./frontend-lab.json"
-    },
     {
       "id": "sandbox-quick",
       "name": "沙箱高频速启",
       "icon": "🚀",
-      "description": "Check 组件全序脚本 (uninstall→install→check)、一键写入 wb、装终端、开 Outlook、剪贴板",
+      "description": "Check 组件单步脚本与一键写入全局 wb CLI",
       "file": "./sandbox-quick.json"
-    },
-    {
-      "id": "tailscale",
-      "name": "Tailscale 组网",
-      "icon": "🌐",
-      "description": "一键装服入网、状态/IP/节点/远程入口一览、Serve 端口反代管理、网络排障与卸载",
-      "file": "./tailscale.json"
     },
     {
       "id": "ssh-setup",
@@ -35,21 +21,28 @@
       "id": "python-scoop",
       "name": "Scoop & 环境复现",
       "icon": "🐍",
-      "description": "南大镜像装 Scoop 与 Python、四大桶、环境快照导出与一键复现",
+      "description": "南大镜像装 Scoop 与 Python、环境快照导出与一键复现、按需增装任意包",
       "file": "./python-scoop.json"
     },
     {
       "id": "china-apps",
-      "name": "统一装机与配置",
+      "name": "手动直链 / 统一装机",
       "icon": "📥",
-      "description": "统一软件表多选下拉、多线程下载安装、自动环境配置与启动（完整表格维护与应用启动在左侧「🚀 应用」）",
+      "description": "手动选择直链直装或 Scoop 多线程装机（LightWAN 等仅直链软件已移至此卡片手动按需安装）",
       "file": "./china-apps.json"
     },
     {
+      "id": "tailscale",
+      "name": "Tailscale 组网（手动）",
+      "icon": "🌐",
+      "description": "已从自动点火流程移除，按需在此手动安装入网、查状态/节点、网络排障与卸载",
+      "file": "./tailscale.json"
+    },
+    {
       "id": "protocol-probe",
-      "name": "URL 协议探测",
+      "name": "URL 协议探测（后端）",
       "icon": "🧪",
-      "description": "枚举本机 URL Protocol 处理器、校验 exe 可执行性、一键遍历测试 ShellExecuteW 触发（check/safe/all）",
+      "description": "枚举本机 URL Protocol 处理器、校验 exe 可执行性、一键遍历测试 ShellExecuteW 触发（纯前端协议实验室在 Stage 0 入口页）",
       "file": "./protocol-probe.json"
     }
   ]

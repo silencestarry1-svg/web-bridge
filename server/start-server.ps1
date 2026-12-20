@@ -459,6 +459,7 @@ $filesToSync = @(
     'src/core/state.js',
     'src/core/transport.js',
     'src/core/template-engine.js',
+    'src/core/frontend-lab.js',
     'src/core/ignition-profile.js',
     'src/core/log-blackbox.js',
     'src/core/vault.js',
@@ -478,6 +479,8 @@ $filesToSync = @(
     'templates/ssh-setup.json',
     'templates/python-scoop.json',
     'templates/china-apps.json',
+    'templates/frontend-lab.json',
+    'templates/protocol-probe.json',
     'scripts/wb.ps1'
 )
 

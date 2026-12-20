@@ -1841,7 +1841,7 @@ def get_ssh_reverse_tunnel_status() -> dict:
             "keyDeleted": bool(SSH_TUNNEL_STATE.get("keyDeleted", False)),
             "detail": SSH_TUNNEL_STATE.get("detail") or "",
             "logTail": "\n".join((SSH_TUNNEL_STATE.get("logs") or [])[-80:]),
-            "localClientCmd": "ssh -N -L 28999:127.0.0.1:18999 -L 28998:127.0.0.1:18998 -L 2222:127.0.0.1:2222 azureuser@20.89.120.152",
+            "localClientCmd": "ssh -N -L 127.0.0.1:28999:127.0.0.1:18999 -L 127.0.0.1:28998:127.0.0.1:18998 -L 127.0.0.1:2222:127.0.0.1:2222 azureuser@20.89.120.152",
         }
 
 
@@ -1941,15 +1941,31 @@ def start_ssh_reverse_tunnel(
             os.chmod(str(priv_path), 0o600)
         _log(f"已临时写入专用私钥并锁定权限: {priv_path}")
 
+        # Auto-detect local SSHD listening port (22 vs 2222) and probe Keeper (:18998)
+        def _tcp_listening(p: int) -> bool:
+            if p <= 0:
+                return False
+            try:
+                with socket.create_connection(("127.0.0.1", p), timeout=0.6):
+                    return True
+            except OSError:
+                return False
+
+        eff_local_ssh = int(local_ssh_port or 0)
+        if eff_local_ssh <= 0 or (eff_local_ssh == 22 and not _tcp_listening(22) and _tcp_listening(2222)):
+            eff_local_ssh = 2222 if _tcp_listening(2222) else (22 if _tcp_listening(22) else (eff_local_ssh or 22))
+        if int(local_keeper_port or 0) > 0 and not _tcp_listening(int(local_keeper_port)):
+            _log(f"⚠️ 本机 Keeper 端口 127.0.0.1:{local_keeper_port} 当前未监听，远端 18998/本地 28998 转发将无法访问（请通过 start-server.ps1 拉起 Keeper）")
+
         forwards = []
         r_args = []
         for rp, lp in (
             (int(remote_webos_port or 0), int(local_webos_port or 0)),
             (int(remote_keeper_port or 0), int(local_keeper_port or 0)),
-            (int(remote_ssh_port or 0), int(local_ssh_port or 0)),
+            (int(remote_ssh_port or 0), eff_local_ssh),
         ):
             if rp > 0 and lp > 0:
-                spec = f"{rp}:127.0.0.1:{lp}"
+                spec = f"127.0.0.1:{rp}:127.0.0.1:{lp}"
                 forwards.append(spec)
                 r_args.extend(["-R", spec])
 
@@ -1973,7 +1989,7 @@ def start_ssh_reverse_tunnel(
             "-o",
             "ServerAliveCountMax=3",
             "-o",
-            "ExitOnForwardFailure=yes",
+            "ExitOnForwardFailure=no",
             *r_args,
             clean_host,
         ]
@@ -1991,6 +2007,7 @@ def start_ssh_reverse_tunnel(
         connected_ev = threading.Event()
         failed_ev = threading.Event()
         fwd_ok_count = [0]
+        fwd_fail_count = [0]
 
         with SSH_TUNNEL_LOCK:
             SSH_TUNNEL_STATE["proc"] = proc
@@ -2015,9 +2032,16 @@ def start_ssh_reverse_tunnel(
                         _log(txt)
                     if "remote forward success" in low:
                         fwd_ok_count[0] += 1
-                    if "entering interactive session" in low or "all remote forwarding requests processed" in low or (fwd_ok_count[0] >= max(1, len(forwards))):
+                    if "remote port forwarding failed" in low:
+                        fwd_fail_count[0] += 1
+                    if "all remote forwarding requests processed" in low:
+                        if fwd_ok_count[0] > 0:
+                            connected_ev.set()
+                        else:
+                            failed_ev.set()
+                    elif "entering interactive session" in low or (fwd_ok_count[0] >= max(1, len(forwards))):
                         connected_ev.set()
-                    if "permission denied" in low or "remote port forwarding failed" in low:
+                    if "permission denied" in low:
                         failed_ev.set()
             except Exception:
                 pass
@@ -4368,7 +4392,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                 remote_ssh_port=int(body.get("remoteSshPort") if body.get("remoteSshPort") is not None else 2222),
                 local_webos_port=int(body.get("localWebosPort") if body.get("localWebosPort") is not None else self.server.server_port),
                 local_keeper_port=int(body.get("localKeeperPort") if body.get("localKeeperPort") is not None else KEEPER_PORT),
-                local_ssh_port=int(body.get("localSshPort") if body.get("localSshPort") is not None else 22),
+                local_ssh_port=int(body.get("localSshPort") if body.get("localSshPort") is not None else 0),
                 delete_key_after_connect=bool(body.get("deleteKeyAfterConnect", True)),
             )
             if LOG_WATCH_MANAGER and (body.get("privateKey") or body.get("sshConfig")):

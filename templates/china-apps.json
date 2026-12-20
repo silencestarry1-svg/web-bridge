@@ -3,8 +3,8 @@
   "templates": [
     {
       "id": "software-batch-deploy",
-      "title": "📥 统一软件安装、配置与启动（多选下拉 · 多线程）",
-      "subtitle": "从统一维护的软件表中用下拉框勾选 1 个或多个软件，多线程并行下载安装、自动执行环境配置（Shell/账户/Key/PATH）并启动；已装软件启动与状态已统一归口至左侧「🚀 应用」",
+      "title": "📥 手动直链 / Scoop 装机与配置（多选 · 多线程）",
+      "subtitle": "自动点火已统一走 Scoop 镜像；此处保留直链直装优先（如 LightWAN 等仅直链包）与自定义多选装机",
       "api": "ps-exec",
       "usePrelude": true,
       "timeoutMs": 900000,

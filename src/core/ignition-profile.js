@@ -55,7 +55,7 @@ export function buildIgnitionPayload(state, overrides = {}) {
       exposeTailscaleServe: Boolean(ic.exposeTailscaleServe),
       runSandboxCheck: Boolean(ic.runSandboxCheck),
       softwareIds: Array.isArray(state.selectedSoftwareIds) ? state.selectedSoftwareIds : [],
-      softwareMode: state.softwareInstallMode || "direct",
+      softwareMode: "scoop",
       softwareMirror: state.softwareMirror !== undefined ? state.softwareMirror : "https://ghfast.top/",
       softwareConcurrency: Number(state.softwareConcurrency) || 4,
       softwareAutoLaunch: state.softwareAutoLaunch !== false,
@@ -78,7 +78,7 @@ export function buildPortableIgnitionUrl(state, baseHref = "") {
     v: 1,
     ic,
     sw: Array.isArray(state.selectedSoftwareIds) ? state.selectedSoftwareIds : [],
-    sm: state.softwareInstallMode || "direct",
+    sm: "scoop",
     mr: state.softwareMirror !== undefined ? state.softwareMirror : "https://ghfast.top/",
     al: state.softwareAutoLaunch !== false,
     dp: {}

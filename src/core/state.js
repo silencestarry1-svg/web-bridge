@@ -77,8 +77,8 @@ const DEFAULT_PERSISTED = {
   history: [],
   timeoutMs: 180000,
   // Unified Software Table & Auto-Config Deployment state
-  selectedSoftwareIds: ["lightwan", "wezterm", "neovim"],
-  softwareInstallMode: "direct", // "direct" | "scoop"
+  selectedSoftwareIds: ["wezterm", "neovim"],
+  softwareInstallMode: "scoop", // "scoop" (default for ignition) | "direct" (manual card)
   softwareConcurrency: 4,
   softwareMirror: "https://ghfast.top/",
   softwareAutoLaunch: true,

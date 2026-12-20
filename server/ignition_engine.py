@@ -41,8 +41,8 @@ DEFAULT_IGNITION_CONFIG = {
     "enableWebos": True,
     "exposeTailscaleServe": False,
     "runSandboxCheck": False,
-    "softwareIds": ["lightwan", "wezterm", "neovim"],
-    "softwareMode": "direct",
+    "softwareIds": ["wezterm", "neovim"],
+    "softwareMode": "scoop",
     "softwareMirror": "https://ghfast.top/",
     "softwareConcurrency": 4,
     "softwareAutoLaunch": True,
@@ -52,10 +52,9 @@ DEFAULT_IGNITION_CONFIG = {
 
 STAGE_DEFS = [
     ("kernel", "Stage 1 · 内核与 CLI 就绪", "同步 wb.ps1、放行防火墙并注入环境变量"),
-    ("tailscale", "Stage 2A · Tailscale 组网", "默认 Userspace 免驱动（零 Wintun 网卡与服务），自动入网获取 100.x IP"),
-    ("sshd", "Stage 2B · SSHD 与公钥授权", "启用 OpenSSH 服务、开 22 端口并写入公钥与 config"),
-    ("software", "Stage 2C · 常用软件并发装机", "多线程下载安装所选软件并自动写入环境配置"),
-    ("webos", "Stage 3 · 扩展插件与稳态体检", "热加载插件、拉起托管服务并输出全栈就绪报告"),
+    ("software", "Stage 2 · Scoop 镜像与软件装机", "统一通过 Scoop 国内镜像初始化环境、安装所选软件并写入环境配置"),
+    ("sshd", "Stage 3 · SSHD 与公钥授权", "在 Scoop 环境就绪后启用 OpenSSH 服务、开 22 端口并写入公钥与 config"),
+    ("webos", "Stage 4 · 扩展插件与稳态体检", "热加载插件、拉起托管服务并输出全栈就绪报告"),
 ]
 
 AUTH_URL_RE = re.compile(r"https://login\.tailscale\.com/[^\s\"'<>]+", re.IGNORECASE)
@@ -1469,24 +1468,35 @@ class IgnitionOrchestrator:
                 for x in (cfg.get("softwareIds") or [])
                 if str(x) and str(x) not in ("tailscale", "openssh")
             ]
-            items = [by_id[i] for i in want_ids if i in by_id]
+            skipped_direct = []
+            items = []
+            for i in want_ids:
+                if i not in by_id:
+                    continue
+                it = by_id[i]
+                if not it.get("scoop"):
+                    skipped_direct.append(str(it.get("name") or i))
+                    continue
+                items.append(it)
+            if skipped_direct:
+                self._log("Software", f"ℹ️ 点火流程已统一使用 Scoop 镜像，跳过仅直链软件（请在「📥 手动直链装机」卡片按需安装）: {', '.join(skipped_direct)}")
             if not items:
                 self._update_stage(
                     sid,
                     status="skipped",
                     finishedAt=int(time.time() * 1000),
-                    detail="未勾选常用软件（Tailscale/SSHD 已由专用阶段处理）",
+                    detail="未勾选 Scoop 软件（直链软件请在命令卡片手动安装）",
                     meta={"total": 0, "ok": 0, "failed": 0},
                 )
                 return
 
             names_preview = ", ".join(str(x.get("name") or x.get("id")) for x in items[:5])
-            self._update_stage(sid, detail=f"并发装机中 ({len(items)} 项): {names_preview}")
+            self._update_stage(sid, detail=f"Scoop 镜像装机中 ({len(items)} 项): {names_preview}")
 
             outcomes = self.hooks["deploy_software_items"](
                 items=items,
                 profile=deploy_profile,
-                mode=str(cfg.get("softwareMode") or "direct"),
+                mode="scoop",
                 mirror=str(cfg.get("softwareMirror") if cfg.get("softwareMirror") is not None else "https://ghfast.top/"),
                 concurrency=max(1, min(6, int(cfg.get("softwareConcurrency") or 4))),
                 auto_launch=bool(cfg.get("softwareAutoLaunch", True)),
@@ -1672,7 +1682,6 @@ class IgnitionOrchestrator:
                 # stage even when its blueprint toggle is off (e.g. Stage 2A was unchecked earlier).
                 _stage_toggle = {
                     "kernel": "enableKernel",
-                    "tailscale": "enableTailscale",
                     "sshd": "enableSshd",
                     "software": "enableSoftware",
                     "webos": "enableWebos",
@@ -1730,28 +1739,15 @@ class IgnitionOrchestrator:
                 if should_run("kernel") and not self.cancel_ev.is_set():
                     self._stage_kernel(cfg, deploy_profile)
 
-                # Wave 2: Tailscale + SSHD + Software Fleet IN PARALLEL!
-                if not self.cancel_ev.is_set():
-                    wave2_tasks = []
-                    if should_run("tailscale"):
-                        wave2_tasks.append(("tailscale", lambda: self._stage_tailscale(cfg, deploy_profile)))
-                    if should_run("sshd"):
-                        wave2_tasks.append(("sshd", lambda: self._stage_sshd(cfg, deploy_profile)))
-                    if should_run("software"):
-                        wave2_tasks.append((
-                            "software",
-                            lambda: self._stage_software(cfg, deploy_profile, custom_software, software_overrides),
-                        ))
-                    if wave2_tasks:
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=len(wave2_tasks)) as pool:
-                            futs = [pool.submit(fn) for _, fn in wave2_tasks]
-                            for fut in futs:
-                                try:
-                                    fut.result()
-                                except Exception as exc:
-                                    self._log("Ignition", f"⚠️ 并行阶段未捕获异常: {exc}")
+                # Wave 2: Scoop mirror & Software Fleet FIRST (ensures Scoop + PATH + mirrors are ready)
+                if should_run("software") and not self.cancel_ev.is_set():
+                    self._stage_software(cfg, deploy_profile, custom_software, software_overrides)
 
-                # Wave 3: Stage 3 Plugins, Services & Final Ready Report
+                # Wave 3: SSHD & Reverse Tunnel AFTER Scoop environment is ready
+                if should_run("sshd") and not self.cancel_ev.is_set():
+                    self._stage_sshd(cfg, deploy_profile)
+
+                # Wave 4: Stage 4 Plugins, Services & Final Ready Report
                 if (should_run("webos") or stage_filter is not None) and not self.cancel_ev.is_set():
                     self._stage_webos(cfg, deploy_profile)
             finally:

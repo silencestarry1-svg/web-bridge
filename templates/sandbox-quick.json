@@ -37,6 +37,39 @@
       "usePrelude": true,
       "tags": ["强烈推荐", "本地脚本"],
       "command": "$f=Install-WbScript '{{url:scripts/wb.ps1}}';'wb ready: '+$f;'try: wb status | wb server | wb qutebrowser | wb sshd | wb tailscale'"
+    },
+    {
+      "id": "store-windows-terminal",
+      "title": "🛒 微软商店快速打开（弹终端 · 默认 Windows Terminal Preview）",
+      "subtitle": "下拉选择常用微软商店应用直达详情页（默认 Windows Terminal Preview），支持 PowerToys、PowerShell 7、微信与自定义搜索",
+      "api": "ps-exec",
+      "tags": ["Store", "终端"],
+      "params": [
+        {
+          "key": "app",
+          "label": "选择商店应用",
+          "type": "select",
+          "default": "9N8G5RFZ9XK3",
+          "options": [
+            { "label": "🪟 Windows Terminal Preview（默认 · 9N8G5RFZ9XK3）", "value": "9N8G5RFZ9XK3" },
+            { "label": "💻 Windows Terminal 稳定版（9N0DX20HK701）", "value": "9N0DX20HK701" },
+            { "label": "🧰 Microsoft PowerToys（XP89DCGQ3K6VLD）", "value": "XP89DCGQ3K6VLD" },
+            { "label": "⚡ PowerShell 7（9MZ1SNWT0N5D）", "value": "9MZ1SNWT0N5D" },
+            { "label": "💬 微信 WeChat（XPFCKBRNFZQ62G）", "value": "XPFCKBRNFZQ62G" },
+            { "label": "📧 Outlook for Windows（9NRX63209R7B）", "value": "9NRX63209R7B" },
+            { "label": "🏠 Microsoft Store 商店首页", "value": "home" },
+            { "label": "🔍 自定义关键词 / ProductId 搜索", "value": "search" }
+          ]
+        },
+        {
+          "key": "customQuery",
+          "label": "自定义关键词或 ProductId（选「自定义搜索」时生效，支持中文）",
+          "type": "text",
+          "default": "",
+          "placeholder": "如：VS Code、PowerToys 或 12~14 位 ProductId"
+        }
+      ],
+      "command": "$a={{ps:app}};$q={{b64:customQuery}};if($a -eq 'home'){$u='ms-windows-store://home'}elseif($a -eq 'search'){$qt=$q.Trim();if($qt -match '^[A-Za-z0-9]{12,14}$'){$u='ms-windows-store://pdp/?ProductId='+$qt}elseif($qt){$u='ms-windows-store://search/?query='+[uri]::EscapeDataString($qt)}else{$u='ms-windows-store://home'}}else{$u='ms-windows-store://pdp/?ProductId='+$a};Start-Process $u;'store opened: '+$u"
     }
   ]
 }

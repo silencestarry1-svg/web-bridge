@@ -69,45 +69,85 @@ function sleep(ms) {
 
 function createFocusWatcher() {
   let blurCount = 0;
+  let inputBlurCount = 0;
+  let lostHasFocus = false;
   let hidden = false;
   let pagehide = false;
-  const onBlur = () => {
-    blurCount += 1;
-  };
-  const onVis = () => {
-    if (document.visibilityState === "hidden") hidden = true;
-  };
-  const onPagehide = () => {
-    pagehide = true;
-  };
+  const probeInput = document.createElement("input");
+  probeInput.type = "text";
+  probeInput.setAttribute("aria-hidden", "true");
+  probeInput.tabIndex = -1;
+  probeInput.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none";
+  document.body.appendChild(probeInput);
+  try {
+    probeInput.focus({ preventScroll: true });
+  } catch (_) {
+    try { probeInput.focus(); } catch (__) {}
+  }
+  const onInputBlur = () => { inputBlurCount += 1; };
+  const onBlur = () => { blurCount += 1; };
+  const onVis = () => { if (document.visibilityState === "hidden") hidden = true; };
+  const onPagehide = () => { pagehide = true; };
+  probeInput.addEventListener("blur", onInputBlur);
   window.addEventListener("blur", onBlur);
   document.addEventListener("visibilitychange", onVis);
   window.addEventListener("pagehide", onPagehide);
+  const pollTimer = setInterval(() => {
+    try {
+      if (!document.hasFocus()) lostHasFocus = true;
+    } catch (_) {}
+  }, 80);
   return {
     snapshot() {
       let focused = true;
       try {
         focused = document.hasFocus();
       } catch (_) {}
-      return { blurCount, hidden, pagehide, focused };
+      return { blurCount, inputBlurCount, lostHasFocus, hidden, pagehide, focused };
     },
     stop() {
+      clearInterval(pollTimer);
+      probeInput.removeEventListener("blur", onInputBlur);
       window.removeEventListener("blur", onBlur);
       document.removeEventListener("visibilitychange", onVis);
       window.removeEventListener("pagehide", onPagehide);
+      try { probeInput.remove(); } catch (_) {}
     }
   };
 }
 
-/**
- * Attempt to hand a URI to the OS from the browser itself.
- * Chrome/Edge show an "Open <scheme>?" prompt (or silently fail) for external protocols;
- * the page may lose focus when the registered handler app is brought to front.
- */
+const PAGE_NAV_SCHEMES_RE = /^(?:https?|file|res|mhtml|javascript|data|blob|about):/i;
+
 function triggerUri(uri, method) {
   const info = { method, popup: "", note: "", error: "" };
   try {
-    if (method === "same-tab") {
+    if (method === "open-stage0" || uri === "?mode=mini") {
+      const targetUrl = location.origin + location.pathname + "?mode=mini#protocol";
+      window.open(targetUrl, "_blank");
+      info.popup = "stage0-opened";
+      info.note = "已在新标签打开 Stage 0 完整纯前端协议实验室: " + targetUrl;
+      return info;
+    }
+    if (method === "a-smart" || method === "a-self") {
+      if (PAGE_NAV_SCHEMES_RE.test(uri)) {
+        const frame = document.createElement("iframe");
+        frame.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;border:0;pointer-events:none";
+        frame.src = uri;
+        document.body.appendChild(frame);
+        setTimeout(() => { try { frame.remove(); } catch (_) {} }, 3000);
+        info.popup = "guarded-iframe";
+        info.note = "该协议可能触发页面跳转或 URLBlocklist 拦截页，已自动改走隐藏 iframe 保护工具页";
+      } else {
+        const a = document.createElement("a");
+        a.href = uri;
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => { try { a.remove(); } catch (_) {} }, 1000);
+        info.popup = "top-anchor";
+        info.note = "智能顶层直触（<a click>）：真实弹系统确认框、不弹新标签、不离开当前页";
+      }
+    } else if (method === "same-tab") {
       info.note = "已设置 location.href（页面可能跳转/离开工作台）";
       window.location.href = uri;
     } else if (method === "iframe") {
@@ -121,7 +161,7 @@ function triggerUri(uri, method) {
           frame.remove();
         } catch (_) {}
       }, 4000);
-      info.note = "已写入隐藏 iframe（多数浏览器会静默拦截子框架的外部协议）";
+      info.note = "已写入隐藏 iframe（现代 Chrome/Edge 会静默拦截子框架外部协议）";
     } else {
       let win = null;
       try {
@@ -131,12 +171,13 @@ function triggerUri(uri, method) {
       }
       info.popup = win ? "opened" : "blocked-or-handled";
       if (win) {
-        try {
-          win.opener = null;
-        } catch (_) {}
+        setTimeout(() => {
+          try { if (win && !win.closed) win.close(); } catch (_) {}
+          try { window.focus(); } catch (_) {}
+        }, 650);
       }
       info.note = win
-        ? "已 window.open 新标签页（保留当前工作台）"
+        ? "已 window.open 新标签页（650ms 后自动关闭空白页并切回）"
         : "window.open 返回 null：被弹窗拦截，或浏览器直接交给了外部协议处理器";
     }
   } catch (e) {
@@ -249,16 +290,18 @@ async function actionProtocolTrigger(vals, ctx) {
   lines.push("");
   lines.push(`触发返回: popup=${info.popup || "-"}${info.error ? " error=" + info.error : ""}`);
   if (info.note) lines.push(`说明    : ${info.note}`);
-  lines.push(`焦点变化: blur ${before.blurCount} -> ${after.blurCount}；hidden=${after.hidden ? "是" : "否"}；pagehide=${after.pagehide ? "是" : "否"}；当前 hasFocus=${after.focused}`);
+  lines.push(`焦点变化: winBlur ${before.blurCount}->${after.blurCount}；inputBlur ${before.inputBlurCount}->${after.inputBlurCount}；lostFocus=${after.lostHasFocus ? "是" : "否"}；hidden=${after.hidden ? "是" : "否"}；pagehide=${after.pagehide ? "是" : "否"}`);
   let verdict;
-  if (after.pagehide || after.hidden) {
-    verdict = "页面被隐藏/卸载：浏览器很可能已把该 URI 交给外部协议处理器（或跳转到了新页面）";
-  } else if (after.blurCount > before.blurCount) {
-    verdict = "页面失去过焦点：可能弹出了「打开外部应用?」确认框，或已拉起外部应用窗口";
+  if (info.popup === "stage0-opened") {
+    verdict = "已打开 Stage 0 完整协议实验室";
+  } else if (after.pagehide || after.hidden) {
+    verdict = "✅ 页面被隐藏/卸载：浏览器已将该 URI 交给外部协议处理器";
+  } else if (after.blurCount > before.blurCount || after.inputBlurCount > before.inputBlurCount || after.lostHasFocus) {
+    verdict = "✅ 检测到失焦/焦点被抢占：已弹出「打开外部应用?」确认框或拉起外部应用";
   } else if (info.popup === "opened") {
-    verdict = "仅创建了新标签页，页面未失焦：可能停在确认提示或新标签页内，请肉眼确认是否弹出了外部应用";
+    verdict = "仅创建了新标签页，页面未失焦：可能停在新标签内或未注册处理器";
   } else {
-    verdict = "未观察到焦点变化：可能被浏览器/策略拦截，或该协议没有可用处理器";
+    verdict = "未观察到焦点变化：可能被浏览器/策略拦截，或该协议未注册处理器";
   }
   lines.push(`判断    : ${verdict}`);
   lines.push("");

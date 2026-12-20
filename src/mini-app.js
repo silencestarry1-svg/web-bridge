@@ -433,7 +433,7 @@ function injectMiniStyles() {
 
 // ── State ───────────────────────────────────────────────────────────────────
 const recon = collectBrowserRecon();
-let activeTab = "recon"; // "recon" | "bootstrap" | "files" | "tools" | "protocol"
+let activeTab = (typeof location !== "undefined" && location.hash === "#protocol") ? "protocol" : "recon"; // "recon" | "bootstrap" | "files" | "tools" | "protocol"
 let remoteInput = (() => {
   try {
     const saved = JSON.parse(localStorage.getItem("web_bridge_v3_state") || "{}");
@@ -604,6 +604,7 @@ const PROTO_PRESETS = {
     items: [
       "weixin:",
       "wechat:",
+      "mqqapi:",
       "tencent://",
       "tim:",
       "dingtalk:",
@@ -626,6 +627,16 @@ const PROTO_PRESETS = {
       "v2rayn:",
       "tailscale:",
       "lightwan:",
+      "uu:",
+      "uu-agent:",
+      "wegame:",
+      "battlenet:",
+      "com.epicgames.launcher:",
+      "nvidiaapp:",
+      "wgc360:",
+      "xbox:",
+      "uplay:",
+      "rockstar:",
       "mumu:",
       "steam:",
       "epicgames:",
@@ -654,7 +665,7 @@ function getPresetSchemes(key) {
 }
 const DEFAULT_PROTO_SCHEMES = PROTO_PRESETS.escape.items.join("\n");
 let protoUri = "ms-settings:";
-let protoMethod = "a-iframe"; // a-iframe (hidden iframe target: NEVER replaces page & NEVER opens new tab!) | new-tab | iframe | a-self
+let protoMethod = "a-smart"; // a-smart (top-level <a click> for OS schemes + iframe guard for file:/http:/res:) | new-tab | a-iframe | iframe
 let protoWaitMs = 1800;
 let protoSchemesText = DEFAULT_PROTO_SCHEMES;
 let protoIntervalMs = 700;
@@ -1447,42 +1458,88 @@ function miniParseSchemeList(text) {
     .filter((s) => s && !s.startsWith("#"));
 }
 
-/** Count blur / hidden / pagehide transitions for the current run. */
+/** Count window blur, focused-input blur, hasFocus() drop, hidden, and pagehide transitions. */
 function miniFocusWatcher() {
   let blurCount = 0;
+  let inputBlurCount = 0;
+  let lostHasFocus = false;
   let hidden = false;
   let pagehide = false;
+  const probeInput = document.createElement("input");
+  probeInput.type = "text";
+  probeInput.setAttribute("aria-hidden", "true");
+  probeInput.tabIndex = -1;
+  probeInput.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none";
+  document.body.appendChild(probeInput);
+  try {
+    probeInput.focus({ preventScroll: true });
+  } catch (_) {
+    try { probeInput.focus(); } catch (__) {}
+  }
+  const onInputBlur = () => { inputBlurCount += 1; };
   const onBlur = () => { blurCount += 1; };
   const onVis = () => { if (document.visibilityState === "hidden") hidden = true; };
   const onPagehide = () => { pagehide = true; };
+  probeInput.addEventListener("blur", onInputBlur);
   window.addEventListener("blur", onBlur);
   document.addEventListener("visibilitychange", onVis);
   window.addEventListener("pagehide", onPagehide);
+  const pollTimer = setInterval(() => {
+    try {
+      if (!document.hasFocus()) lostHasFocus = true;
+    } catch (_) {}
+  }, 80);
   return {
     snapshot() {
       let focused = true;
       try { focused = document.hasFocus(); } catch (_) {}
-      return { blurCount, hidden, pagehide, focused };
+      return { blurCount, inputBlurCount, lostHasFocus, hidden, pagehide, focused };
     },
     stop() {
+      clearInterval(pollTimer);
+      probeInput.removeEventListener("blur", onInputBlur);
       window.removeEventListener("blur", onBlur);
       document.removeEventListener("visibilitychange", onVis);
       window.removeEventListener("pagehide", onPagehide);
+      try { probeInput.remove(); } catch (_) {}
     }
   };
 }
+
+const MINI_PAGE_NAV_RE = /^(?:https?|file|res|mhtml|javascript|data|blob|about):/i;
 
 /** Hand a URI to the OS from the browser itself (no backend involved). */
 let protoSinkSeq = 0;
 function miniTriggerUri(uri, method) {
   const info = { method, popup: "", note: "", error: "" };
-  const isWebHttp = /^https?:/i.test(uri);
+  const isPageNav = MINI_PAGE_NAV_RE.test(uri);
   try {
-    if (method === "a-iframe" && !isWebHttp) {
-      // Named hidden iframe target (<a target="wb_proto_sink_N">):
-      // - Policy-blocked protocols load their "blocked" error page ONLY inside the hidden iframe -> tool page NEVER disappears!
-      // - Never opens a new browser tab -> ZERO tab switching!
-      // - Preserves user click activation on the <a> element for registered external protocol handlers.
+    if (method === "a-smart") {
+      // Smart top-level trigger:
+      // - Real OS external schemes (ms-settings:, steam:, wegame:, etc.) fire via top-level <a click>,
+      //   which ACTUALLY pops Edge/Chrome's "Open <app>?" dialog WITHOUT opening a new tab or replacing the page!
+      // - Page-navigating / URLBlocklist-prone schemes (file:, http:, https:, res:, mhtml:) automatically route
+      //   into a hidden iframe so Edge's "blocked by administrator" error page NEVER wipes out Stage 0!
+      if (isPageNav) {
+        const frame = document.createElement("iframe");
+        frame.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;border:0;pointer-events:none";
+        frame.setAttribute("aria-hidden", "true");
+        frame.src = uri;
+        document.body.appendChild(frame);
+        setTimeout(() => { try { frame.remove(); } catch (_) {} }, 3000);
+        info.popup = "guarded-iframe";
+        info.note = "高跳页风险协议（file/http/res/mhtml）已自动改走隐藏 iframe，防止拦截页覆盖工具页";
+      } else {
+        const a = document.createElement("a");
+        a.href = uri;
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => { try { a.remove(); } catch (_) {} }, 1000);
+        info.popup = "top-anchor";
+        info.note = "智能顶层直触（<a click>）：真实弹系统确认框、不弹空白新标签、不覆盖工具页";
+      }
+    } else if (method === "a-iframe" && !isPageNav) {
       protoSinkSeq += 1;
       const sinkName = "wb_proto_sink_" + protoSinkSeq;
       const frame = document.createElement("iframe");
@@ -1501,7 +1558,7 @@ function miniTriggerUri(uri, method) {
         try { frame.remove(); } catch (_) {}
       }, 3500);
       info.popup = "hidden-iframe-target";
-      info.note = "隐藏 iframe 承载（<a target=iframe>）：禁用提示只落在隐藏框内，工具页永不消失、不弹新标签";
+      info.note = "隐藏 iframe 承载（注意：新版 Edge/Chrome 会静默拦截 iframe 内的外部协议）";
     } else if (method === "iframe") {
       const frame = document.createElement("iframe");
       frame.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;border:0;pointer-events:none";
@@ -1510,16 +1567,7 @@ function miniTriggerUri(uri, method) {
       document.body.appendChild(frame);
       setTimeout(() => { try { frame.remove(); } catch (_) {} }, 3500);
       info.popup = "iframe";
-      info.note = "隐藏 iframe.src 触发（不切页、不弹新标签）";
-    } else if (method === "a-self" && !isWebHttp) {
-      const a = document.createElement("a");
-      a.href = uri;
-      a.style.display = "none";
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(() => { try { a.remove(); } catch (_) {} }, 1000);
-      info.popup = "in-page";
-      info.note = "当前顶层页直触（若策略强制拦截协议，当前页会被替换为拦截提示页）";
+      info.note = "隐藏 iframe.src 触发（仅适用于老旧 WebView，新版 Chromium 会拦截）";
     } else {
       let win = null;
       try { win = window.open(uri, "_blank"); } catch (e) { info.error = String((e && e.message) || e); }
@@ -1540,17 +1588,27 @@ function miniTriggerUri(uri, method) {
   return info;
 }
 
+function miniDidTrigger(before, after) {
+  return Boolean(
+    after.pagehide ||
+    after.hidden ||
+    after.blurCount > before.blurCount ||
+    after.inputBlurCount > before.inputBlurCount ||
+    after.lostHasFocus
+  );
+}
+
 function miniFocusVerdict(before, after, info) {
   if (after.pagehide || after.hidden) {
-    return "页面被隐藏/卸载：浏览器很可能已把该 URI 交给外部协议处理器（或跳转到了新页面）";
+    return "✅ 页面被隐藏/卸载：浏览器已将该 URI 交给外部协议处理器";
   }
-  if (after.blurCount > before.blurCount) {
-    return "页面失去过焦点：可能弹出了「打开外部应用?」确认框，或已拉起外部应用窗口";
+  if (after.blurCount > before.blurCount || after.inputBlurCount > before.inputBlurCount || after.lostHasFocus) {
+    return "✅ 检测到失焦/焦点被抢占：已弹出「打开外部应用?」确认框或拉起外部应用";
   }
   if (info.popup === "opened") {
-    return "仅创建了新标签页，页面未失焦：可能停在确认提示或新标签页内，请肉眼确认是否弹出了外部应用";
+    return "仅创建了新标签页，页面未失焦：可能停在新标签内或未注册处理器";
   }
-  return "未观察到焦点变化：可能被浏览器/策略拦截，或该协议没有可用处理器";
+  return "未观察到焦点变化：可能被浏览器/策略拦截，或该协议未注册处理器";
 }
 
 async function miniProbeBackend(url) {
@@ -1708,11 +1766,11 @@ async function runSingleMatrixTrigger(uri) {
   await miniSleep(waitMs);
   const after = watcher.snapshot();
   watcher.stop();
-  const blurDelta = after.blurCount - before.blurCount;
-  const hit = Boolean(after.pagehide || after.hidden || blurDelta > 0);
+  const blurDelta = (after.blurCount - before.blurCount) + (after.inputBlurCount - before.inputBlurCount);
+  const hit = miniDidTrigger(before, after);
   const tag = (after.pagehide || after.hidden)
     ? "疑似调起(隐藏)"
-    : blurDelta > 0
+    : hit
     ? "疑似弹框/调起(失焦)"
     : info.error
     ? "异常:" + info.error
@@ -1762,11 +1820,11 @@ async function runAutoProtocolBatch() {
     await miniSleep(intervalMs);
     const after = watcher.snapshot();
     watcher.stop();
-    const blurDelta = after.blurCount - before.blurCount;
-    const hit = Boolean(after.pagehide || after.hidden || blurDelta > 0);
+    const blurDelta = (after.blurCount - before.blurCount) + (after.inputBlurCount - before.inputBlurCount);
+    const hit = miniDidTrigger(before, after);
     let tag = "无反应";
     if (after.pagehide || after.hidden) tag = "页面隐藏/卸载(疑似已调起)";
-    else if (blurDelta > 0) tag = "失焦(疑似弹框/调起)";
+    else if (hit) tag = "失焦(疑似弹框/调起)";
     else if (info.error) tag = "异常:" + info.error;
     const detail = `(method=${method} blur+${blurDelta})`;
     protoBatch.results[i] = { uri, tag, detail };
@@ -1845,11 +1903,11 @@ async function stepProtocolBatch() {
   await miniSleep(intervalMs);
   const after = watcher.snapshot();
   watcher.stop();
-  const blurDelta = after.blurCount - before.blurCount;
-  const hit = Boolean(after.pagehide || after.hidden || blurDelta > 0);
+  const blurDelta = (after.blurCount - before.blurCount) + (after.inputBlurCount - before.inputBlurCount);
+  const hit = miniDidTrigger(before, after);
   let tag = "无反应";
   if (after.pagehide || after.hidden) tag = "页面隐藏/卸载(疑似已调起)";
-  else if (blurDelta > 0) tag = "失焦(疑似弹框/调起)";
+  else if (hit) tag = "失焦(疑似弹框/调起)";
   else if (info.popup === "opened") tag = "仅新标签页";
   else if (info.error) tag = "异常:" + info.error;
   const detail = `(method=${method} blur+${blurDelta})`;
@@ -1993,7 +2051,7 @@ function renderProtocolTab() {
         </div>
       </div>
       <div style="font-size:12.5px;color:var(--m-sub)">
-        默认采用 <code>a-iframe</code>（隐藏 iframe 承载 <code>&lt;a target=iframe&gt;</code>）：被策略拦截的协议只会落在隐藏框内，<b>工具页永不消失、也不弹新标签页</b>；支持<b>⚡ 一键自动连发</b>、<b>键盘 Space/Enter 逐条步进</b>与<b>协议矩阵墙单点</b>。
+        默认采用 <code>a-smart</code>（智能顶层直触）：真实 OS 协议在顶层直触（可真实弹 Edge/Chrome 确认框，且通过隐藏输入框失焦 + <code>hasFocus()</code> 轮询准确检测），<code>file:/http:/res:/mhtml:</code> 等高跳页/策略拦截协议自动走隐藏 iframe 防止工具页消失。
       </div>
     </div>
 
@@ -2006,10 +2064,10 @@ function renderProtocolTab() {
           <div style="flex:1;min-width:170px">
             <label style="font-size:12px;color:var(--m-sub)">触发方式（同时作用于批量与矩阵墙）</label>
             <select id="wbm-proto-method" class="wbm-input" style="margin-top:4px">
-              <option value="a-iframe" ${protoMethod === "a-iframe" ? "selected" : ""}>隐藏 iframe 承载 &lt;a target&gt;（推荐 · 不跳页、不弹新标签）</option>
-              <option value="iframe" ${protoMethod === "iframe" ? "selected" : ""}>隐藏 iframe.src（不跳页、不弹新标签）</option>
-              <option value="new-tab" ${protoMethod === "new-tab" ? "selected" : ""}>window.open 新标签（650ms 自动关闭并切回）</option>
-              <option value="a-self" ${protoMethod === "a-self" ? "selected" : ""}>当前顶层页直触（若策略拦截会替换当前页）</option>
+              <option value="a-smart" ${protoMethod === "a-smart" ? "selected" : ""}>🎯 智能顶层直触（推荐 · 真实弹框 + 防 file:// 跳页）</option>
+              <option value="new-tab" ${protoMethod === "new-tab" ? "selected" : ""}>🌐 window.open 新标签（650ms 自动关闭空白页）</option>
+              <option value="a-iframe" ${protoMethod === "a-iframe" ? "selected" : ""}>📦 隐藏 iframe 承载（新版 Edge/Chrome 会静默拦外部协议）</option>
+              <option value="iframe" ${protoMethod === "iframe" ? "selected" : ""}>📦 隐藏 iframe.src（仅老旧 WebView 有效）</option>
             </select>
           </div>
           <div style="width:115px">

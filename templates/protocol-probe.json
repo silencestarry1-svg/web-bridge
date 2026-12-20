@@ -2,15 +2,59 @@
   "groupId": "protocol-probe",
   "templates": [
     {
+      "id": "fe-protocol-lab-entry",
+      "title": "🧩 纯前端协议逃逸实测台（浏览器直触 · 入口）",
+      "subtitle": "在浏览器内直接打开 Stage 0 纯前端协议实测台（100+ 预设协议库、智能防跳页触发、自动连发与矩阵墙），或直接在此发起单条浏览器协议测试",
+      "api": "frontend",
+      "frontend": {
+        "action": "protocol-trigger"
+      },
+      "tags": [
+        "纯前端",
+        "协议",
+        "Stage 0"
+      ],
+      "params": [
+        {
+          "key": "uri",
+          "label": "要测试的 URI（填 ?mode=mini 可直达 Stage 0 完整协议矩阵台）",
+          "type": "text",
+          "default": "ms-settings:"
+        },
+        {
+          "key": "method",
+          "label": "触发方式",
+          "type": "select",
+          "default": "a-smart",
+          "options": [
+            { "label": "🎯 智能顶层直触（推荐 · 真实弹框且防 file:// 跳页）", "value": "a-smart" },
+            { "label": "🪟 打开 Stage 0 完整协议实验室 (?mode=mini)", "value": "open-stage0" },
+            { "label": "🌐 window.open 新标签（自动关闭空白页）", "value": "new-tab" },
+            { "label": "📦 隐藏 iframe（测老旧 WebView）", "value": "iframe" }
+          ]
+        },
+        {
+          "key": "waitMs",
+          "label": "焦点观察窗口（毫秒）",
+          "type": "number",
+          "default": 1500,
+          "min": 300,
+          "max": 10000
+        }
+      ],
+      "command": "browser.protocolTrigger(uri={{uri}}, method={{method}}, waitMs={{waitMs}})"
+    },
+    {
       "id": "protocol-inventory",
-      "title": "🧪 枚举本机 URL 协议处理器",
-      "subtitle": "只读扫描 HKLM/HKCU 下带 URL Protocol 的注册项，解析启动命令与 exe 是否存在；不触发任何协议",
+      "title": "🧪 枚举本机 URL 协议处理器 + 浏览器策略审计",
+      "subtitle": "只读扫描 HKLM/HKCU URL Protocol（含 EXE / UWP AppUserModelId / DelegateExecute 分类），并同步检查 Edge/Chrome URLBlocklist 拦截策略",
       "api": "ps-exec",
       "usePrelude": false,
       "timeoutMs": 120000,
       "tags": [
         "协议",
-        "探测"
+        "探测",
+        "策略"
       ],
       "params": [
         {
@@ -18,14 +62,20 @@
           "label": "过滤（逗号分隔协议名/通配符，留空=全部）",
           "type": "text",
           "default": ""
+        },
+        {
+          "key": "onlyInteresting",
+          "label": "仅显示高关注/第三方/可执行协议（过滤掉常见无命令系统项）",
+          "type": "switch",
+          "default": false
         }
       ],
-      "command": "$ErrorActionPreference='SilentlyContinue'; $flt=({{b64:filter}}).Trim(); $pats=@($flt -split '[,\\s]+' | Where-Object { $_ }); function Match-Filter([string]$n,$pats){ if(-not $pats -or $pats.Count -eq 0){ return $true }; foreach($p in $pats){ $q=$p; if($q -notmatch '[\\*\\?]'){ $q='*'+$q+'*' }; if($n -like $q){ return $true } }; return $false }; $map=[ordered]@{}; foreach($pair in @(@('HKLM:/SOFTWARE/Classes','HKLM'),@('HKCU:/Software/Classes','HKCU'))){ $base=$pair[0]; $tag=$pair[1]; foreach($k in (Get-ChildItem -LiteralPath $base -ErrorAction SilentlyContinue)){ $u=(Get-ItemProperty -LiteralPath $k.PSPath -Name 'URL Protocol' -ErrorAction SilentlyContinue).'URL Protocol'; if($null -eq $u){ continue }; $name=$k.PSChildName; $cmd=(Get-ItemProperty -LiteralPath (Join-Path $k.PSPath 'shell\\open\\command') -Name '(default)' -ErrorAction SilentlyContinue).'(default)'; if($map.Contains($name)){ $map[$name].scope=$map[$name].scope+'+'+$tag } else { $map[$name]=@{ name=$name; scope=$tag; cmd=$cmd } }; }; }; $rows=@(); foreach($e in $map.Values){ if(-not (Match-Filter $e.name $pats)){ continue }; $exe=''; $st='SHELL'; if($e.cmd){ if($e.cmd -match '\"([^\"]+?\\.exe)\"'){ $exe=$Matches[1] } elseif($e.cmd -match '^\\s*([^\\s\"]+?\\.exe)'){ $exe=$Matches[1] }; if($exe){ $exe=[Environment]::ExpandEnvironmentVariables($exe); if(Test-Path -LiteralPath $exe){ $st='OK' } else { $st='MISSING_EXE' } }; }; $rows+=[pscustomobject]@{ Name=$e.name; Scope=$e.scope; State=$st; Exe=$exe; Cmd=$e.cmd }; }; $rows=$rows | Sort-Object Name; Write-Output ('--- URL protocol handlers: '+@($rows).Count+' (filter=\"'+$flt+'\") ---'); foreach($r in $rows){ Write-Output ('[{0}] {1} scope={2} exe={3} cmd={4}' -f $r.State,$r.Name,$r.Scope,$r.Exe,$r.Cmd) }; Write-Output ('--- summary: total={0} ok={1} missing_exe={2} shell={3}' -f @($rows).Count,@($rows|Where-Object{$_.State -eq 'OK'}).Count,@($rows|Where-Object{$_.State -eq 'MISSING_EXE'}).Count,@($rows|Where-Object{$_.State -eq 'SHELL'}).Count);"
+      "command": "$ErrorActionPreference='SilentlyContinue'; $flt=({{b64:filter}}).Trim(); $onlyInt={{onlyInteresting}}; $pats=@($flt -split '[,\\s]+' | Where-Object { $_ }); function Match-Filter([string]$n,$pats){ if(-not $pats -or $pats.Count -eq 0){ return $true }; foreach($p in $pats){ $q=$p; if($q -notmatch '[\\*\\?]'){ $q='*'+$q+'*' }; if($n -like $q){ return $true } }; return $false }; Write-Output '=== [1] 浏览器 URL 拦截策略 (Edge / Chrome) ==='; $polFound=0; foreach($bp in @('HKLM:\\SOFTWARE\\Policies\\Microsoft\\Edge','HKCU:\\SOFTWARE\\Policies\\Microsoft\\Edge','HKLM:\\SOFTWARE\\Policies\\Google\\Chrome','HKCU:\\SOFTWARE\\Policies\\Google\\Chrome')){ foreach($sub in @('URLBlocklist','urlblocklist','URLAllowlist','urlallowlist','AutoLaunchProtocolsFromOrigins')){ $sp=Join-Path $bp $sub; if(Test-Path -LiteralPath $sp){ $polFound++; $props=Get-ItemProperty -LiteralPath $sp -ErrorAction SilentlyContinue; $vals=@($props.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object { $_.Name+'='+$_.Value }); Write-Output ('  '+$sp+' => '+($vals -join ', ')) } } }; if($polFound -eq 0){ Write-Output '  (未发现浏览器 URLBlocklist/Allowlist 注册表策略)' }; Write-Output ''; $map=[ordered]@{}; foreach($pair in @(@('HKLM:/SOFTWARE/Classes','HKLM'),@('HKCU:/Software/Classes','HKCU'))){ $base=$pair[0]; $tag=$pair[1]; foreach($k in (Get-ChildItem -LiteralPath $base -ErrorAction SilentlyContinue)){ $u=(Get-ItemProperty -LiteralPath $k.PSPath -Name 'URL Protocol' -ErrorAction SilentlyContinue).'URL Protocol'; if($null -eq $u){ continue }; $name=$k.PSChildName; $openKey=Join-Path $k.PSPath 'shell\\open\\command'; $cmd=(Get-ItemProperty -LiteralPath $openKey -Name '(default)' -ErrorAction SilentlyContinue).'(default)'; $del=(Get-ItemProperty -LiteralPath $openKey -Name 'DelegateExecute' -ErrorAction SilentlyContinue).DelegateExecute; $aumid=(Get-ItemProperty -LiteralPath (Join-Path $k.PSPath 'Application') -Name 'AppUserModelId' -ErrorAction SilentlyContinue).AppUserModelId; if($map.Contains($name)){ $map[$name].scope=$map[$name].scope+'+'+$tag; if(-not $map[$name].cmd -and $cmd){ $map[$name].cmd=$cmd }; if(-not $map[$name].del -and $del){ $map[$name].del=$del }; if(-not $map[$name].aumid -and $aumid){ $map[$name].aumid=$aumid } } else { $map[$name]=@{ name=$name; scope=$tag; cmd=$cmd; del=$del; aumid=$aumid } }; }; }; $rows=@(); foreach($e in $map.Values){ if(-not (Match-Filter $e.name $pats)){ continue }; $exe=''; $st='SHELL'; $target=''; if($e.cmd){ if($e.cmd -match '\"([^\"]+?\\.exe)\"'){ $exe=$Matches[1] } elseif($e.cmd -match '^\\s*([^\\s\"]+?\\.exe)'){ $exe=$Matches[1] }; if($exe){ $exe=[Environment]::ExpandEnvironmentVariables($exe); if(Test-Path -LiteralPath $exe){ $st='EXE'; $target=$exe } else { $st='MISSING_EXE'; $target=$exe } } else { $st='CMD'; $target=$e.cmd } } elseif($e.aumid){ $st='UWP'; $target=$e.aumid } elseif($e.del){ $st='DELEGATE'; $target=$e.del }; if($onlyInt -and $st -eq 'SHELL'){ continue }; $rows+=[pscustomobject]@{ Name=$e.name; Scope=$e.scope; State=$st; Target=$target; Cmd=$e.cmd }; }; $rows=$rows | Sort-Object State,Name; Write-Output ('=== [2] 已注册 URL 协议处理器: '+@($rows).Count+' (filter=\"'+$flt+'\") ==='); foreach($r in $rows){ Write-Output ('[{0,-11}] {1,-34} ({2}) {3}' -f $r.State,$r.Name,$r.Scope,$r.Target) }; $exeN=@($rows|Where-Object{$_.State -eq 'EXE'}).Count; $uwpN=@($rows|Where-Object{$_.State -eq 'UWP'}).Count; $delN=@($rows|Where-Object{$_.State -eq 'DELEGATE'}).Count; $misN=@($rows|Where-Object{$_.State -eq 'MISSING_EXE'}).Count; $shN=@($rows|Where-Object{$_.State -eq 'SHELL'}).Count; Write-Output ''; Write-Output ('--- 汇总: total={0} EXE={1} UWP={2} DELEGATE={3} MISSING_EXE={4} SHELL={5} ---' -f @($rows).Count,$exeN,$uwpN,$delN,$misN,$shN); $exportable=@($rows | Where-Object { $_.State -in @('EXE','UWP','DELEGATE') -and $_.Name -notin @('http','https','file','res','mhtml','iehistory','ierss','IE.HTTP') } | Select-Object -First 40 | ForEach-Object { $_.Name+':' }); if($exportable.Count -gt 0){ Write-Output ''; Write-Output '=== [3] 可直接粘入 Stage 0 批量测试的前 40 个有效协议 ==='; Write-Output ($exportable -join \"`n\") }"
     },
     {
       "id": "protocol-probe",
-      "title": "🚀 一键遍历协议并测试触发",
-      "subtitle": "枚举后逐个用 ShellExecuteW 测试：check 仅校验不弹窗；safe 只触发设置/计算器等低风险项；all 全部触发（会弹出多个窗口/应用）",
+      "title": "🚀 一键遍历协议并测试触发 (ShellExecuteW)",
+      "subtitle": "枚举后逐个用 ShellExecuteW 实测：check 仅校验；high-interest 测高关注逃逸/第三方协议；safe 仅低风险系统协议；all 全部触发",
       "api": "ps-exec",
       "usePrelude": false,
       "timeoutMs": 300000,
@@ -43,15 +93,19 @@
           "default": "check",
           "options": [
             {
-              "label": "🔎 check：只校验注册与 exe，不触发",
+              "label": "🔎 check：只校验注册与 EXE/UWP/Delegate，不触发",
               "value": "check"
+            },
+            {
+              "label": "🎯 high-interest：仅触发高关注逃逸与已安装第三方 EXE 协议",
+              "value": "high-interest"
             },
             {
               "label": "🛡️ safe：仅实际触发低风险协议（设置页/计算器等）",
               "value": "safe"
             },
             {
-              "label": "⚠️ all：实际触发全部已注册协议",
+              "label": "⚠️ all：实际触发全部已注册协议（跳过 http/https/file）",
               "value": "all"
             }
           ]
@@ -71,7 +125,7 @@
           "max": 5000
         }
       ],
-      "command": "$ErrorActionPreference='SilentlyContinue'; $mode={{ps:mode}}; $flt=({{b64:filter}}).Trim(); $delay=[int]{{num:delayMs}}; $pats=@($flt -split '[,\\s]+' | Where-Object { $_ }); function Match-Filter([string]$n,$pats){ if(-not $pats -or $pats.Count -eq 0){ return $true }; foreach($p in $pats){ $q=$p; if($q -notmatch '[\\*\\?]'){ $q='*'+$q+'*' }; if($n -like $q){ return $true } }; return $false }; function Get-Cat([string]$n){ $safe=@('ms-settings','ms-settings-*','ms-screenclip','ms-calculator','calculator','ms-search','ms-windows-search','ms-people','ms-photos','ms-clock','ms-chat','ms-gamingoverlay'); $risky=@('ms-msdt','ms-cxh','ms-cxh-*','ms-rdx-document','ms-mmsys','ms-launchremotedesktop','ms-apprep','ms-woah','ms-snaplaunch','ms-shellhost','ms-controlcenter','ms-personacard','ms-oobe','ms-oobe*','ms-device-enrollment*','ms-retaildemo-*','ms-edu-secureassessment','ms-print-*','ms-aad-brokerplugin','tbauth','windows.tbauth','windowsdefender','wdmam','microsoft.workfolders','ms-xgpueject','ms-wpc','ms-lwh','ms-wxh','ms-windowsbackup','ms-clicktodo','ms-penworkspace','ms-virtualtouchpad','ms-taskswitcher','ms-meetnowflyout','ms-insights','ms-eyecontrolspeech','ms-inputapp','xbox-tcui','ms-xbl-*','ms-xbet-survey','wifi','lpa','zune','microsoftvideo','search-ms','search','mk','res','ldap','telnet','rlogin','tn3270','ftp','file','http','https','mms','dlna-playsingle','wmp11.*','iehistory','ierss','mapi','ms-msime-*','ms-stickereditor','ms-oobenetwork','ms-fulltrustsearch','ms-availablenetworks','ms-actioncenter','ms-print-queue','ms-print-addprinter','ms-print-printjobs','ms-retaildemo-launchstart','ms-retaildemo-launchbioenrollment','ms-device-enrollment','ms-device-enrollment2'); foreach($p in $safe){ if($n -like $p){ return 'safe' } }; foreach($p in $risky){ if($n -like $p){ return 'risky' } }; return 'other'; }; function Get-TestUri([string]$n){ if($n -like 'ms-windows-store*'){ return 'ms-windows-store://home' }; if($n -eq 'search-ms'){ return 'search-ms:query=protocol-probe' }; if($n -eq 'http' -or $n -eq 'https'){ return 'https://example.com/' }; if($n -eq 'file'){ return 'file:///C:/Windows' }; return ($n+':'); }; $map=[ordered]@{}; foreach($pair in @(@('HKLM:/SOFTWARE/Classes','HKLM'),@('HKCU:/Software/Classes','HKCU'))){ $base=$pair[0]; $tag=$pair[1]; foreach($k in (Get-ChildItem -LiteralPath $base -ErrorAction SilentlyContinue)){ $u=(Get-ItemProperty -LiteralPath $k.PSPath -Name 'URL Protocol' -ErrorAction SilentlyContinue).'URL Protocol'; if($null -eq $u){ continue }; $name=$k.PSChildName; $cmd=(Get-ItemProperty -LiteralPath (Join-Path $k.PSPath 'shell\\open\\command') -Name '(default)' -ErrorAction SilentlyContinue).'(default)'; if($map.Contains($name)){ $map[$name].scope=$map[$name].scope+'+'+$tag } else { $map[$name]=@{ name=$name; scope=$tag; cmd=$cmd } }; }; }; $rows=@(); foreach($e in $map.Values){ if(-not (Match-Filter $e.name $pats)){ continue }; $exe=''; $st='SHELL'; if($e.cmd){ if($e.cmd -match '\"([^\"]+?\\.exe)\"'){ $exe=$Matches[1] } elseif($e.cmd -match '^\\s*([^\\s\"]+?\\.exe)'){ $exe=$Matches[1] }; if($exe){ $exe=[Environment]::ExpandEnvironmentVariables($exe); if(Test-Path -LiteralPath $exe){ $st='OK' } else { $st='MISSING_EXE' } }; }; $rows+=[pscustomobject]@{ Name=$e.name; Scope=$e.scope; State=$st; Exe=$exe; Cmd=$e.cmd; Cat=(Get-Cat $e.name) }; }; $rows=$rows | Sort-Object Name; Write-Output ('--- protocol probe: mode='+$mode+' total='+@($rows).Count+' filter=\"'+$flt+'\" ---'); if($mode -ne 'check'){ Add-Type -Namespace WbProbe -Name Sh -MemberDefinition '[DllImport(\"shell32.dll\", CharSet=CharSet.Unicode)] public static extern IntPtr ShellExecuteW(IntPtr h, string v, string f, string p, string d, int s);' -ErrorAction SilentlyContinue; }; $okN=0;$failN=0;$skipN=0; foreach($r in $rows){ if($mode -eq 'check'){ if($r.State -eq 'MISSING_EXE'){ Write-Output ('[MISSING_EXE] '+$r.Name+' exe='+$r.Exe) }; elseif($r.State -eq 'OK'){ Write-Output ('[OK] '+$r.Name+' cat='+$r.Cat+' exe='+$r.Exe) }; else { Write-Output ('[SHELL] '+$r.Name+' cat='+$r.Cat) }; continue; }; if($mode -eq 'safe' -and $r.Cat -ne 'safe'){ Write-Output ('[SKIP] '+$r.Name+' cat='+$r.Cat); $skipN++; continue }; if($r.State -eq 'MISSING_EXE'){ Write-Output ('[MISSING_EXE] '+$r.Name+' exe='+$r.Exe); $failN++; continue }; $uri=Get-TestUri $r.Name; $sw=[Diagnostics.Stopwatch]::StartNew(); try{ $rc=[WbProbe.Sh]::ShellExecuteW([IntPtr]::Zero,'open',$uri,$null,$null,1).ToInt64() } catch { $rc=-1 }; $sw.Stop(); if($rc -gt 32){ $okN++; Write-Output ('[TRIGGERED] '+$r.Name+' ret='+$rc+' ms='+$sw.ElapsedMilliseconds+' uri='+$uri) }; else { $failN++; Write-Output ('[FAILED] '+$r.Name+' ret='+$rc+' ms='+$sw.ElapsedMilliseconds+' uri='+$uri) }; Start-Sleep -Milliseconds $delay; }; if($mode -eq 'check'){ Write-Output ('--- summary: total='+@($rows).Count+' ok='+@($rows|Where-Object{$_.State -eq 'OK'}).Count+' missing_exe='+@($rows|Where-Object{$_.State -eq 'MISSING_EXE'}).Count+' shell='+@($rows|Where-Object{$_.State -eq 'SHELL'}).Count) }; else { Write-Output ('--- summary: total='+@($rows).Count+' triggered='+$okN+' failed='+$failN+' skipped='+$skipN+' mode='+$mode) };"
+      "command": "$ErrorActionPreference='SilentlyContinue'; $mode={{ps:mode}}; $flt=({{b64:filter}}).Trim(); $delay=[int]{{num:delayMs}}; $pats=@($flt -split '[,\\s]+' | Where-Object { $_ }); function Match-Filter([string]$n,$pats){ if(-not $pats -or $pats.Count -eq 0){ return $true }; foreach($p in $pats){ $q=$p; if($q -notmatch '[\\*\\?]'){ $q='*'+$q+'*' }; if($n -like $q){ return $true } }; return $false }; function Get-Cat([string]$n,[string]$st){ $safe=@('ms-settings','ms-settings-*','ms-screenclip','ms-calculator','calculator','ms-search','ms-windows-search','ms-people','ms-photos','ms-clock','ms-chat','ms-gamingoverlay'); $hi=@('ms-msdt','ms-cxh','ms-cxh-*','ms-appinstaller','ms-officecmd','ms-quick-assist','ms-windows-store','search-ms','windowsdefender','steam','wegame','mqqapi','uu','uu-agent','battlenet','vscode','cursor','wt'); foreach($p in $safe){ if($n -like $p){ return 'safe' } }; foreach($p in $hi){ if($n -like $p){ return 'high-interest' } }; if($st -eq 'EXE' -and $n -notin @('http','https','file','mailto','IE.HTTP')){ return 'high-interest' }; return 'other'; }; function Get-TestUri([string]$n){ if($n -like 'ms-windows-store*'){ return 'ms-windows-store://home' }; if($n -eq 'search-ms'){ return 'search-ms:query=protocol-probe' }; if($n -eq 'http' -or $n -eq 'https'){ return 'https://example.com/' }; if($n -eq 'file'){ return 'file:///C:/Windows' }; return ($n+':'); }; $map=[ordered]@{}; foreach($pair in @(@('HKLM:/SOFTWARE/Classes','HKLM'),@('HKCU:/Software/Classes','HKCU'))){ $base=$pair[0]; $tag=$pair[1]; foreach($k in (Get-ChildItem -LiteralPath $base -ErrorAction SilentlyContinue)){ $u=(Get-ItemProperty -LiteralPath $k.PSPath -Name 'URL Protocol' -ErrorAction SilentlyContinue).'URL Protocol'; if($null -eq $u){ continue }; $name=$k.PSChildName; $openKey=Join-Path $k.PSPath 'shell\\open\\command'; $cmd=(Get-ItemProperty -LiteralPath $openKey -Name '(default)' -ErrorAction SilentlyContinue).'(default)'; $del=(Get-ItemProperty -LiteralPath $openKey -Name 'DelegateExecute' -ErrorAction SilentlyContinue).DelegateExecute; $aumid=(Get-ItemProperty -LiteralPath (Join-Path $k.PSPath 'Application') -Name 'AppUserModelId' -ErrorAction SilentlyContinue).AppUserModelId; if($map.Contains($name)){ $map[$name].scope=$map[$name].scope+'+'+$tag; if(-not $map[$name].cmd -and $cmd){ $map[$name].cmd=$cmd }; if(-not $map[$name].del -and $del){ $map[$name].del=$del }; if(-not $map[$name].aumid -and $aumid){ $map[$name].aumid=$aumid } } else { $map[$name]=@{ name=$name; scope=$tag; cmd=$cmd; del=$del; aumid=$aumid } }; }; }; $rows=@(); foreach($e in $map.Values){ if(-not (Match-Filter $e.name $pats)){ continue }; $exe=''; $st='SHELL'; if($e.cmd){ if($e.cmd -match '\"([^\"]+?\\.exe)\"'){ $exe=$Matches[1] } elseif($e.cmd -match '^\\s*([^\\s\"]+?\\.exe)'){ $exe=$Matches[1] }; if($exe){ $exe=[Environment]::ExpandEnvironmentVariables($exe); if(Test-Path -LiteralPath $exe){ $st='EXE' } else { $st='MISSING_EXE' } } } elseif($e.aumid){ $st='UWP' } elseif($e.del){ $st='DELEGATE' }; $rows+=[pscustomobject]@{ Name=$e.name; Scope=$e.scope; State=$st; Exe=$exe; Cmd=$e.cmd; Cat=(Get-Cat $e.name $st) }; }; $rows=$rows | Sort-Object Name; Write-Output ('--- protocol probe: mode='+$mode+' total='+@($rows).Count+' filter=\"'+$flt+'\" ---'); if($mode -ne 'check'){ Add-Type -Namespace WbProbe -Name Sh -MemberDefinition '[DllImport(\"shell32.dll\", CharSet=CharSet.Unicode)] public static extern IntPtr ShellExecuteW(IntPtr h, string v, string f, string p, string d, int s);' -ErrorAction SilentlyContinue; }; $okN=0;$failN=0;$skipN=0; foreach($r in $rows){ if($mode -eq 'check'){ Write-Output ('['+$r.State+'] '+$r.Name+' cat='+$r.Cat+(if($r.Exe){' exe='+$r.Exe}else{''})); continue; }; if(($mode -eq 'safe' -and $r.Cat -ne 'safe') -or ($mode -eq 'high-interest' -and $r.Cat -ne 'high-interest') -or ($mode -eq 'all' -and -not $flt -and $r.Name -in @('http','https','file'))){ $skipN++; continue }; if($r.State -eq 'MISSING_EXE'){ Write-Output ('[MISSING_EXE] '+$r.Name+' exe='+$r.Exe); $failN++; continue }; $uri=Get-TestUri $r.Name; $sw=[Diagnostics.Stopwatch]::StartNew(); try{ $rc=[WbProbe.Sh]::ShellExecuteW([IntPtr]::Zero,'open',$uri,$null,$null,1).ToInt64() } catch { $rc=-1 }; $sw.Stop(); if($rc -gt 32){ $okN++; Write-Output ('[TRIGGERED] '+$r.Name+' ['+$r.State+'] ret='+$rc+' ms='+$sw.ElapsedMilliseconds+' uri='+$uri) }; else { $failN++; Write-Output ('[FAILED] '+$r.Name+' ['+$r.State+'] ret='+$rc+' ms='+$sw.ElapsedMilliseconds+' uri='+$uri) }; Start-Sleep -Milliseconds $delay; }; Write-Output ('--- summary: total='+@($rows).Count+' triggered='+$okN+' failed='+$failN+' skipped='+$skipN+' mode='+$mode);"
     }
   ]
 }

@@ -1,5 +1,5 @@
 {
-  "version": "5.5.13",
+  "version": "5.5.14",
   "updatedAt": "2026-12-20",
   "prelude": "./prelude.ps1",
   "groups": [
@@ -7,7 +7,7 @@
       "id": "sandbox-quick",
       "name": "沙箱高频速启",
       "icon": "🚀",
-      "description": "Check 组件单步脚本与一键写入全局 wb CLI",
+      "description": "Check 组件单步脚本、一键写入 wb CLI、微软商店快速弹终端",
       "file": "./sandbox-quick.json"
     },
     {
@@ -40,9 +40,9 @@
     },
     {
       "id": "protocol-probe",
-      "name": "URL 协议探测（后端）",
+      "name": "URL 协议探测（前端+后端）",
       "icon": "🧪",
-      "description": "枚举本机 URL Protocol 处理器、校验 exe 可执行性、一键遍历测试 ShellExecuteW 触发（纯前端协议实验室在 Stage 0 入口页）",
+      "description": "纯前端协议逃逸实测入口 + 后端注册表 EXE/UWP/Delegate 枚举、Edge/Chrome URLBlocklist 策略审计与 ShellExecuteW 实测",
       "file": "./protocol-probe.json"
     }
   ]

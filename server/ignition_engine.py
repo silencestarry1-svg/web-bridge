@@ -1140,15 +1140,15 @@ class IgnitionOrchestrator:
                 )
                 return
 
-            # 1. Locate a healthy sshd.exe (fast 50ms probe; immediately detects broken System32 0xC0000139!)
+            # 1. Locate a healthy sshd.exe (Scoop first, then portable Tools/openssh, then System32)
             tools_openssh_dir = home / "Tools" / "openssh"
             candidate_paths = []
-            if tools_openssh_dir.is_dir():
-                for found in sorted(tools_openssh_dir.rglob("sshd.exe")):
-                    candidate_paths.append(("portable", found))
             scoop_sshd = home / "scoop" / "apps" / "openssh" / "current" / "sshd.exe"
             if scoop_sshd.is_file():
                 candidate_paths.append(("scoop", scoop_sshd))
+            if tools_openssh_dir.is_dir():
+                for found in sorted(tools_openssh_dir.rglob("sshd.exe")):
+                    candidate_paths.append(("portable", found))
             sys32_sshd = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "sshd.exe"
             if sys32_sshd.is_file():
                 candidate_paths.append(("system32", sys32_sshd))
@@ -1165,14 +1165,36 @@ class IgnitionOrchestrator:
                 else:
                     self._log("SSHD", f"⚠️ 跳过不可用 sshd ({origin}: {cand}) -> {info}")
 
-            # 2. Direct download official portable Win32-OpenSSH ZIP (5.1 MB, zero Scoop dependency!)
+            # 2A. Preferred: install OpenSSH via Scoop mirror (consistent with Stage 2 Scoop-first flow)
             if sshd_exe is None:
-                self._update_stage(sid, detail="正在直链下载官方 Win32-OpenSSH 便携包 (~5 MB，免 Scoop)...")
+                scoop_ps1 = home / "scoop" / "apps" / "scoop" / "current" / "bin" / "scoop.ps1"
+                if scoop_ps1.is_file():
+                    self._update_stage(sid, detail="正在通过 Scoop 镜像安装 main/openssh ...")
+                    self._log("SSHD", "🪣 优先通过 Scoop 镜像安装 openssh ...")
+                    try:
+                        self._run_ps_prelude(
+                            f"$s = Ensure-ScoopChinaReady -PreferredMirror '{mirror or 'https://gh-proxy.com/'}' -EnableGhProxy $true; "
+                            "& $s install --no-update-scoop openssh 2>&1 | Out-String | Write-Output",
+                            "SSHD",
+                            timeout_sec=240,
+                        )
+                        if scoop_sshd.is_file():
+                            ok_bin, info = _probe_sshd_binary(scoop_sshd)
+                            if ok_bin:
+                                sshd_exe = scoop_sshd
+                                sshd_origin = "scoop"
+                                self._log("SSHD", f"✅ Scoop OpenSSH 就绪: {sshd_exe} ({info})")
+                    except Exception as exc:
+                        self._log("SSHD", f"⚠️ Scoop 安装 openssh 失败，将回退便携包兜底: {exc}")
+
+            # 2B. Fallback: Direct download official portable Win32-OpenSSH ZIP (~5 MB) if Scoop failed/unavailable
+            if sshd_exe is None:
+                self._update_stage(sid, detail="Scoop 未就绪，回退下载 Win32-OpenSSH 便携包 (~5 MB)...")
                 raw_url = "https://github.com/PowerShell/Win32-OpenSSH/releases/download/v9.8.3.0p2-Preview/OpenSSH-Win64.zip"
                 mirror_urls = []
                 if mirror:
                     mirror_urls.append(mirror.rstrip("/") + "/" + raw_url)
-                for m in ("https://ghfast.top/", "https://gh-proxy.com/", "https://ghproxy.net/"):
+                for m in ("https://gh-proxy.com/", "https://ghproxy.net/", "https://ghfast.top/"):
                     u = m.rstrip("/") + "/" + raw_url
                     if u not in mirror_urls:
                         mirror_urls.append(u)

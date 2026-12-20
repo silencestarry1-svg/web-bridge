@@ -611,10 +611,10 @@ export function buildVaultDataFromState(state, { includeGithubToken = true, gith
     },
     selectedSoftwareIds: Array.isArray(state.selectedSoftwareIds)
       ? state.selectedSoftwareIds
-      : ["lightwan", "wezterm", "neovim"],
-    softwareInstallMode: state.softwareInstallMode || "direct",
+      : ["wezterm", "neovim"],
+    softwareInstallMode: state.softwareInstallMode || "scoop",
     softwareConcurrency: Number(state.softwareConcurrency) || 4,
-    softwareMirror: state.softwareMirror ?? "https://ghfast.top/",
+    softwareMirror: state.softwareMirror ?? "https://gh-proxy.com/",
     softwareAutoLaunch: state.softwareAutoLaunch !== false,
     customSoftware: Array.isArray(state.customSoftware) ? state.customSoftware : [],
     softwareOverrides: state.softwareOverrides && typeof state.softwareOverrides === "object" ? state.softwareOverrides : {},

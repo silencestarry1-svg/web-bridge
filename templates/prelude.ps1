@@ -271,14 +271,17 @@ function Ensure-ScoopChinaReady([string]$PreferredMirror = 'https://gh-proxy.com
         throw "scoop core script missing: $scoopPs1"
     }
 
-    # Inject GH_PROXY support into Scoop's download.ps1 so `scoop install` accelerates github.com
-    # and raw.githubusercontent.com while preserving SHA256 checks
+    # Inject GH_PROXY + China Python mirror support into Scoop's download.ps1 so `scoop install`
+    # accelerates github.com, raw.githubusercontent.com, and python.org while preserving SHA256 checks
     $dlLib = Join-Path $scoopDir 'apps\scoop\current\lib\download.ps1'
     if (Test-Path -LiteralPath $dlLib) {
         $libText = Get-Content -LiteralPath $dlLib -Raw -Encoding UTF8
-        if ($libText -notmatch 'WEB_BRIDGE_GH_PROXY') {
-            $hook = "    # WEB_BRIDGE_GH_PROXY`r`n    if ((`$ghp = get_config GH_PROXY) -and (`$url -match '^https://(github\.com|raw\.githubusercontent\.com)/')) { `$url = `$ghp.TrimEnd('/') + '/' + `$url }`r`n    return `$url"
-            $libText = [regex]::Replace($libText, '(?m)^    return \$url\r?$', $hook, 1)
+        if ($libText -notmatch 'WEB_BRIDGE_GH_PROXY_V2') {
+            $hook = "    # WEB_BRIDGE_GH_PROXY_V2`r`n    if (`$url -match '^https?://(?:www\.)?python\.org/ftp/python/(.+)$') { `$url = 'https://mirrors.huaweicloud.com/python/' + `$Matches[1] }`r`n    if ((`$ghp = get_config GH_PROXY) -and (`$url -match '^https://(github\.com|raw\.githubusercontent\.com)/')) { `$url = `$ghp.TrimEnd('/') + '/' + `$url }`r`n    return `$url"
+            $libText = [regex]::Replace($libText, '(?m)^    # WEB_BRIDGE_GH_PROXY\r?\n    if \(\(\$ghp = get_config GH_PROXY\).*\r?\n    return \$url\r?$', $hook, 1)
+            if ($libText -notmatch 'WEB_BRIDGE_GH_PROXY_V2') {
+                $libText = [regex]::Replace($libText, '(?m)^    return \$url\r?$', $hook, 1)
+            }
             Set-Content -LiteralPath $dlLib -Value $libText -Encoding UTF8
         }
     }

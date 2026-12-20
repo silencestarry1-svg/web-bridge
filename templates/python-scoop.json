@@ -14,7 +14,7 @@
           "key": "mirrorPrefix",
           "label": "GitHub 下载镜像源",
           "type": "select",
-          "default": "https://ghfast.top/",
+          "default": "https://gh-proxy.com/",
           "options": [
             { "label": "ghfast.top（失败自动切 gh-proxy / ghproxy）", "value": "https://ghfast.top/" },
             { "label": "gh-proxy.com", "value": "https://gh-proxy.com/" },
@@ -96,7 +96,7 @@
           "key": "mirrorPrefix",
           "label": "GitHub 下载镜像源",
           "type": "select",
-          "default": "https://ghfast.top/",
+          "default": "https://gh-proxy.com/",
           "options": [
             { "label": "ghfast.top", "value": "https://ghfast.top/" },
             { "label": "gh-proxy.com", "value": "https://gh-proxy.com/" },
@@ -104,7 +104,7 @@
           ]
         }
       ],
-      "command": "$mode={{ps:sourceMode}};$inline={{ps:inlineJson}}.Trim();$m={{ps:mirrorPrefix}};if($mode -eq 'inline'){if(-not $inline){throw 'paste snapshot json first or switch to repo mode'};$snap=$inline|ConvertFrom-Json}else{$sp=Join-Path (Get-SandboxDownloadsDir) 'scoopfile-latest.json';Remove-Item -LiteralPath $sp -Force -ErrorAction SilentlyContinue;$u=@('{{url:config/scoopfile.json}}')+(Expand-GitHubMirrorUrls 'https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/config/scoopfile.json' $m)+@('https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/config/scoopfile.json');Invoke-RobustDownload -Urls $u -DestPath $sp -ExpectedType 'TEXT' -MinBytes 50|Out-Null;$snap=(Get-Content -LiteralPath $sp -Raw -Encoding UTF8)|ConvertFrom-Json};$bn=@($snap.buckets|ForEach-Object{[string]$_.Name}|Where-Object{$_});$s=Ensure-ScoopBucketsReady -BucketNames $bn -PreferredMirror $m;$h=Get-SandboxUserHome;$t=@($snap.apps|ForEach-Object{if($_.Source -and ($_.Source -notmatch '^https?:')){\"$($_.Source)/$($_.Name)\"}else{[string]$_.Name}}|Where-Object{$_});foreach($pkg in $t){Write-Output \">>> [reproduce] $pkg\";& $s install --no-update-scoop $pkg 2>&1|Out-String|Write-Output;if($LASTEXITCODE -ne 0){Write-Output \"[retry] fallback mirror gh-proxy.com for $pkg\";& $s config GH_PROXY 'https://gh-proxy.com/'|Out-Null;& $s install --no-update-scoop $pkg 2>&1|Out-String|Write-Output;& $s config GH_PROXY $m|Out-Null}};$py=Join-Path $h 'scoop\\apps\\python\\current';$exe=Join-Path $py 'python.exe';if(Test-Path $exe){Add-SandboxUserPath @($py,(Join-Path $py 'Scripts'));& $exe -m pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple|Out-Null;if($snap.pipPackages){$p=@($snap.pipPackages|ForEach-Object{[string]$_}|Where-Object{$_});& $exe -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple @p 2>&1|Out-String|Write-Output}};$jdk=Join-Path $h 'scoop\\apps\\temurin25-jdk\\current';if(Test-Path $jdk){[Environment]::SetEnvironmentVariable('JAVA_HOME',$jdk,'User');Add-SandboxUserPath @((Join-Path $jdk 'bin'));Write-Output \"[config] JAVA_HOME=$jdk\"};$st=Join-Path $h 'scoop\\apps\\sublime-text\\current';if(Test-Path $st){Add-SandboxUserPath @($st)};if($t -match 'wezterm'){[IO.File]::WriteAllText((Join-Path $h '.wezterm.lua'),\"return {`n  default_prog = { 'powershell.exe', '-NoLogo' },`n}`n\",(New-Object System.Text.UTF8Encoding($false)))};'=== reproduce done ===';& $s list 2>&1|Out-String"
+      "command": "$mode={{ps:sourceMode}};$inline={{ps:inlineJson}}.Trim();$m={{ps:mirrorPrefix}};if($mode -eq 'inline'){if(-not $inline){throw 'paste snapshot json first or switch to repo mode'};$snap=$inline|ConvertFrom-Json}else{$sp=Join-Path (Get-SandboxDownloadsDir) 'scoopfile-latest.json';Remove-Item -LiteralPath $sp -Force -ErrorAction SilentlyContinue;$u=@('{{url:config/scoopfile.json}}')+(Expand-GitHubMirrorUrls 'https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/config/scoopfile.json' $m)+@('https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/config/scoopfile.json');Invoke-RobustDownload -Urls $u -DestPath $sp -ExpectedType 'TEXT' -MinBytes 50|Out-Null;$snap=(Get-Content -LiteralPath $sp -Raw -Encoding UTF8)|ConvertFrom-Json};$bn=@($snap.buckets|ForEach-Object{[string]$_.Name}|Where-Object{$_});$s=Ensure-ScoopBucketsReady -BucketNames $bn -PreferredMirror $m;$h=Get-SandboxUserHome;$t=@($snap.apps|ForEach-Object{if($_.Source -and ($_.Source -notmatch '^https?:')){\"$($_.Source)/$($_.Name)\"}else{[string]$_.Name}}|Where-Object{$_});foreach($pkg in $t){Write-Output \">>> [reproduce] $pkg\";& $s install --no-update-scoop $pkg 2>&1|ForEach-Object{\"$_\"};if($LASTEXITCODE -ne 0){Write-Output \"[retry] fallback mirror ghproxy.net for $pkg\";& $s config GH_PROXY 'https://ghproxy.net/'|Out-Null;& $s install --no-update-scoop $pkg 2>&1|ForEach-Object{\"$_\"}}};$py=Join-Path $h 'scoop\\apps\\python\\current';$exe=Join-Path $py 'python.exe';if(Test-Path $exe){Add-SandboxUserPath @($py,(Join-Path $py 'Scripts'));& $exe -m pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple|Out-Null;if($snap.pipPackages){$p=@($snap.pipPackages|ForEach-Object{[string]$_}|Where-Object{$_});& $exe -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple @p 2>&1|ForEach-Object{\"$_\"}}};$jdk=Join-Path $h 'scoop\\apps\\temurin25-jdk\\current';if(Test-Path $jdk){[Environment]::SetEnvironmentVariable('JAVA_HOME',$jdk,'User');Add-SandboxUserPath @((Join-Path $jdk 'bin'));Write-Output \"[config] JAVA_HOME=$jdk\"};$st=Join-Path $h 'scoop\\apps\\sublime-text\\current';if(Test-Path $st){Add-SandboxUserPath @($st)};if($t -match 'wezterm'){[IO.File]::WriteAllText((Join-Path $h '.wezterm.lua'),\"return {`n  default_prog = { 'powershell.exe', '-NoLogo' },`n}`n\",(New-Object System.Text.UTF8Encoding($false)))};'=== reproduce done ===';& $s list 2>&1|ForEach-Object{\"$_\"}"
     },
     {
       "id": "scoop-python-run",
@@ -169,7 +169,7 @@
           "key": "mirrorPrefix",
           "label": "GitHub 下载镜像源",
           "type": "select",
-          "default": "https://ghfast.top/",
+          "default": "https://gh-proxy.com/",
           "options": [
             { "label": "ghfast.top", "value": "https://ghfast.top/" },
             { "label": "gh-proxy.com", "value": "https://gh-proxy.com/" },

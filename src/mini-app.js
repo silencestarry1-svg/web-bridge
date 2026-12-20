@@ -665,7 +665,8 @@ function getPresetSchemes(key) {
 }
 const DEFAULT_PROTO_SCHEMES = PROTO_PRESETS.escape.items.join("\n");
 let protoUri = "ms-settings:";
-let protoMethod = "a-smart"; // a-smart (top-level <a click> for OS schemes + iframe guard for file:/http:/res:) | new-tab | a-iframe | iframe
+let protoMethod = "popup-reuse"; // popup-reuse (1 reused mini window: NEVER overwrites tool page, survives URLBlocklist!) | tab-reuse | a-smart | iframe
+let protoRunnerWin = null;
 let protoWaitMs = 1800;
 let protoSchemesText = DEFAULT_PROTO_SCHEMES;
 let protoIntervalMs = 700;
@@ -1508,13 +1509,69 @@ function miniFocusWatcher() {
 
 const MINI_PAGE_NAV_RE = /^(?:https?|file|res|mhtml|javascript|data|blob|about):/i;
 
+function ensureProtoRunnerWin(isTab) {
+  try {
+    if (protoRunnerWin && !protoRunnerWin.closed) return protoRunnerWin;
+  } catch (_) {}
+  try {
+    const feat = isTab ? "" : "popup=yes,width=460,height=260,left=20,top=20";
+    protoRunnerWin = window.open("about:blank", isTab ? "wb_proto_tab" : "wb_proto_runner", feat);
+    if (protoRunnerWin) {
+      try { window.focus(); } catch (_) {}
+    }
+  } catch (_) {
+    protoRunnerWin = null;
+  }
+  return protoRunnerWin;
+}
+
+function closeProtoRunnerWin() {
+  try {
+    if (protoRunnerWin && !protoRunnerWin.closed) protoRunnerWin.close();
+  } catch (_) {}
+  protoRunnerWin = null;
+}
+
 /** Hand a URI to the OS from the browser itself (no backend involved). */
 let protoSinkSeq = 0;
 function miniTriggerUri(uri, method) {
   const info = { method, popup: "", note: "", error: "" };
   const isPageNav = MINI_PAGE_NAV_RE.test(uri);
   try {
-    if (method === "a-smart") {
+    if (method === "popup-reuse" || method === "tab-reuse") {
+      // Single reusable auxiliary window/tab:
+      // - Tool page NEVER navigates away and NEVER gets overwritten by "Blocked by administrator" pages!
+      // - Reuses ONE window handle instead of opening 100 tabs; works smoothly in auto-loop!
+      const isTab = method === "tab-reuse";
+      const targetName = isTab ? "wb_proto_tab" : "wb_proto_runner";
+      const feat = isTab ? "" : "popup=yes,width=460,height=260,left=20,top=20";
+      let win = null;
+      try {
+        if (protoRunnerWin && !protoRunnerWin.closed) {
+          win = protoRunnerWin;
+        }
+      } catch (_) {}
+      let navigated = false;
+      if (win) {
+        try {
+          win.location.href = uri;
+          navigated = true;
+        } catch (_) {}
+      }
+      if (!navigated) {
+        try {
+          win = window.open(uri, targetName, feat);
+          if (win) protoRunnerWin = win;
+        } catch (e) {
+          info.error = String((e && e.message) || e);
+        }
+      }
+      info.popup = win ? (isTab ? "tab-reused" : "popup-reused") : "blocked-or-handled";
+      setTimeout(() => { try { window.focus(); } catch (_) {} }, 120);
+      info.note = win
+        ? (isTab ? "复用单标签触发（工具页永不被覆盖，已尝试切回焦点）" : "独立复用小窗触发（工具页永不被覆盖、自动连发不中断）")
+        : "窗口被弹窗策略拦截，请允许当前站点弹窗一次后重试";
+    } else if (method === "a-smart") {
       // Smart top-level trigger:
       // - Real OS external schemes (ms-settings:, steam:, wegame:, etc.) fire via top-level <a click>,
       //   which ACTUALLY pops Edge/Chrome's "Open <app>?" dialog WITHOUT opening a new tab or replacing the page!
@@ -1796,6 +1853,11 @@ async function runAutoProtocolBatch() {
   }
   const intervalMs = Math.max(250, Math.min(10000, Number(protoIntervalMs) || 700));
   const method = protoMethod;
+  // Synchronously pre-open ONE reusable runner window inside the click gesture so
+  // subsequent async iterations never hit popup blockers and NEVER overwrite the tool page!
+  if (method === "popup-reuse" || method === "tab-reuse") {
+    ensureProtoRunnerWin(method === "tab-reuse");
+  }
   protoBatch = {
     list,
     idx: 0,
@@ -1843,6 +1905,9 @@ async function runAutoProtocolBatch() {
 
   protoAutoRunning = false;
   protoBusy = false;
+  if (method === "popup-reuse" || method === "tab-reuse") {
+    closeProtoRunnerWin();
+  }
   protoBatch.armed = protoBatch.idx < list.length;
   protoLog = buildBatchLog();
   const hits = protoBatch.results.filter((r) => r && (r.tag.includes("调起") || r.tag.includes("失焦"))).length;
@@ -1854,6 +1919,7 @@ async function runAutoProtocolBatch() {
 
 function stopAutoProtocolBatch() {
   protoAutoAbort = true;
+  closeProtoRunnerWin();
 }
 
 function startProtocolBatch() {
@@ -2051,7 +2117,7 @@ function renderProtocolTab() {
         </div>
       </div>
       <div style="font-size:12.5px;color:var(--m-sub)">
-        默认采用 <code>a-smart</code>（智能顶层直触）：真实 OS 协议在顶层直触（可真实弹 Edge/Chrome 确认框，且通过隐藏输入框失焦 + <code>hasFocus()</code> 轮询准确检测），<code>file:/http:/res:/mhtml:</code> 等高跳页/策略拦截协议自动走隐藏 iframe 防止工具页消失。
+        默认采用 <code>popup-reuse</code>（独立复用小窗）：点击瞬间预开 <b>1 个小窗</b>承载所有协议，哪怕严格环境把任意协议都替换成「已禁止」页，也只会落在小窗内——<b>工具页始终保持不被覆盖、自动连发绝不中断</b>，跑完自动关闭小窗。
       </div>
     </div>
 
@@ -2064,9 +2130,9 @@ function renderProtocolTab() {
           <div style="flex:1;min-width:170px">
             <label style="font-size:12px;color:var(--m-sub)">触发方式（同时作用于批量与矩阵墙）</label>
             <select id="wbm-proto-method" class="wbm-input" style="margin-top:4px">
-              <option value="a-smart" ${protoMethod === "a-smart" ? "selected" : ""}>🎯 智能顶层直触（推荐 · 真实弹框 + 防 file:// 跳页）</option>
-              <option value="new-tab" ${protoMethod === "new-tab" ? "selected" : ""}>🌐 window.open 新标签（650ms 自动关闭空白页）</option>
-              <option value="a-iframe" ${protoMethod === "a-iframe" ? "selected" : ""}>📦 隐藏 iframe 承载（新版 Edge/Chrome 会静默拦外部协议）</option>
+              <option value="popup-reuse" ${protoMethod === "popup-reuse" ? "selected" : ""}>🪟 独立复用小窗（推荐 · 工具页永不被覆盖、自动连发不中断）</option>
+              <option value="tab-reuse" ${protoMethod === "tab-reuse" ? "selected" : ""}>📑 复用单标签页（不覆盖工具页 · 仅占用 1 个辅助标签）</option>
+              <option value="a-smart" ${protoMethod === "a-smart" ? "selected" : ""}>🎯 智能顶层直触（仅拦截 file:// 的环境可用）</option>
               <option value="iframe" ${protoMethod === "iframe" ? "selected" : ""}>📦 隐藏 iframe.src（仅老旧 WebView 有效）</option>
             </select>
           </div>

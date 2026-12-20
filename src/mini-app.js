@@ -654,7 +654,7 @@ function getPresetSchemes(key) {
 }
 const DEFAULT_PROTO_SCHEMES = PROTO_PRESETS.escape.items.join("\n");
 let protoUri = "ms-settings:";
-let protoMethod = "a-self"; // a-self (no blank tab!) | iframe | new-tab | same-tab
+let protoMethod = "a-iframe"; // a-iframe (hidden iframe target: NEVER replaces page & NEVER opens new tab!) | new-tab | iframe | a-self
 let protoWaitMs = 1800;
 let protoSchemesText = DEFAULT_PROTO_SCHEMES;
 let protoIntervalMs = 700;
@@ -1473,14 +1473,45 @@ function miniFocusWatcher() {
 }
 
 /** Hand a URI to the OS from the browser itself (no backend involved). */
+let protoSinkSeq = 0;
 function miniTriggerUri(uri, method) {
   const info = { method, popup: "", note: "", error: "" };
   const isWebHttp = /^https?:/i.test(uri);
   try {
-    if (method === "a-self" && !isWebHttp) {
-      // Current-tab synthetic <a href="scheme:"> click:
-      // - If protocol is registered -> browser pops external handler prompt right over current tab
-      // - If protocol is disabled/unregistered -> browser does NOTHING and stays on current tab (ZERO blank tabs!)
+    if (method === "a-iframe" && !isWebHttp) {
+      // Named hidden iframe target (<a target="wb_proto_sink_N">):
+      // - Policy-blocked protocols load their "blocked" error page ONLY inside the hidden iframe -> tool page NEVER disappears!
+      // - Never opens a new browser tab -> ZERO tab switching!
+      // - Preserves user click activation on the <a> element for registered external protocol handlers.
+      protoSinkSeq += 1;
+      const sinkName = "wb_proto_sink_" + protoSinkSeq;
+      const frame = document.createElement("iframe");
+      frame.name = sinkName;
+      frame.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;border:0;pointer-events:none";
+      frame.setAttribute("aria-hidden", "true");
+      document.body.appendChild(frame);
+      const a = document.createElement("a");
+      a.href = uri;
+      a.target = sinkName;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        try { a.remove(); } catch (_) {}
+        try { frame.remove(); } catch (_) {}
+      }, 3500);
+      info.popup = "hidden-iframe-target";
+      info.note = "隐藏 iframe 承载（<a target=iframe>）：禁用提示只落在隐藏框内，工具页永不消失、不弹新标签";
+    } else if (method === "iframe") {
+      const frame = document.createElement("iframe");
+      frame.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;border:0;pointer-events:none";
+      frame.setAttribute("aria-hidden", "true");
+      frame.src = uri;
+      document.body.appendChild(frame);
+      setTimeout(() => { try { frame.remove(); } catch (_) {} }, 3500);
+      info.popup = "iframe";
+      info.note = "隐藏 iframe.src 触发（不切页、不弹新标签）";
+    } else if (method === "a-self" && !isWebHttp) {
       const a = document.createElement("a");
       a.href = uri;
       a.style.display = "none";
@@ -1488,36 +1519,19 @@ function miniTriggerUri(uri, method) {
       a.click();
       setTimeout(() => { try { a.remove(); } catch (_) {} }, 1000);
       info.popup = "in-page";
-      info.note = "当前页直触（<a click>）：禁用/未注册协议不弹空白新标签，无需切页";
-    } else if (method === "same-tab" && !isWebHttp) {
-      info.popup = "in-page";
-      info.note = "当前页 location.assign（自定义协议被禁用时不切页）";
-      window.location.assign(uri);
-    } else if (method === "iframe") {
-      const frame = document.createElement("iframe");
-      frame.style.display = "none";
-      frame.setAttribute("aria-hidden", "true");
-      frame.src = uri;
-      document.body.appendChild(frame);
-      setTimeout(() => { try { frame.remove(); } catch (_) {} }, 3500);
-      info.popup = "iframe";
-      info.note = "隐藏 iframe 触发（不切页、不弹空白标签；新版 Chrome 可能拦截外部协议）";
+      info.note = "当前顶层页直触（若策略强制拦截协议，当前页会被替换为拦截提示页）";
     } else {
       let win = null;
       try { win = window.open(uri, "_blank"); } catch (e) { info.error = String((e && e.message) || e); }
       info.popup = win ? "opened" : "blocked-or-handled";
       if (win) {
-        // Auto-close dead about:blank tab if protocol was disabled/blocked so user doesn't have to switch back!
         setTimeout(() => {
-          try {
-            if (win && !win.closed && (!win.location || !win.location.href || win.location.href === "about:blank")) {
-              win.close();
-            }
-          } catch (_) {}
+          try { if (win && !win.closed) win.close(); } catch (_) {}
+          try { window.focus(); } catch (_) {}
         }, 650);
       }
       info.note = win
-        ? "已 window.open 新标签页（若为空白页将在 650ms 后自动关闭）"
+        ? "window.open 新标签（650ms 后自动关闭并尝试切回原页）"
         : "window.open 返回 null：被弹窗拦截，或浏览器直接交给了外部协议处理器";
     }
   } catch (e) {
@@ -1979,7 +1993,7 @@ function renderProtocolTab() {
         </div>
       </div>
       <div style="font-size:12.5px;color:var(--m-sub)">
-        默认采用 <code>a-self</code>（当前页 <code>&lt;a click&gt;</code> 直触）：被禁用或未注册的协议<b>不会打开空白新标签页</b>，无需切回原页面；支持<b>⚡ 一键自动连发</b>、<b>键盘 Space/Enter 逐条步进</b>与<b>协议矩阵墙单点</b>。
+        默认采用 <code>a-iframe</code>（隐藏 iframe 承载 <code>&lt;a target=iframe&gt;</code>）：被策略拦截的协议只会落在隐藏框内，<b>工具页永不消失、也不弹新标签页</b>；支持<b>⚡ 一键自动连发</b>、<b>键盘 Space/Enter 逐条步进</b>与<b>协议矩阵墙单点</b>。
       </div>
     </div>
 
@@ -1992,10 +2006,10 @@ function renderProtocolTab() {
           <div style="flex:1;min-width:170px">
             <label style="font-size:12px;color:var(--m-sub)">触发方式（同时作用于批量与矩阵墙）</label>
             <select id="wbm-proto-method" class="wbm-input" style="margin-top:4px">
-              <option value="a-self" ${protoMethod === "a-self" ? "selected" : ""}>当前页直触 &lt;a click&gt;（推荐 · 禁用不弹新标签）</option>
-              <option value="iframe" ${protoMethod === "iframe" ? "selected" : ""}>隐藏 iframe（永不切页 · 测老旧内核/WebView）</option>
-              <option value="same-tab" ${protoMethod === "same-tab" ? "selected" : ""}>当前页 location.assign（不弹新标签）</option>
-              <option value="new-tab" ${protoMethod === "new-tab" ? "selected" : ""}>window.open 新标签（空白页 650ms 自动关闭）</option>
+              <option value="a-iframe" ${protoMethod === "a-iframe" ? "selected" : ""}>隐藏 iframe 承载 &lt;a target&gt;（推荐 · 不跳页、不弹新标签）</option>
+              <option value="iframe" ${protoMethod === "iframe" ? "selected" : ""}>隐藏 iframe.src（不跳页、不弹新标签）</option>
+              <option value="new-tab" ${protoMethod === "new-tab" ? "selected" : ""}>window.open 新标签（650ms 自动关闭并切回）</option>
+              <option value="a-self" ${protoMethod === "a-self" ? "selected" : ""}>当前顶层页直触（若策略拦截会替换当前页）</option>
             </select>
           </div>
           <div style="width:115px">

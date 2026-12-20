@@ -30,6 +30,7 @@ import platform
 import queue
 import re
 import shutil
+import socket
 import socketserver
 import string
 import subprocess

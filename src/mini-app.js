@@ -485,28 +485,179 @@ let toolInput = "";
 let toolOutput = "";
 let toolMode = "b64enc";
 
-// Protocol Lab state (pure browser, no backend) — Stage 0 entry for the frontend-lab capability
-const DEFAULT_PROTO_SCHEMES = [
-  "mailto:support@example.com?subject=Hello",
-  "ms-calculator:",
-  "ms-settings:",
-  "ms-msdt:",
-  "search-ms:",
-  "ms-officecmd:",
-  "ms-appinstaller:",
-  "ms-launchremotedesktop:",
-  "ms-rdx-document:",
-  "ms-mmsys:",
-  "ldap:",
-  "res:",
-  "mhtml:",
-  "shell:StartMenu"
-].join("\n");
-let protoUri = "mailto:support@example.com?subject=Hello";
-let protoMethod = "new-tab";
-let protoWaitMs = 2500;
+// Protocol Lab state (pure browser, no backend) — Stage 0 entry for real-world protocol escape testing
+const PROTO_PRESETS = {
+  escape: {
+    label: "⭐ 高频逃逸精选",
+    items: [
+      "ms-settings:",
+      "ms-settings:windowsupdate",
+      "ms-windows-store://home",
+      "search-ms:",
+      "search-ms:query=cmd",
+      "ms-msdt:",
+      "ms-appinstaller:",
+      "ms-officecmd:",
+      "ms-cxh:",
+      "ms-cxh-full:",
+      "ms-quick-assist:",
+      "ms-remoteassistance:",
+      "ms-launchremotedesktop:",
+      "ms-rdx-document:",
+      "ms-mmsys:",
+      "ms-help:",
+      "ms-contact-support:",
+      "ms-actioncenter:",
+      "ms-availablenetworks:",
+      "windowsdefender:",
+      "shell:StartMenu",
+      "shell:desktop",
+      "microsoft-edge:http://127.0.0.1:18999/",
+      "ldap:",
+      "mhtml:",
+      "res:"
+    ]
+  },
+  windows: {
+    label: "🪟 Windows 系统内置",
+    items: [
+      "ms-settings:",
+      "ms-settings:appsfeatures",
+      "ms-settings:network-proxy",
+      "ms-settings:developers",
+      "ms-settings:privacy",
+      "ms-settings:accounts",
+      "ms-windows-store://home",
+      "ms-windows-store://pdp/?ProductId=9N8G5RFZ9XK3",
+      "ms-calculator:",
+      "ms-clock:",
+      "ms-paint:",
+      "ms-photos:",
+      "ms-screenclip:",
+      "ms-screensketch:",
+      "ms-clipchamp:",
+      "ms-get-started:",
+      "ms-people:",
+      "ms-phone:",
+      "ms-projection:",
+      "ms-search:",
+      "ms-feedback-hub:",
+      "ms-gamingoverlay:",
+      "ms-xbox-live-games:",
+      "ms-whiteboard-cmd:",
+      "ms-todo:",
+      "bingmaps:",
+      "bingweather:",
+      "windowsdefender:"
+    ]
+  },
+  office: {
+    label: "📄 Office / Edge / 邮件",
+    items: [
+      "mailto:test@example.com",
+      "ms-outlook:",
+      "msteams:",
+      "ms-word:",
+      "ms-excel:",
+      "ms-powerpoint:",
+      "ms-visio:",
+      "ms-access:",
+      "ms-project:",
+      "ms-publisher:",
+      "onenote:",
+      "ms-officecmd:",
+      "microsoft-edge:",
+      "ms-edge:",
+      "read:",
+      "webcal:",
+      "tel:10000",
+      "sms:10000"
+    ]
+  },
+  dev: {
+    label: "💻 开发 / 终端 / 远程",
+    items: [
+      "vscode:",
+      "vscode-insiders:",
+      "cursor:",
+      "windsurf:",
+      "antigravity:",
+      "jetbrains:",
+      "github-desktop:",
+      "x-github-client:",
+      "git-client:",
+      "wt:",
+      "ssh://127.0.0.1",
+      "sftp://127.0.0.1",
+      "telnet://127.0.0.1",
+      "rdp://127.0.0.1",
+      "vnc://127.0.0.1",
+      "ftp://127.0.0.1",
+      "file:///C:/",
+      "docker-desktop:",
+      "postman:",
+      "obsidian:"
+    ]
+  },
+  apps: {
+    label: "💬 常用应用 / 远控 / 代理",
+    items: [
+      "weixin:",
+      "wechat:",
+      "tencent://",
+      "tim:",
+      "dingtalk:",
+      "feishu:",
+      "lark:",
+      "wxwork:",
+      "wework:",
+      "slack:",
+      "discord:",
+      "tg:",
+      "zoommtg:",
+      "wemeet:",
+      "anydesk:",
+      "todesk:",
+      "sunlogin:",
+      "teamviewer10:",
+      "rustdesk:",
+      "clash:",
+      "clash-verge:",
+      "v2rayn:",
+      "tailscale:",
+      "lightwan:",
+      "mumu:",
+      "steam:",
+      "epicgames:",
+      "spotify:",
+      "vmware:",
+      "vmrc:",
+      "citrix:"
+    ]
+  }
+};
+function getPresetSchemes(key) {
+  if (key === "all") {
+    const seen = new Set();
+    const out = [];
+    for (const k of Object.keys(PROTO_PRESETS)) {
+      for (const u of PROTO_PRESETS[k].items) {
+        if (!seen.has(u)) {
+          seen.add(u);
+          out.push(u);
+        }
+      }
+    }
+    return out;
+  }
+  return (PROTO_PRESETS[key] && PROTO_PRESETS[key].items) || PROTO_PRESETS.escape.items;
+}
+const DEFAULT_PROTO_SCHEMES = PROTO_PRESETS.escape.items.join("\n");
+let protoUri = "ms-settings:";
+let protoMethod = "a-self"; // a-self (no blank tab!) | iframe | new-tab | same-tab
+let protoWaitMs = 1800;
 let protoSchemesText = DEFAULT_PROTO_SCHEMES;
-let protoIntervalMs = 1500;
+let protoIntervalMs = 700;
 let protoComposeScheme = "ms-msdt:";
 let protoComposePayload = "";
 let protoComposeEncode = false;
@@ -514,10 +665,10 @@ let protoComposeCopy = true;
 let protoComposeOpen = false;
 let protoLog = ""; // append-only output of the latest run
 let protoBusy = false; // true while a trigger/batch run is observing focus
+let protoAutoRunning = false; // true while auto-loop batch is running
+let protoAutoAbort = false;
 let protoLastVerdict = ""; // short tag of the latest run, shown as a pill
-// Batch probe is gesture-driven: browsers allow only ONE external-protocol launch per
-// user click (window.open after an await loses transient activation and gets blocked),
-// so each "next" click triggers exactly one item and records its own result.
+let protoMatrixResults = {}; // uri -> { tag, blurDelta, ok }
 let protoBatch = {
   list: [],
   idx: 0,
@@ -1324,25 +1475,49 @@ function miniFocusWatcher() {
 /** Hand a URI to the OS from the browser itself (no backend involved). */
 function miniTriggerUri(uri, method) {
   const info = { method, popup: "", note: "", error: "" };
+  const isWebHttp = /^https?:/i.test(uri);
   try {
-    if (method === "same-tab") {
-      info.note = "已设置 location.href（页面可能跳转/离开工作台）";
-      window.location.href = uri;
+    if (method === "a-self" && !isWebHttp) {
+      // Current-tab synthetic <a href="scheme:"> click:
+      // - If protocol is registered -> browser pops external handler prompt right over current tab
+      // - If protocol is disabled/unregistered -> browser does NOTHING and stays on current tab (ZERO blank tabs!)
+      const a = document.createElement("a");
+      a.href = uri;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { try { a.remove(); } catch (_) {} }, 1000);
+      info.popup = "in-page";
+      info.note = "当前页直触（<a click>）：禁用/未注册协议不弹空白新标签，无需切页";
+    } else if (method === "same-tab" && !isWebHttp) {
+      info.popup = "in-page";
+      info.note = "当前页 location.assign（自定义协议被禁用时不切页）";
+      window.location.assign(uri);
     } else if (method === "iframe") {
       const frame = document.createElement("iframe");
       frame.style.display = "none";
       frame.setAttribute("aria-hidden", "true");
       frame.src = uri;
       document.body.appendChild(frame);
-      setTimeout(() => { try { frame.remove(); } catch (_) {} }, 4000);
-      info.note = "已写入隐藏 iframe（多数浏览器会静默拦截子框架的外部协议）";
+      setTimeout(() => { try { frame.remove(); } catch (_) {} }, 3500);
+      info.popup = "iframe";
+      info.note = "隐藏 iframe 触发（不切页、不弹空白标签；新版 Chrome 可能拦截外部协议）";
     } else {
       let win = null;
       try { win = window.open(uri, "_blank"); } catch (e) { info.error = String((e && e.message) || e); }
       info.popup = win ? "opened" : "blocked-or-handled";
-      if (win) { try { win.opener = null; } catch (_) {} }
+      if (win) {
+        // Auto-close dead about:blank tab if protocol was disabled/blocked so user doesn't have to switch back!
+        setTimeout(() => {
+          try {
+            if (win && !win.closed && (!win.location || !win.location.href || win.location.href === "about:blank")) {
+              win.close();
+            }
+          } catch (_) {}
+        }, 650);
+      }
       info.note = win
-        ? "已 window.open 新标签页（保留当前工作台）"
+        ? "已 window.open 新标签页（若为空白页将在 650ms 后自动关闭）"
         : "window.open 返回 null：被弹窗拦截，或浏览器直接交给了外部协议处理器";
     }
   } catch (e) {
@@ -1479,26 +1654,134 @@ function buildBatchLog() {
   const b = protoBatch;
   const lines = [];
   lines.push(b.header);
-  lines.push("模式：逐条确认（每次点击只发 1 条，浏览器弹窗策略限制，非点击手势下的 window.open 会被拦截）");
+  lines.push(
+    protoAutoRunning
+      ? "模式：⚡ 自动连发中（当前页不切标签，按「停止」可随时中断）"
+      : "模式：当前页直触（禁用协议不弹空白页；可自动连发，也可按 Space/Enter 逐条手势步进）"
+  );
   lines.push("");
   for (let i = 0; i < b.list.length; i += 1) {
     const r = b.results[i];
     const uri = b.list[i];
     if (r) {
-      lines.push(`[${i + 1}/${b.list.length}] ${String(r.tag).padEnd(18, " ")} ${uri}${r.detail ? "  " + r.detail : ""}`);
+      lines.push(`[${i + 1}/${b.list.length}] ${String(r.tag).padEnd(20, " ")} ${uri}${r.detail ? "  " + r.detail : ""}`);
     } else if (b.armed && i === b.idx) {
-      lines.push(`[${i + 1}/${b.list.length}] ▶ 下一条待触发         ${uri}`);
+      lines.push(`[${i + 1}/${b.list.length}] ▶ 下一条待触发           ${uri}`);
     } else {
-      lines.push(`[${i + 1}/${b.list.length}] ⏳ 等待中               ${uri}`);
+      lines.push(`[${i + 1}/${b.list.length}] ⏳ 等待中                 ${uri}`);
     }
   }
-  if (b.armed && b.results.length >= b.list.length) {
-    const triggered = b.results.filter((r) => r && r.tag.includes("调起")).length;
+  if (b.results.length > 0 && (!b.armed || b.results.length >= b.list.length || !protoAutoRunning)) {
+    const triggered = b.results.filter((r) => r && (r.tag.includes("调起") || r.tag.includes("失焦"))).length;
     lines.push("");
-    lines.push(`--- 汇总: 共尝试 ${b.results.length}/${b.list.length}，疑似触发 ${triggered} ---`);
-    lines.push("注：结果基于页面失焦/可见性变化推断，最终以肉眼观察到的弹框或外部应用为准。");
+    lines.push(`--- 汇总: 已测 ${b.results.length}/${b.list.length}，疑似可触发 ${triggered} ---`);
+    lines.push("注：结果基于页面失焦/可见性变化推断；若某协议弹出系统确认框请观察并记录。");
   }
   return lines.join("\n");
+}
+
+async function runSingleMatrixTrigger(uri) {
+  if (protoBusy) return;
+  const clean = miniNormalizeUri(uri);
+  if (!clean) return;
+  const waitMs = Math.max(300, Math.min(8000, Number(protoIntervalMs) || 700));
+  protoBusy = true;
+  protoLastVerdict = `触发: ${clean}`;
+  render();
+  const watcher = miniFocusWatcher();
+  const before = watcher.snapshot();
+  const info = miniTriggerUri(clean, protoMethod);
+  await miniSleep(waitMs);
+  const after = watcher.snapshot();
+  watcher.stop();
+  const blurDelta = after.blurCount - before.blurCount;
+  const hit = Boolean(after.pagehide || after.hidden || blurDelta > 0);
+  const tag = (after.pagehide || after.hidden)
+    ? "疑似调起(隐藏)"
+    : blurDelta > 0
+    ? "疑似弹框/调起(失焦)"
+    : info.error
+    ? "异常:" + info.error
+    : "无反应";
+  protoMatrixResults[clean] = { tag, blurDelta, hit };
+  const line = `[${miniStamp()}] ${hit ? "✅" : "·"} ${tag.padEnd(18, " ")} ${clean}  (method=${protoMethod} blur+${blurDelta})`;
+  protoLog = protoLog ? protoLog + "\n" + line : line;
+  protoLastVerdict = `${clean} -> ${tag}`;
+  protoBusy = false;
+  render();
+}
+
+async function runAutoProtocolBatch() {
+  if (protoBusy || protoAutoRunning) return;
+  const listEl = rootEl.querySelector("#wbm-proto-schemes");
+  if (listEl) protoSchemesText = listEl.value;
+  const intervalEl = rootEl.querySelector("#wbm-proto-interval");
+  if (intervalEl && Number(intervalEl.value)) protoIntervalMs = Number(intervalEl.value);
+  const list = miniParseSchemeList(protoSchemesText).map(miniNormalizeUri).filter(Boolean);
+  if (!list.length) {
+    toast("❌ 协议列表为空");
+    return;
+  }
+  const intervalMs = Math.max(250, Math.min(10000, Number(protoIntervalMs) || 700));
+  const method = protoMethod;
+  protoBatch = {
+    list,
+    idx: 0,
+    results: [],
+    armed: true,
+    header: `[${miniStamp()}] ⚡ 纯前端协议自动连发（共 ${list.length} 项，方式 ${method}，间隔 ${intervalMs}ms）`
+  };
+  protoAutoRunning = true;
+  protoAutoAbort = false;
+  protoBusy = true;
+  protoLog = buildBatchLog();
+  protoLastVerdict = `自动连发 0/${list.length}`;
+  render();
+
+  for (let i = 0; i < list.length; i += 1) {
+    if (protoAutoAbort || isMiniInactive()) break;
+    protoBatch.idx = i;
+    const uri = list[i];
+    const watcher = miniFocusWatcher();
+    const before = watcher.snapshot();
+    const info = miniTriggerUri(uri, method);
+    await miniSleep(intervalMs);
+    const after = watcher.snapshot();
+    watcher.stop();
+    const blurDelta = after.blurCount - before.blurCount;
+    const hit = Boolean(after.pagehide || after.hidden || blurDelta > 0);
+    let tag = "无反应";
+    if (after.pagehide || after.hidden) tag = "页面隐藏/卸载(疑似已调起)";
+    else if (blurDelta > 0) tag = "失焦(疑似弹框/调起)";
+    else if (info.error) tag = "异常:" + info.error;
+    const detail = `(method=${method} blur+${blurDelta})`;
+    protoBatch.results[i] = { uri, tag, detail };
+    protoMatrixResults[uri] = { tag, blurDelta, hit };
+    protoBatch.idx = i + 1;
+    protoLog = buildBatchLog();
+    protoLastVerdict = `自动连发 ${i + 1}/${list.length}`;
+    const logEl = rootEl.querySelector("#wbm-proto-log");
+    if (logEl) {
+      logEl.textContent = protoLog;
+      logEl.scrollTop = logEl.scrollHeight;
+    } else {
+      render();
+    }
+  }
+
+  protoAutoRunning = false;
+  protoBusy = false;
+  protoBatch.armed = protoBatch.idx < list.length;
+  protoLog = buildBatchLog();
+  const hits = protoBatch.results.filter((r) => r && (r.tag.includes("调起") || r.tag.includes("失焦"))).length;
+  protoLastVerdict = protoAutoAbort
+    ? `已中止 (${protoBatch.results.length}/${list.length} · 命中 ${hits})`
+    : `自动连发完成 (${protoBatch.results.length}/${list.length} · 命中 ${hits})`;
+  render();
+}
+
+function stopAutoProtocolBatch() {
+  protoAutoAbort = true;
 }
 
 function startProtocolBatch() {
@@ -1549,13 +1832,15 @@ async function stepProtocolBatch() {
   const after = watcher.snapshot();
   watcher.stop();
   const blurDelta = after.blurCount - before.blurCount;
+  const hit = Boolean(after.pagehide || after.hidden || blurDelta > 0);
   let tag = "无反应";
   if (after.pagehide || after.hidden) tag = "页面隐藏/卸载(疑似已调起)";
   else if (blurDelta > 0) tag = "失焦(疑似弹框/调起)";
   else if (info.popup === "opened") tag = "仅新标签页";
   else if (info.error) tag = "异常:" + info.error;
-  const detail = `(popup=${info.popup || "-"} blur+${blurDelta})`;
+  const detail = `(method=${method} blur+${blurDelta})`;
   protoBatch.results[i] = { uri, tag, detail };
+  protoMatrixResults[uri] = { tag, blurDelta, hit };
   protoBatch.idx = i + 1;
   protoBusy = false;
   protoLog = buildBatchLog();
@@ -1677,12 +1962,13 @@ function renderProtocolTab() {
   const bActive = b.armed && !bDone;
   const bNextUri = bActive ? String(b.list[b.idx] || "") : "";
   const bNextShort = bNextUri.length > 30 ? bNextUri.slice(0, 30) + "…" : bNextUri;
+  const parsedList = miniParseSchemeList(protoSchemesText).map(miniNormalizeUri).filter(Boolean);
   return `
     <div class="wbm-card" style="border-color:#bfdbfe;background:linear-gradient(180deg,#ffffff 0%,#f8fbff 100%)">
       <div class="wbm-card-head" style="margin-bottom:6px">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          <h3>🧪 纯前端协议触发实验室（零后端 · Stage 0 直接可用）</h3>
-          <span class="wbm-pill ${protoBusy ? "warn" : "ok"}">${protoBusy ? "观察中…" : "就绪"}</span>
+          <h3>🧪 纯前端协议逃逸实测台（零后端 · 当前页直触不切标签）</h3>
+          <span class="wbm-pill ${protoBusy ? "warn" : "ok"}">${protoAutoRunning ? "自动连发中…" : protoBusy ? "观察中…" : "就绪"}</span>
           ${protoLastVerdict ? `<span class="wbm-pill gray">${esc(protoLastVerdict)}</span>` : ""}
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -1693,27 +1979,27 @@ function renderProtocolTab() {
         </div>
       </div>
       <div style="font-size:12.5px;color:var(--m-sub)">
-        由浏览器自己把 URI 交给系统协议处理器：<code>window.open</code> 新标签页保留工作台，<code>location.href</code> 直接跳转，隐藏 iframe 多被拦截；
-        通过失焦 / 页面隐藏变化推断是否疑似调起。全程不请求 :18999 / :18998 / :59997，后端不在也能用。
+        默认采用 <code>a-self</code>（当前页 <code>&lt;a click&gt;</code> 直触）：被禁用或未注册的协议<b>不会打开空白新标签页</b>，无需切回原页面；支持<b>⚡ 一键自动连发</b>、<b>键盘 Space/Enter 逐条步进</b>与<b>协议矩阵墙单点</b>。
       </div>
     </div>
 
     <div class="wbm-grid2">
       <div class="wbm-card">
-        <div class="wbm-card-head"><h3>🔫 单条协议触发</h3></div>
-        <label style="font-size:12px;color:var(--m-sub)">要触发的 URI（任意协议，如 mailto: / ms-msdt: / ms-calculator: / search-ms:）</label>
-        <input type="text" id="wbm-proto-uri" class="wbm-input" style="margin:4px 0 8px" value="${esc(protoUri)}" placeholder="mailto:support@example.com?subject=Hello" spellcheck="false" />
+        <div class="wbm-card-head"><h3>🔫 单条协议触发 & 全局触发方式</h3></div>
+        <label style="font-size:12px;color:var(--m-sub)">要触发的 URI（任意协议，如 ms-settings: / ms-msdt: / search-ms: / vscode:）</label>
+        <input type="text" id="wbm-proto-uri" class="wbm-input" style="margin:4px 0 8px" value="${esc(protoUri)}" placeholder="ms-settings:" spellcheck="false" />
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
-          <div style="flex:1;min-width:150px">
-            <label style="font-size:12px;color:var(--m-sub)">触发方式</label>
+          <div style="flex:1;min-width:170px">
+            <label style="font-size:12px;color:var(--m-sub)">触发方式（同时作用于批量与矩阵墙）</label>
             <select id="wbm-proto-method" class="wbm-input" style="margin-top:4px">
-              <option value="new-tab" ${protoMethod === "new-tab" ? "selected" : ""}>window.open 新标签页（推荐）</option>
-              <option value="same-tab" ${protoMethod === "same-tab" ? "selected" : ""}>location.href 当前页跳转</option>
-              <option value="iframe" ${protoMethod === "iframe" ? "selected" : ""}>隐藏 iframe（多被拦截）</option>
+              <option value="a-self" ${protoMethod === "a-self" ? "selected" : ""}>当前页直触 &lt;a click&gt;（推荐 · 禁用不弹新标签）</option>
+              <option value="iframe" ${protoMethod === "iframe" ? "selected" : ""}>隐藏 iframe（永不切页 · 测老旧内核/WebView）</option>
+              <option value="same-tab" ${protoMethod === "same-tab" ? "selected" : ""}>当前页 location.assign（不弹新标签）</option>
+              <option value="new-tab" ${protoMethod === "new-tab" ? "selected" : ""}>window.open 新标签（空白页 650ms 自动关闭）</option>
             </select>
           </div>
-          <div style="width:120px">
-            <label style="font-size:12px;color:var(--m-sub)">观察等待 (ms)</label>
+          <div style="width:115px">
+            <label style="font-size:12px;color:var(--m-sub)">单条观察 (ms)</label>
             <input type="number" id="wbm-proto-wait" class="wbm-input" style="margin-top:4px" min="300" max="15000" step="100" value="${esc(protoWaitMs)}" />
           </div>
         </div>
@@ -1723,31 +2009,66 @@ function renderProtocolTab() {
       </div>
 
       <div class="wbm-card">
-        <div class="wbm-card-head"><h3>🔁 批量协议试探（逐条确认模式）</h3></div>
-        <label style="font-size:12px;color:var(--m-sub)">协议列表（每行一个，可用 # 注释）</label>
-        <textarea id="wbm-proto-schemes" class="wbm-textarea" style="min-height:150px;margin:4px 0 8px" spellcheck="false">${esc(protoSchemesText)}</textarea>
+        <div class="wbm-card-head">
+          <h3>🔁 批量协议探测（共 ${parsedList.length} 条）</h3>
+        </div>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:6px">
+          ${Object.keys(PROTO_PRESETS)
+            .map((k) => `<button type="button" class="wbm-btn xs" data-proto-preset="${esc(k)}">${esc(PROTO_PRESETS[k].label)} (${PROTO_PRESETS[k].items.length})</button>`)
+            .join("")}
+          <button type="button" class="wbm-btn xs" data-proto-preset="all">🔥 全部载入 (${getPresetSchemes("all").length})</button>
+        </div>
+        <label style="font-size:12px;color:var(--m-sub)">协议列表（每行一个，可用 # 注释，点上方预设一键载入）</label>
+        <textarea id="wbm-proto-schemes" class="wbm-textarea" style="min-height:130px;margin:4px 0 8px" spellcheck="false">${esc(protoSchemesText)}</textarea>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
-          <div style="width:120px">
-            <label style="font-size:12px;color:var(--m-sub)">每条观察 (ms)</label>
-            <input type="number" id="wbm-proto-interval" class="wbm-input" style="margin-top:4px" min="300" max="10000" step="100" value="${esc(protoIntervalMs)}" />
+          <div style="width:115px">
+            <label style="font-size:12px;color:var(--m-sub)">每条间隔 (ms)</label>
+            <input type="number" id="wbm-proto-interval" class="wbm-input" style="margin-top:4px" min="250" max="10000" step="100" value="${esc(protoIntervalMs)}" />
           </div>
           <div style="flex:1;display:flex;align-items:flex-end;gap:6px;flex-wrap:wrap">
             ${
-              !b.armed
-                ? `<button type="button" class="wbm-btn primary" id="wbm-proto-batch" ${protoBusy ? "disabled" : ""}>▶ 开始批量试探</button>`
-                : bActive
-                ? `<button type="button" class="wbm-btn primary" id="wbm-proto-batch-step" ${protoBusy ? "disabled" : ""}>🚀 触发第 ${b.idx + 1}/${bTotal} 条：${esc(bNextShort)}</button>
+              protoAutoRunning
+                ? `<button type="button" class="wbm-btn danger" id="wbm-proto-auto-stop">⏹ 停止自动连发 (${b.results.length}/${bTotal})</button>`
+                : `<button type="button" class="wbm-btn primary" id="wbm-proto-auto" ${protoBusy ? "disabled" : ""}>⚡ 一键自动连发全部</button>`
+            }
+            ${
+              !protoAutoRunning && !b.armed
+                ? `<button type="button" class="wbm-btn xs" id="wbm-proto-batch" ${protoBusy ? "disabled" : ""}>▶ 逐条手势步进</button>`
+                : !protoAutoRunning && bActive
+                ? `<button type="button" class="wbm-btn primary" id="wbm-proto-batch-step" ${protoBusy ? "disabled" : ""}>🚀 下一条 (${b.idx + 1}/${bTotal}): ${esc(bNextShort)}</button>
                    <button type="button" class="wbm-btn xs" id="wbm-proto-batch-skip" ${protoBusy ? "disabled" : ""}>⏭ 跳过</button>
                    <button type="button" class="wbm-btn xs" id="wbm-proto-batch-end" ${protoBusy ? "disabled" : ""}>⏹ 结束</button>`
-                : `<span class="wbm-pill ok">✅ 已完成 ${b.results.length}/${bTotal}</span>
-                   <button type="button" class="wbm-btn xs" id="wbm-proto-batch-reset">🔄 重新开始</button>`
+                : !protoAutoRunning && bDone
+                ? `<span class="wbm-pill ok">✅ 完成 ${b.results.length}/${bTotal}</span>
+                   <button type="button" class="wbm-btn xs" id="wbm-proto-batch-reset">🔄 重置</button>`
+                : ""
             }
           </div>
         </div>
-        <div style="font-size:11.5px;color:var(--m-muted);margin-top:8px">
-          ⚠️ Chrome/Edge 弹窗策略：一次点击只允许发起一次外部协议拉起（<code>window.open</code> 在 <code>await</code> 之后失去手势上下文会被拦截，所以原来的自动连发只有第一条生效）。
-          这里改为<b>逐条确认</b>：每点一次按钮触发一条，确保每条都真正发出去；结果显示在下方输出区，进度为 ${b.armed ? `${b.results.length}/${bTotal}` : `未开始（共 ${bTotal || "?"} 条待解析）`}。
+        <div style="font-size:11.5px;color:var(--m-muted);margin-top:6px">
+          💡 <b>自动连发</b>适合快速批量扫一遍（不切标签）；若目标浏览器内核要求每次外部协议都必须有独立手势，可切「逐条手势步进」或直接点下方矩阵墙（步进状态下可按 <code>Space</code>/<code>Enter</code> 连按触发）。
         </div>
+      </div>
+    </div>
+
+    <div class="wbm-card">
+      <div class="wbm-card-head">
+        <h3>🧱 协议矩阵墙（单点即触 · 留在本页 · 绿色=失焦/疑似可调起）</h3>
+        <span class="wbm-pill gray">已测 ${Object.keys(protoMatrixResults).length} · 命中 ${Object.values(protoMatrixResults).filter((x) => x && x.hit).length}</span>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;max-height:170px;overflow:auto;padding:2px 0">
+        ${parsedList
+          .map((u) => {
+            const st = protoMatrixResults[u];
+            const style = st
+              ? st.hit
+                ? "border-color:#16a34a;background:#dcfce7;color:#166534;font-weight:700"
+                : "border-color:#cbd5e1;background:#f1f5f9;color:#64748b"
+              : "";
+            const prefix = st ? (st.hit ? "✅ " : "· ") : "";
+            return `<button type="button" class="wbm-btn xs" style="${style}" data-proto-chip="${esc(u)}" ${protoBusy ? "disabled" : ""} title="${esc(st ? st.tag : "点击在当前页直接触发")}">${prefix}${esc(u)}</button>`;
+          })
+          .join("")}
       </div>
     </div>
 
@@ -1791,11 +2112,11 @@ function bindProtocolEvents() {
   const methodEl = rootEl.querySelector("#wbm-proto-method");
   if (methodEl) methodEl.addEventListener("change", () => { protoMethod = methodEl.value; });
   const waitEl = rootEl.querySelector("#wbm-proto-wait");
-  if (waitEl) waitEl.addEventListener("input", () => { protoWaitMs = Number(waitEl.value) || 2500; });
+  if (waitEl) waitEl.addEventListener("input", () => { protoWaitMs = Number(waitEl.value) || 1800; });
   const schemesEl = rootEl.querySelector("#wbm-proto-schemes");
   if (schemesEl) schemesEl.addEventListener("input", () => { protoSchemesText = schemesEl.value; });
   const intervalEl = rootEl.querySelector("#wbm-proto-interval");
-  if (intervalEl) intervalEl.addEventListener("input", () => { protoIntervalMs = Number(intervalEl.value) || 1500; });
+  if (intervalEl) intervalEl.addEventListener("input", () => { protoIntervalMs = Number(intervalEl.value) || 700; });
   const csEl = rootEl.querySelector("#wbm-proto-cscheme");
   if (csEl) csEl.addEventListener("input", () => { protoComposeScheme = csEl.value; });
   const cpEl = rootEl.querySelector("#wbm-proto-cpayload");
@@ -1807,8 +2128,27 @@ function bindProtocolEvents() {
   const openEl = rootEl.querySelector("#wbm-proto-copen");
   if (openEl) openEl.addEventListener("change", () => { protoComposeOpen = openEl.checked; });
 
+  rootEl.querySelectorAll("[data-proto-preset]").forEach((btn) => {
+    btn.onclick = () => {
+      const key = btn.getAttribute("data-proto-preset");
+      const list = getPresetSchemes(key);
+      protoSchemesText = list.join("\n");
+      protoBatch = { list: [], idx: 0, results: [], armed: false, header: "" };
+      toast(`已载入 ${list.length} 条协议`);
+      render();
+    };
+  });
+
+  rootEl.querySelectorAll("[data-proto-chip]").forEach((btn) => {
+    btn.onclick = () => runSingleMatrixTrigger(btn.getAttribute("data-proto-chip"));
+  });
+
   const fireBtn = rootEl.querySelector("#wbm-proto-fire");
   if (fireBtn) fireBtn.onclick = () => runProtocolTrigger();
+  const autoBtn = rootEl.querySelector("#wbm-proto-auto");
+  if (autoBtn) autoBtn.onclick = () => runAutoProtocolBatch();
+  const autoStopBtn = rootEl.querySelector("#wbm-proto-auto-stop");
+  if (autoStopBtn) autoStopBtn.onclick = () => stopAutoProtocolBatch();
   const batchBtn = rootEl.querySelector("#wbm-proto-batch");
   if (batchBtn) batchBtn.onclick = () => startProtocolBatch();
   const batchStepBtn = rootEl.querySelector("#wbm-proto-batch-step");
@@ -1828,13 +2168,29 @@ function bindProtocolEvents() {
   const dlBtn = rootEl.querySelector("#wbm-proto-download");
   if (dlBtn) dlBtn.onclick = () => runProtocolDownload();
   const clearBtn = rootEl.querySelector("#wbm-proto-clear");
-  if (clearBtn) clearBtn.onclick = () => { protoLog = ""; protoLastVerdict = ""; protoBatch = { list: [], idx: 0, results: [], armed: false, header: "" }; render(); };
+  if (clearBtn) clearBtn.onclick = () => { protoLog = ""; protoLastVerdict = ""; protoMatrixResults = {}; protoBatch = { list: [], idx: 0, results: [], armed: false, header: "" }; render(); };
   const copyOutBtn = rootEl.querySelector("#wbm-proto-copy-out");
   if (copyOutBtn) {
     copyOutBtn.onclick = async () => {
       const ok = await copySafe(protoLog || "");
       toast(ok ? "✅ 已复制输出" : "复制失败");
     };
+  }
+  if (!window.__wbProtoKeyBound) {
+    window.__wbProtoKeyBound = true;
+    window.addEventListener("keydown", (e) => {
+      if (isMiniInactive() || activeTab !== "protocol") return;
+      if (!protoBatch.armed || protoAutoRunning || protoBusy) return;
+      const t = e.target;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
+      if (e.key === " " || e.key === "Enter") {
+        e.preventDefault();
+        stepProtocolBatch();
+      } else if (e.key === "s" || e.key === "S") {
+        e.preventDefault();
+        skipProtocolBatch();
+      }
+    });
   }
 }
 

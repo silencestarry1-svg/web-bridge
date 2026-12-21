@@ -38,7 +38,7 @@ WEBOS_PORT = 18999
 KEEPER_PORT = 18998
 APP_ROOT = Path.home() / "Tools" / "web-bridge"
 DEFENDER_DIR = Path(r"D:\CloudGameBundle\apps\defender\current")
-DEFAULT_BASE_URL = "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/"
+DEFAULT_BASE_URL = "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/"
 PYTHON_EXE = sys.executable
 
 OP_LOCK = threading.Lock()
@@ -326,11 +326,11 @@ def _download_starter_fast(starter_path: Path, clean_base: str) -> str:
     urls = []
     for u in (
         clean_base + "server/start-server.ps1",
-        "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
         "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
         "https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
-        "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
         "https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
+        "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
     ):
         if u not in urls:
             urls.append(u)

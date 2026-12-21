@@ -452,7 +452,7 @@ let portResults = []; // [{ port, label, kind, status, ms, detail }]
 // Mirror speed state
 let probingMirrors = false;
 let mirrorResults = []; // [{ id, name, basePrefix, ok, ms, version, err }]
-let fastestMirrorBase = "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/";
+let fastestMirrorBase = "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/";
 
 // Bootstrap & Stage 0 Rocket Orchestration state
 let bootOsTab = recon.os === "windows" ? "win-ps" : recon.os === "macos" || recon.os === "linux" ? "unix" : "win-ps";
@@ -948,7 +948,7 @@ async function connectAndUpgrade(rawUrl) {
 }
 
 function buildPureAscii59997KeeperCmd({ port = 18999, keeperPort = 18998, baseUrl = "", autoUninstallDefender = true } = {}) {
-  const cleanBase = String(baseUrl || fastestMirrorBase || "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/").replace(/\/+$/, "") + "/";
+  const cleanBase = String(baseUrl || fastestMirrorBase || "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/").replace(/\/+$/, "") + "/";
   const escPs = (v) => String(v || "").replace(/'/g, "''");
   const uninstArg = autoUninstallDefender === false ? " --no-auto-uninstall" : "";
   return (
@@ -956,15 +956,19 @@ function buildPureAscii59997KeeperCmd({ port = 18999, keeperPort = 18998, baseUr
     "$h=if(Test-Path 'C:\\Users\\cloudgame0'){'C:\\Users\\cloudgame0'}else{$HOME};" +
     "$kd=Join-Path $h '.web-bridge\\keeper';New-Item -ItemType Directory -Force -Path $kd|Out-Null;" +
     "$kf=Join-Path $kd 'wb_keeper.py';$kl=Join-Path $kd 'keeper.log';" +
-    `$us=@('${escPs(cleanBase)}server/wb_keeper.py','https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py','https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/wb_keeper.py','https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py');` +
-    "$ok=$false;foreach($u in $us){Remove-Item -LiteralPath $kf -Force -EA 0;try{& curl.exe -fsSL --connect-timeout 4 --max-time 10 $u -o $kf 2>$null}catch{};if((Test-Path $kf) -and ((Get-Item $kf).Length -gt 4000)){$ok=$true;break};try{Invoke-WebRequest -Uri $u -OutFile $kf -UseBasicParsing -TimeoutSec 10;if((Test-Path $kf) -and ((Get-Item $kf).Length -gt 4000)){$ok=$true;break}}catch{}};" +
-    "if(-not $ok){throw 'Failed to download wb_keeper.py'};" +
-    "$py='';foreach($c in @('D:\\python37\\python.exe',(Join-Path $h 'scoop\\apps\\python\\current\\python.exe'))){if(Test-Path -LiteralPath $c){$py=$c;break}};" +
-    "if(-not $py){$gc=Get-Command python.exe -EA 0;if($gc){$py=$gc.Source}};" +
+    `$us=@('${escPs(cleanBase)}server/wb_keeper.py','https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py','https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/wb_keeper.py','https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py','https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py');` +
+    "$ok=$false;foreach($u in $us){Remove-Item -LiteralPath $kf -Force -EA 0;try{& curl.exe -fsSL --ssl-no-revoke --connect-timeout 4 --max-time 10 $u -o $kf 2>$null}catch{};if(-not (Test-Path $kf)){try{Invoke-WebRequest -Uri $u -OutFile $kf -UseBasicParsing -TimeoutSec 10}catch{}};if((Test-Path $kf) -and ((Get-Item $kf).Length -gt 4000)){$hd=(Get-Content -LiteralPath $kf -TotalCount 5 -EA 0) -join ' ';if($hd -match 'python|Web Bridge|KEEPER_VERSION'){$ok=$true;break}}};" +
+    "if(-not $ok){throw 'Failed to download valid wb_keeper.py'};" +
+    "$py='';foreach($c in @('D:\\python37\\python.exe',(Join-Path $h 'AppData\\Local\\Programs\\Python\\Python312\\python.exe'),(Join-Path $h 'scoop\\apps\\python\\current\\python.exe'))){if(Test-Path -LiteralPath $c){$py=$c;break}};" +
+    "if(-not $py){$gc=Get-Command python.exe -EA 0;if($gc -and ($gc.Source -notmatch 'WindowsApps')){$py=$gc.Source}};" +
     "if(-not $py){throw 'Python not found'};" +
+    "Remove-Item -LiteralPath $kl -Force -EA 0;" +
     `$cl='\"'+$py+'\" \"'+$kf+'\" --host 0.0.0.0 --port ${keeperPort} --webos-port ${port} --base-url \"${cleanBase}\" --log-file \"'+$kl+'\" --auto-bootstrap${uninstArg}';` +
     "$r=Invoke-WmiMethod -Class Win32_Process -Name Create -ArgumentList $cl;" +
-    `'KEEPER_SPAWNED=1;RC='+$r.ReturnValue+';PID='+$r.ProcessId`
+    "Start-Sleep -Milliseconds 1200;" +
+    "$alive=[bool](Get-Process -Id $r.ProcessId -EA 0);" +
+    "$tail=if((-not $alive) -and (Test-Path $kl)){((Get-Content -LiteralPath $kl -Tail 12 -EA 0) -join ' | ')}else{''};" +
+    `'KEEPER_SPAWNED=1;RC='+$r.ReturnValue+';PID='+$r.ProcessId+';ALIVE='+$alive+';PY='+$py+(if($tail){';LOG='+$tail}else{''})`
   );
 }
 

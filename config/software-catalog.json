@@ -44,6 +44,26 @@
       "scoop": null
     },
     {
+      "id": "mcloud",
+      "name": "移动云盘 (yun.139.com)",
+      "category": "浏览器与文件",
+      "description": "中国移动云盘 PC 客户端 (v8.7.0 · 官方直链，按需手动勾选)",
+      "defaultChecked": false,
+      "autoLaunch": true,
+      "launchExe": "",
+      "launchArgs": "",
+      "configHint": "官方 yun.mcloud.139.com 直链下载并拉起安装器",
+      "postScript": "",
+      "direct": {
+        "url": "https://yun.mcloud.139.com/mCloudPc/v870/mCloud-8.7.0-001.exe",
+        "type": "EXE",
+        "destFile": "mCloud-Setup.exe",
+        "minBytes": 50000000,
+        "silentArgs": ""
+      },
+      "scoop": null
+    },
+    {
       "id": "qutebrowser",
       "name": "qutebrowser",
       "category": "浏览器与文件",

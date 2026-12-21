@@ -19,6 +19,7 @@
           "default": ["lightwan", "wezterm", "neovim"],
           "options": [
             { "label": "LightWAN (直链)", "value": "lightwan" },
+            { "label": "移动云盘 yun.139.com (直链)", "value": "mcloud" },
             { "label": "qutebrowser v3.7 (直链/Scoop)", "value": "qutebrowser" },
             { "label": "WezTerm + .wezterm.lua (直链/Scoop)", "value": "wezterm" },
             { "label": "Neovim + EDITOR (直链/Scoop)", "value": "neovim" },

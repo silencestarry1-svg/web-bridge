@@ -551,6 +551,30 @@ def do_auto_uninstall_defender(force: bool = False, keep_busy: bool = False):
             OP_PHASE = "idle"
         return DEFENDER_UNINSTALL_STATE
 
+    # Fast pre-check: if Defender services are already absent (not forced), skip the 15s uninstall.ps1 immediately!
+    if not force:
+        pre_rem = _verify_defender_removed()
+        if len(pre_rem) == 0:
+            try:
+                marker.write_text(f"exit=0 ts={int(time.time())} precheck=clean\n", encoding="utf-8")
+            except OSError:
+                pass
+            DEFENDER_UNINSTALL_STATE = {
+                "ran": False,
+                "status": "done",
+                "exitCode": 0,
+                "durationMs": 0,
+                "verified": True,
+                "remainingServices": [],
+                "detail": "预检确认 my_defender/iofilter 服务均不存在，已秒级跳过 uninstall.ps1",
+                "outputTail": "",
+            }
+            _append_op_log("[Keeper] ✅ 预检确认 my_defender/iofilter 服务均不存在，跳过 uninstall.ps1 直接启动 WebOS")
+            if not keep_busy:
+                OP_IN_PROGRESS = False
+                OP_PHASE = "idle"
+            return DEFENDER_UNINSTALL_STATE
+
     with OP_LOCK:
         OP_IN_PROGRESS = True
         OP_PHASE = "uninstalling_defender"
@@ -605,7 +629,9 @@ def do_auto_uninstall_defender(force: bool = False, keep_busy: bool = False):
             rc = -2 if timed_out else proc.wait(timeout=10)
             dur_ms = int((time.time() - t0) * 1000)
             remaining = _verify_defender_removed()
-            ok = (rc == 0) and (len(remaining) == 0)
+            # Some uninstall.ps1 commands (taskkill / sc delete) return non-zero when a service/process is already absent;
+            # treat as success whenever not timed out and no defender services remain!
+            ok = (not timed_out) and (len(remaining) == 0)
             if ok:
                 try:
                     marker.write_text(f"exit={rc} ts={int(time.time())} durMs={dur_ms}\n", encoding="utf-8")

@@ -964,7 +964,7 @@ function buildPureAscii59997KeeperCmd({ port = 18999, keeperPort = 18998, baseUr
     "if(-not $py){throw 'Python not found'};" +
     "Remove-Item -LiteralPath $kl -Force -EA 0;" +
     `$cl='\"'+$py+'\" \"'+$kf+'\" --host 0.0.0.0 --port ${keeperPort} --webos-port ${port} --base-url \"${cleanBase}\" --log-file \"'+$kl+'\" --auto-bootstrap${uninstArg}';` +
-    "$r=Invoke-WmiMethod -Class Win32_Process -Name Create -ArgumentList $cl;" +
+    "$si=([wmiclass]'Win32_ProcessStartup').CreateInstance();$si.ShowWindow=0;$r=([wmiclass]'Win32_Process').Create($cl,$null,$si);" +
     "Start-Sleep -Milliseconds 1200;" +
     "$alive=[bool](Get-Process -Id $r.ProcessId -EA 0);" +
     "$tail=if((-not $alive) -and (Test-Path $kl)){((Get-Content -LiteralPath $kl -Tail 12 -EA 0) -join ' | ')}else{''};" +

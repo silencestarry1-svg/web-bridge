@@ -22,6 +22,7 @@ import concurrent.futures
 import ctypes
 import glob
 import gzip
+import hashlib
 import http.server
 import json
 import mimetypes
@@ -2682,6 +2683,221 @@ def _read_locked_file_bytes(fp: Path, max_bytes: int = 256 * 1024 * 1024):
     return None
 
 
+def _mcloud_encode_uri_component(s: str) -> str:
+    r = urllib.parse.quote(s, safe="-_.!~*'()")
+    return r
+
+
+def _mcloud_cal_sign(body_str: str, ts: str, rand_str: str) -> str:
+    enc = _mcloud_encode_uri_component(body_str)
+    sorted_str = "".join(sorted(enc))
+    b64 = base64.b64encode(sorted_str.encode("utf-8")).decode("ascii")
+    h1 = hashlib.md5(b64.encode("utf-8")).hexdigest()
+    h2 = hashlib.md5(f"{ts}:{rand_str}".encode("utf-8")).hexdigest()
+    return hashlib.md5((h1 + h2).encode("utf-8")).hexdigest().upper()
+
+
+def _mcloud_parse_credential(raw_cred: str):
+    """Accept either:
+    - Full browser Cookie string containing `authorization=...` (or `Basic ...`)
+    - Raw `Authorization: Basic <token>` header value
+    - Bare base64 token `<token>`
+    Returns (basic_token_without_prefix, raw_cookie_header).
+    """
+    s = str(raw_cred or "").strip()
+    if not s:
+        raise ValueError("未提供移动云盘 (yun.139.com) 登录凭据，请先解锁密文保险箱并配置 Cookie / Authorization")
+    cookie_hdr = ""
+    token = ""
+    if s.lower().startswith("authorization:"):
+        s = s.split(":", 1)[1].strip()
+    if s.lower().startswith("cookie:"):
+        s = s.split(":", 1)[1].strip()
+    if ";" in s or "=" in s:
+        # Check if it's a cookie string containing authorization=...
+        cookie_hdr = s
+        m = re.search(r"(?:^|;\s*)(?:authorization|Authorization)\s*=\s*([^;]+)", s)
+        if m:
+            token = urllib.parse.unquote(m.group(1).strip().strip('"'))
+        elif s.lower().startswith("basic "):
+            token = s
+            cookie_hdr = ""
+        else:
+            # Some users paste bare base64 containing '=' padding
+            if re.fullmatch(r"[A-Za-z0-9+/=_-]{20,}", s):
+                token = s
+                cookie_hdr = ""
+    else:
+        token = s
+    if token.lower().startswith("basic "):
+        token = token[6:].strip()
+    if not token:
+        raise ValueError(
+            "未能从 Cookie 中提取 authorization 字段。请在 yun.139.com 登录后按 F12 → Network 复制任意 hcy/file/list 请求头里的 Authorization (Basic ...) 或含 authorization= 的完整 Cookie"
+        )
+    return token, cookie_hdr
+
+
+def _mcloud_api_post(pathname: str, payload: dict, token: str, cookie_hdr: str = "") -> dict:
+    url = "https://personal-kd-njs.yun.139.com/hcy" + pathname
+    body_str = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    rand_str = uuid.uuid4().hex[:16]
+    sign = _mcloud_cal_sign(body_str, ts, rand_str)
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "Content-Type": "application/json;charset=UTF-8",
+        "Authorization": "Basic " + token,
+        "Caller": "web",
+        "Cms-Device": "default",
+        "Mcloud-Channel": "1000101",
+        "Mcloud-Client": "10701",
+        "Mcloud-Route": "001",
+        "Mcloud-Sign": f"{ts},{rand_str},{sign}",
+        "Mcloud-Version": "7.14.0",
+        "x-DeviceInfo": "||9|7.14.0|chrome|120.0.0.0|||windows 10||zh-CN|||",
+        "x-huawei-channelSrc": "10000034",
+        "x-inner-ntwk": "2",
+        "x-m4c-caller": "PC",
+        "x-m4c-src": "10002",
+        "x-SvcType": "1",
+        "X-Yun-Api-Version": "v1",
+        "X-Yun-App-Channel": "10000034",
+        "X-Yun-Channel-Source": "10000034",
+        "X-Yun-Client-Info": "||9|7.14.0|chrome|120.0.0.0|||windows 10||zh-CN|||dW5kZWZpbmVk||",
+        "X-Yun-Module-Type": "100",
+        "X-Yun-Svc-Type": "1",
+        "Origin": "https://yun.139.com",
+        "Referer": "https://yun.139.com/",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+    }
+    if cookie_hdr:
+        headers["Cookie"] = cookie_hdr
+    req = urllib.request.Request(url, data=body_str.encode("utf-8"), headers=headers, method="POST")
+    ctx = ssl._create_unverified_context()
+    with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    obj = json.loads(raw)
+    if not obj.get("success"):
+        code = obj.get("code") or ""
+        msg = obj.get("message") or obj.get("desc") or raw[:240]
+        raise RuntimeError(f"移动云盘接口错误 ({code}): {msg}")
+    return obj.get("data") or {}
+
+
+def mcloud_upload_file(file_path: str, credential: str, parent_file_id: str = "/") -> dict:
+    """Direct streaming upload of a local file to China Mobile Cloud Drive (yun.139.com personal_new API)."""
+    fp = Path(str(file_path or "").strip())
+    if not fp.is_file():
+        raise FileNotFoundError(f"文件不存在: {fp}")
+    token, cookie_hdr = _mcloud_parse_credential(credential)
+    parent_id = str(parent_file_id or "/").strip() or "/"
+    t0 = time.monotonic()
+    size = fp.stat().st_size
+
+    # 1. Compute SHA-256 in 1MB chunks
+    h = hashlib.sha256()
+    with open(str(fp), "rb") as fh:
+        while True:
+            buf = fh.read(1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    full_hash = h.hexdigest()
+
+    # 2. Build partInfos (100 MB per part, matching 139 personal_new spec)
+    part_size = 100 * 1024 * 1024
+    num_parts = max(1, (size + part_size - 1) // part_size)
+    part_infos = []
+    for idx in range(num_parts):
+        offset = idx * part_size
+        bsize = min(part_size, max(0, size - offset))
+        part_infos.append({
+            "partNumber": idx + 1,
+            "partSize": bsize,
+            "parallelHashCtx": {"partOffset": offset},
+        })
+
+    create_payload = {
+        "contentHash": full_hash,
+        "contentHashAlgorithm": "SHA256",
+        "contentType": "application/octet-stream",
+        "parallelUpload": False,
+        "partInfos": part_infos[:100],
+        "size": size,
+        "parentFileId": parent_id,
+        "name": fp.name,
+        "type": "file",
+        "fileRenameMode": "auto_rename",
+    }
+    data = _mcloud_api_post("/file/create", create_payload, token, cookie_hdr)
+    file_id = str(data.get("fileId") or "")
+    upload_id = str(data.get("uploadId") or "")
+    if data.get("exist") or data.get("rapidUpload") or not data.get("partInfos"):
+        return {
+            "ok": True,
+            "fileName": fp.name,
+            "size": size,
+            "fileId": file_id,
+            "rapidUpload": True,
+            "durationMs": int((time.monotonic() - t0) * 1000),
+        }
+
+    # 3. Upload parts via PUT to returned uploadUrls
+    ctx = ssl._create_unverified_context()
+    url_map = {int(p["partNumber"]): str(p.get("uploadUrl") or "") for p in (data.get("partInfos") or []) if p.get("uploadUrl")}
+    # Fetch remaining part URLs in batches of 100 if file > 10GB
+    for batch_start in range(100, len(part_infos), 100):
+        batch = part_infos[batch_start:batch_start + 100]
+        u_data = _mcloud_api_post("/file/getUploadUrl", {
+            "fileId": file_id,
+            "uploadId": upload_id,
+            "partInfos": batch,
+        }, token, cookie_hdr)
+        for p in (u_data.get("partInfos") or []):
+            if p.get("uploadUrl"):
+                url_map[int(p["partNumber"])] = str(p["uploadUrl"])
+
+    with open(str(fp), "rb") as fh:
+        for pinfo in part_infos:
+            pnum = int(pinfo["partNumber"])
+            psize = int(pinfo["partSize"])
+            up_url = url_map.get(pnum)
+            if not up_url:
+                raise RuntimeError(f"缺少分片 #{pnum} 的上传地址")
+            chunk_bytes = fh.read(psize)
+            put_req = urllib.request.Request(
+                up_url,
+                data=chunk_bytes,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": str(len(chunk_bytes)),
+                },
+                method="PUT",
+            )
+            with urllib.request.urlopen(put_req, timeout=300, context=ctx) as put_resp:
+                if put_resp.status not in (200, 201, 204):
+                    raise RuntimeError(f"分片 #{pnum} 上传失败 HTTP {put_resp.status}")
+
+    # 4. Complete upload
+    _mcloud_api_post("/file/complete", {
+        "contentHash": full_hash,
+        "contentHashAlgorithm": "SHA256",
+        "fileId": file_id,
+        "uploadId": upload_id,
+    }, token, cookie_hdr)
+
+    return {
+        "ok": True,
+        "fileName": fp.name,
+        "size": size,
+        "fileId": file_id,
+        "rapidUpload": False,
+        "parts": num_parts,
+        "durationMs": int((time.monotonic() - t0) * 1000),
+    }
+
+
 def compress_paths(raw_paths, output_path: str = "", fmt: str = "zip", password: str = "") -> dict:
     if not isinstance(raw_paths, list) or not raw_paths:
         raise ValueError("请至少选择一个要压缩的文件或文件夹")
@@ -4232,6 +4448,42 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                 ACTIVE_TASKS.pop(task_id, None)
 
     def _handle_api_post(self, path: str, qs: dict):
+        if path == "/api/fs/upload-chunk":
+            dir_path = str((qs.get("dir") or [str(get_downloads_dir())])[0]).strip()
+            name = os.path.basename(str((qs.get("name") or [""])[0]).strip())
+            offset = int((qs.get("offset") or ["0"])[0] or "0")
+            done = str((qs.get("done") or ["0"])[0]).lower() in ("1", "true", "yes")
+            if not name:
+                self._send_json(400, {"ok": False, "error": "name is required"})
+                return
+            dest_dir = Path(dir_path)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / name
+            tmp_dest = dest_dir / (name + ".wbpart")
+            length = int(self.headers.get("Content-Length") or "0")
+            mode = "wb" if offset == 0 else "r+b"
+            if offset > 0 and not tmp_dest.is_file():
+                mode = "wb"
+            written = 0
+            with open(str(tmp_dest), mode) as fh:
+                if offset > 0 and mode == "r+b":
+                    fh.seek(offset)
+                rem = length
+                while rem > 0:
+                    chunk = self.rfile.read(min(65536, rem))
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    written += len(chunk)
+                    rem -= len(chunk)
+            if done:
+                os.replace(str(tmp_dest), str(dest))
+                final_size = dest.stat().st_size if dest.is_file() else offset + written
+                self._send_json(200, {"ok": True, "done": True, "path": str(dest), "size": final_size, "written": written})
+            else:
+                self._send_json(200, {"ok": True, "done": False, "offset": offset + written, "written": written})
+            return
+
         if path == "/api/exec/stream":
             body = self._read_json_body()
             self._handle_exec_stream(body)
@@ -4345,6 +4597,15 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             raw_bytes = base64.b64decode(b64)
             dest.write_bytes(raw_bytes)
             self._send_json(200, {"ok": True, "path": str(dest), "size": len(raw_bytes)})
+            return
+
+        if path == "/api/mcloud/upload":
+            res = mcloud_upload_file(
+                file_path=str(body.get("path") or ""),
+                credential=str(body.get("credential") or ""),
+                parent_file_id=str(body.get("parentFileId") or "/"),
+            )
+            self._send_json(200, res)
             return
 
         if path == "/api/fs/mkdir":

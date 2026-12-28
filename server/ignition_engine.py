@@ -123,11 +123,11 @@ class IgnitionOrchestrator:
 
     def _save_profile(self, cfg: dict, deploy_profile: dict):
         try:
-            # Never persist raw outbound SSH private key to disk!
+            # Never persist raw outbound SSH private key or mcloudCookie to disk!
             safe_dp = {
                 k: v
                 for k, v in (deploy_profile or {}).items()
-                if k not in ("sshClientPrivateKey",)
+                if k not in ("sshClientPrivateKey", "mcloudCookie")
             }
             payload = {
                 "updatedAt": int(time.time() * 1000),

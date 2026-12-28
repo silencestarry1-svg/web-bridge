@@ -618,7 +618,7 @@ export function createWebOsView({
         vaultUnlocked = false;
         vaultPassDraft = "";
         clearSessionVaultPass();
-        store.updateDeployProfile({ tsAuthKey: "", githubToken: "" }, true);
+        store.updateDeployProfile({ tsAuthKey: "", githubToken: "", mcloudCookie: "" }, true);
         render();
       };
     }
@@ -728,6 +728,17 @@ export function createWebOsView({
           </div>
         </div>
 
+        <div style="display:grid;grid-template-columns:1fr 180px;gap:8px;margin-top:8px">
+          <div class="param-field">
+            <label for="bp-mcloud-cookie">☁️ 移动云盘 (yun.139.com) 登录 Cookie / Authorization（随主口令加密存入 vault.enc.json；解锁后可在「📁 文件」一键直传云盘）</label>
+            <input type="password" id="bp-mcloud-cookie" value="${escapeHtml(dp.mcloudCookie || "")}" placeholder="粘贴 Basic ... 或含 authorization= 的 Cookie（填完点下方加密同步到 GitHub）" autocomplete="off" spellcheck="false" />
+          </div>
+          <div class="param-field">
+            <label for="bp-mcloud-dir">云盘目标目录 ID（默认 /）</label>
+            <input type="text" id="bp-mcloud-dir" value="${escapeHtml(dp.mcloudParentDirId || "/")}" placeholder="/" spellcheck="false" />
+          </div>
+        </div>
+
         <div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border-subtle)">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
             <span style="font-size:12px;font-weight:600;color:var(--text-secondary)">📦 通用 Stage 1 Mini 点火命令（免 59997 · 任意电脑 / 其他云沙箱通用）</span>
@@ -795,6 +806,12 @@ export function createWebOsView({
 
     const sshCfg = box.querySelector("#bp-ssh-config");
     if (sshCfg) sshCfg.oninput = () => store.updateDeployProfile({ sshConfig: sshCfg.value }, false);
+
+    const mcCookie = box.querySelector("#bp-mcloud-cookie");
+    if (mcCookie) mcCookie.oninput = () => store.updateDeployProfile({ mcloudCookie: mcCookie.value.trim() }, false);
+
+    const mcDir = box.querySelector("#bp-mcloud-dir");
+    if (mcDir) mcDir.oninput = () => store.updateDeployProfile({ mcloudParentDirId: mcDir.value.trim() || "/" }, false);
 
     box.querySelectorAll("[data-mini-tab]").forEach((btn) => {
       btn.onclick = () => {

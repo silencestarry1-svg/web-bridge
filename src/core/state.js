@@ -50,7 +50,9 @@ export const DEFAULT_DEPLOY_PROFILE = {
   postScript: "",
   githubToken: "",
   githubRepo: "silencestarry1-svg/web-bridge",
-  githubBranch: "main"
+  githubBranch: "main",
+  mcloudCookie: "",
+  mcloudParentDirId: "/"
 };
 
 const DEFAULT_PERSISTED = {

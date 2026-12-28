@@ -692,7 +692,8 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
             <input type="search" id="fs-filter" class="fs-path-input" style="max-width:210px" value="${escapeHtml(filterText)}" placeholder="过滤当前目录文件名..." />
             <button type="button" class="btn btn-ghost btn-xs" id="fs-new-file">＋ 新建文件</button>
             <button type="button" class="btn btn-ghost btn-xs" id="fs-new-dir">＋ 新建文件夹</button>
-            <button type="button" class="btn btn-ghost btn-xs" id="fs-upload-btn">⬆ 上传文件</button>
+            <button type="button" class="btn btn-ghost btn-xs" id="fs-upload-btn" title="4MB 分片流式上传，支持大文件">⬆ 分片上传</button>
+            <span id="fs-upload-progress" style="font-size:11.5px;color:var(--accent);font-family:var(--font-mono)"></span>
             <button type="button" class="btn ${selectedEntries.length ? "btn-primary" : "btn-secondary"} btn-xs" id="fs-compress-sel" title="${selectedEntries.length ? `打包压缩已勾选的 ${selectedEntries.length} 项` : "勾选文件/文件夹批量压缩，或直接打包当前目录全部内容"}">
               🗜️ ${selectedEntries.length ? `压缩选中 (${selectedEntries.length})` : "压缩打包"}
             </button>
@@ -755,6 +756,7 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
                                     ${canEdit && e.size < 2097152 ? `<button type="button" class="btn btn-ghost btn-xs" data-edit-idx="${idx}">✏️ 编辑</button>` : ""}
                                     ${canRun ? `<button type="button" class="btn btn-primary btn-xs" data-run-idx="${idx}">▶ 运行</button>` : ""}
                                     <button type="button" class="btn btn-ghost btn-xs" data-compress-idx="${idx}" title="压缩此项">🗜️</button>
+                                    ${!e.isDir ? `<button type="button" class="btn btn-ghost btn-xs" data-mcloud-idx="${idx}" title="用保险箱加密凭据直接上传到移动云盘 (yun.139.com)">☁️</button>` : ""}
                                     ${!e.isDir ? `<a class="btn btn-ghost btn-xs" href="${escapeHtml(getAgentDownloadUrl(s.agentBaseUrl, s.agentToken, e.path))}" target="_blank" title="下载">⬇</a>` : ""}
                                     <button type="button" class="btn btn-ghost btn-xs" data-ren-idx="${idx}" title="重命名">✎</button>
                                     <button type="button" class="btn btn-ghost btn-xs" data-del-idx="${idx}" title="删除" style="color:#dc2626">🗑</button>
@@ -835,27 +837,83 @@ export function createFilesView({ container, store, onRunInTerminal, onOpenTermi
     };
 
     const upInput = container.querySelector("#fs-upload-input");
+    const upProgEl = container.querySelector("#fs-upload-progress");
     container.querySelector("#fs-upload-btn").onclick = () => upInput.click();
-    upInput.onchange = () => {
+    upInput.onchange = async () => {
       const file = upInput.files && upInput.files[0];
       if (!file) return;
-      const reader = new FileReader();
-      reader.onload = async () => {
-        const b64 = String(reader.result || "").split(",")[1] || "";
-        try {
-          const res = await agentPost(s.agentBaseUrl, s.agentToken, "/api/fs/upload", {
+      upInput.value = "";
+      const CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB raw binary streaming chunks
+      const base = String(s.agentBaseUrl || "").replace(/\/+$/, "");
+      const headers = { "Content-Type": "application/octet-stream" };
+      if (s.agentToken) headers["X-WB-Token"] = s.agentToken;
+      const t0 = performance.now();
+      let offset = 0;
+      try {
+        do {
+          const end = Math.min(file.size, offset + CHUNK_SIZE);
+          const done = end >= file.size;
+          const slice = file.slice(offset, end);
+          const qs = new URLSearchParams({
             dir: curPath,
             name: file.name,
-            base64: b64
+            offset: String(offset),
+            done: done ? "1" : "0"
           });
-          showToast(`✅ 上传成功: ${file.name} (${formatBytes(res.size)})`);
-          loadDir(curPath);
+          if (upProgEl) {
+            const pct = file.size > 0 ? Math.min(99, Math.round((offset / file.size) * 100)) : 100;
+            upProgEl.textContent = `⬆ ${file.name} ${pct}% (${formatBytes(offset)}/${formatBytes(file.size)})`;
+          }
+          const resp = await fetch(`${base}/api/fs/upload-chunk?${qs.toString()}`, {
+            method: "POST",
+            headers,
+            body: slice
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            throw new Error(data.error || `HTTP ${resp.status}`);
+          }
+          offset = end;
+        } while (offset < file.size);
+        const secs = Math.max(0.1, (performance.now() - t0) / 1000);
+        const speed = formatBytes(Math.round(file.size / secs)) + "/s";
+        if (upProgEl) upProgEl.textContent = "";
+        showToast(`✅ 分片上传完成: ${file.name} (${formatBytes(file.size)} · ${speed})`, 4200);
+        loadDir(curPath);
+      } catch (err) {
+        if (upProgEl) upProgEl.textContent = "";
+        showToast("❌ 上传失败: " + err.message, 4500);
+      }
+    };
+
+    container.querySelectorAll("[data-mcloud-idx]").forEach((btn) => {
+      btn.onclick = async () => {
+        const entry = visibleEntries[Number(btn.getAttribute("data-mcloud-idx"))];
+        if (!entry || entry.isDir) return;
+        const curState = store.getState();
+        const dp = curState.deployProfile || {};
+        const cred = String(dp.mcloudCookie || "").trim();
+        if (!cred) {
+          showToast("⚠️ 尚未解锁或配置移动云盘 Cookie！请前往「🚀 WebOS → 密文保险箱」解锁并在蓝图填写 yun.139.com Cookie/Authorization", 5500);
+          return;
+        }
+        btn.disabled = true;
+        showToast(`☁️ 正在直传移动云盘: ${entry.name} (${formatBytes(entry.size)})...`, 4000);
+        try {
+          const res = await agentPost(curState.agentBaseUrl, curState.agentToken, "/api/mcloud/upload", {
+            path: entry.path,
+            credential: cred,
+            parentFileId: dp.mcloudParentDirId || "/"
+          });
+          const tag = res.rapidUpload ? "⚡ 秒传成功" : `✅ 上传成功 (${res.parts || 1} 分片)`;
+          showToast(`☁️ ${tag}: ${res.fileName} (${formatBytes(res.size)} · ${(res.durationMs / 1000).toFixed(1)}s)`, 5200);
         } catch (err) {
-          showToast("上传失败: " + err.message);
+          showToast("❌ 移动云盘上传失败: " + err.message, 5500);
+        } finally {
+          btn.disabled = false;
         }
       };
-      reader.readAsDataURL(file);
-    };
+    });
 
     const checkAllEl = container.querySelector("#fs-check-all");
     if (checkAllEl) {

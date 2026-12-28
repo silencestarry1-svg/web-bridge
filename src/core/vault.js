@@ -596,7 +596,9 @@ export function buildVaultDataFromState(state, { includeGithubToken = true, gith
       postScript: dp.postScript || "",
       githubToken: effGhToken,
       githubRepo: effGhRepo,
-      githubBranch: effGhBranch
+      githubBranch: effGhBranch,
+      mcloudCookie: dp.mcloudCookie || "",
+      mcloudParentDirId: dp.mcloudParentDirId || "/"
     },
     ignitionConfig: {
       enableKernel: ic.enableKernel !== false,

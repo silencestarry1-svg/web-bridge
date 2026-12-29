@@ -102,6 +102,8 @@ export function createWebOsView({
   let deployPort = 18999;
   let sshTunnel = null;
   let tunnelBusy = false;
+  let frpcState = null;
+  let frpcBusy = false;
   let tailPath = "";
   let tailFilter = "";
   let tailText = "";
@@ -188,16 +190,18 @@ export function createWebOsView({
       render();
     }
     try {
-      const [mRes, iRes, jRes, sRes, pRes, tRes] = await Promise.all([
+      const [mRes, iRes, jRes, sRes, pRes, tRes, fRes] = await Promise.all([
         agentGet(s.agentBaseUrl, s.agentToken, "/api/system/metrics").catch(() => null),
         fetchIgnitionStatus(s.agentBaseUrl, s.agentToken).catch(() => null),
         agentGet(s.agentBaseUrl, s.agentToken, "/api/jobs").catch(() => ({ jobs: [] })),
         agentGet(s.agentBaseUrl, s.agentToken, "/api/services").catch(() => ({ services: [] })),
         agentGet(s.agentBaseUrl, s.agentToken, "/api/plugins").catch(() => ({ plugins: [] })),
-        agentGet(s.agentBaseUrl, s.agentToken, "/api/ssh/reverse-tunnel").catch(() => null)
+        agentGet(s.agentBaseUrl, s.agentToken, "/api/ssh/reverse-tunnel").catch(() => null),
+        agentGet(s.agentBaseUrl, s.agentToken, "/api/frpc/status").catch(() => null)
       ]);
       metrics = mRes;
       sshTunnel = tRes && tRes.ok ? tRes : sshTunnel;
+      frpcState = fRes && fRes.ok ? fRes : frpcState;
       if (iRes && iRes.ok) {
         ignition = iRes;
         if (iRes.logTail) ignLogText = iRes.logTail;
@@ -618,7 +622,7 @@ export function createWebOsView({
         vaultUnlocked = false;
         vaultPassDraft = "";
         clearSessionVaultPass();
-        store.updateDeployProfile({ tsAuthKey: "", githubToken: "", mcloudCookie: "" }, true);
+        store.updateDeployProfile({ tsAuthKey: "", githubToken: "", mcloudCookie: "", frpToken: "" }, true);
         render();
       };
     }
@@ -739,6 +743,21 @@ export function createWebOsView({
           </div>
         </div>
 
+        <div style="display:grid;grid-template-columns:180px 95px 1fr;gap:8px;margin-top:8px">
+          <div class="param-field">
+            <label for="bp-frp-addr">🌐 frps 服务器地址</label>
+            <input type="text" id="bp-frp-addr" value="${escapeHtml(dp.frpServerAddr || "20.89.120.152")}" placeholder="20.89.120.152" spellcheck="false" />
+          </div>
+          <div class="param-field">
+            <label for="bp-frp-port">frps 端口</label>
+            <input type="number" id="bp-frp-port" value="${escapeHtml(dp.frpServerPort || 7000)}" min="1" max="65535" />
+          </div>
+          <div class="param-field">
+            <label for="bp-frp-token">🔐 frps 认证 Token（加密存入 vault.enc.json，TLS 自动重连转发 18999/18998/2222）</label>
+            <input type="password" id="bp-frp-token" value="${escapeHtml(dp.frpToken || "")}" placeholder="解锁保险箱自动载入..." autocomplete="off" spellcheck="false" />
+          </div>
+        </div>
+
         <div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border-subtle)">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:6px">
             <span style="font-size:12px;font-weight:600;color:var(--text-secondary)">📦 通用 Stage 1 Mini 点火命令（免 59997 · 任意电脑 / 其他云沙箱通用）</span>
@@ -812,6 +831,15 @@ export function createWebOsView({
 
     const mcDir = box.querySelector("#bp-mcloud-dir");
     if (mcDir) mcDir.oninput = () => store.updateDeployProfile({ mcloudParentDirId: mcDir.value.trim() || "/" }, false);
+
+    const frpAddr = box.querySelector("#bp-frp-addr");
+    if (frpAddr) frpAddr.oninput = () => store.updateDeployProfile({ frpServerAddr: frpAddr.value.trim() || "20.89.120.152" }, false);
+
+    const frpPort = box.querySelector("#bp-frp-port");
+    if (frpPort) frpPort.oninput = () => store.updateDeployProfile({ frpServerPort: Number(frpPort.value) || 7000 }, false);
+
+    const frpTok = box.querySelector("#bp-frp-token");
+    if (frpTok) frpTok.oninput = () => store.updateDeployProfile({ frpToken: frpTok.value.trim() }, false);
 
     box.querySelectorAll("[data-mini-tab]").forEach((btn) => {
       btn.onclick = () => {
@@ -1229,6 +1257,9 @@ export function createWebOsView({
               }
               <button type="button" class="btn ${sshTunnel && sshTunnel.running ? "btn-success" : "btn-secondary"} btn-xs" id="wos-ssh-tunnel" ${tunnelBusy ? "disabled" : ""} title="使用保险箱加密私钥临时握手建立 flyjp 反向隧道 (R:18999/18998/2222)，连上后立即覆写销毁本机私钥">
                 ${tunnelBusy ? "⏳ 隧道握手中..." : sshTunnel && sshTunnel.running ? "🟢 反向隧道在线 · 断开" : "🚇 反向隧道 (flyjp)"}
+              </button>
+              <button type="button" class="btn ${frpcState && frpcState.running ? "btn-success" : "btn-secondary"} btn-xs" id="wos-frpc-btn" ${frpcBusy ? "disabled" : ""} title="自动拉取 frpc 并以 TLS + Token 自动重连至 VPS frps (R:18999/18998/2222)">
+                ${frpcBusy ? "⏳ frpc 启动中..." : frpcState && frpcState.running ? (frpcState.status === "connected" ? "🟢 frpc 在线 · 断开" : "🟡 frpc 重连中 · 停止") : "🚀 frpc 隧道"}
               </button>
               <button type="button" class="btn btn-secondary btn-xs" id="wos-run-doctor">🩺 沙箱体检</button>
               <button type="button" class="btn btn-ghost btn-xs" id="wos-toggle-bp">${showBlueprint ? "▲ 收起蓝图" : "⚙️ 点火蓝图 & Mini 命令"}</button>
@@ -1685,6 +1716,81 @@ export function createWebOsView({
           return;
         }
         await launchReverseTunnel();
+      };
+    }
+
+    const frpcBtn = container.querySelector("#wos-frpc-btn");
+    if (frpcBtn) {
+      const launchFrpc = async () => {
+        const curState = store.getState();
+        const dp = curState.deployProfile || {};
+        const tok = String(dp.frpToken || "").trim();
+        if (!tok) {
+          showToast("❌ 当前保险箱中未包含 frps Token，请检查 vault.enc.json 或蓝图配置", 4200);
+          return;
+        }
+        frpcBusy = true;
+        render();
+        showToast("🚀 正在启动 frpc (TLS 自动重连，首次会自动下载 frpc.exe)...", 3500);
+        try {
+          const res = await agentPost(curState.agentBaseUrl, curState.agentToken, "/api/frpc/start", {
+            serverAddr: dp.frpServerAddr || "20.89.120.152",
+            serverPort: Number(dp.frpServerPort) || 7000,
+            token: tok,
+            remoteWebosPort: 18999,
+            remoteKeeperPort: 18998,
+            remoteSshPort: 2222
+          });
+          frpcState = res;
+          if (onShowOutputInTerminal) {
+            onShowOutputInTerminal(
+              `🚀 frpc 隧道 (${res.serverAddr}:${res.serverPort})`,
+              `${res.detail || ""}\n\n主力机拉回命令:\n${res.localClientCmd || ""}\n\n--- frpc 日志 ---\n${res.logTail || ""}`
+            );
+          }
+          showToast(res.status === "connected" ? "✅ frpc 已连通 VPS！(TLS 自动重连)" : `🟡 ${res.detail || "frpc 后台重连中"}`, 4500);
+        } catch (err) {
+          showToast("❌ frpc 启动失败: " + err.message, 4500);
+          const st = await agentGet(curState.agentBaseUrl, curState.agentToken, "/api/frpc/status").catch(() => null);
+          if (st) {
+            frpcState = st;
+            if (onShowOutputInTerminal && st.logTail) {
+              onShowOutputInTerminal("🚀 frpc 诊断日志", `${st.detail || ""}\n\n${st.logTail}`);
+            }
+          }
+        } finally {
+          frpcBusy = false;
+          render();
+        }
+      };
+
+      frpcBtn.onclick = async () => {
+        if (frpcState && frpcState.running) {
+          frpcBusy = true;
+          render();
+          try {
+            const res = await agentPost(s.agentBaseUrl, s.agentToken, "/api/frpc/stop", {});
+            frpcState = res;
+            showToast("⏹ frpc 隧道已停止");
+          } catch (err) {
+            showToast("停止失败: " + err.message, 3200);
+          } finally {
+            frpcBusy = false;
+            render();
+          }
+          return;
+        }
+        const dp = store.getState().deployProfile || {};
+        if (!String(dp.frpToken || "").trim()) {
+          openQuickVaultUnlockModal({
+            title: "🚀 解锁密文保险箱并启动 frpc 隧道",
+            subtitle: "输入主口令解密 frps Token，立即建立 TLS 加密自动重连隧道 (R:18999/18998/2222)。",
+            actionLabel: "🔓 解密并启动 frpc",
+            onUnlocked: launchFrpc
+          });
+          return;
+        }
+        await launchFrpc();
       };
     }
 

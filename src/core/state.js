@@ -52,7 +52,10 @@ export const DEFAULT_DEPLOY_PROFILE = {
   githubRepo: "silencestarry1-svg/web-bridge",
   githubBranch: "main",
   mcloudCookie: "",
-  mcloudParentDirId: "/"
+  mcloudParentDirId: "/",
+  frpServerAddr: "20.89.120.152",
+  frpServerPort: 7000,
+  frpToken: ""
 };
 
 const DEFAULT_PERSISTED = {

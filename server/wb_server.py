@@ -1734,6 +1734,255 @@ def tailscale_netcheck() -> dict:
 
 # ── Ephemeral-Key SSH Reverse Tunnel Manager (write key -> connect -> shred key!) ──
 SSH_TUNNEL_LOCK = threading.Lock()
+FRPC_LOCK = threading.Lock()
+FRPC_STATE = {
+    "proc": None,
+    "status": "idle",  # idle | connecting | connected | failed | stopped
+    "serverAddr": "20.89.120.152",
+    "serverPort": 7000,
+    "startedAt": None,
+    "detail": "",
+    "logs": [],
+}
+
+
+def _find_or_install_frpc_exe(home: Path, log_cb=None) -> str:
+    def _emit(msg: str):
+        if callable(log_cb):
+            log_cb(msg)
+
+    candidates = [
+        home / "scoop" / "shims" / "frpc.exe",
+        home / "scoop" / "apps" / "frp" / "current" / "frpc.exe",
+        home / "Tools" / "frp" / "frpc.exe",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    found = shutil.which("frpc.exe") or shutil.which("frpc")
+    if found:
+        return found
+
+    # Auto-download official frp Windows amd64 portable binary via China GitHub mirrors
+    ver = "0.61.1"
+    raw_url = f"https://github.com/fatedier/frp/releases/download/v{ver}/frp_{ver}_windows_amd64.zip"
+    urls = [
+        "https://gh-proxy.com/" + raw_url,
+        "https://ghproxy.net/" + raw_url,
+        "https://ghfast.top/" + raw_url,
+        raw_url,
+    ]
+    dl_dir = get_downloads_dir()
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    zip_dest = dl_dir / f"frp_{ver}_windows_amd64.zip"
+    _emit(f"未检测到 frpc.exe，正在自动拉取便携版 frp v{ver}...")
+    download_file_robust(urls, zip_dest, expected_type="ZIP", min_bytes=2000000, log_cb=_emit)
+    dest_dir = home / "Tools" / "frp"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(str(zip_dest), "r") as zf:
+        for member in zf.namelist():
+            if member.lower().endswith("frpc.exe"):
+                (dest_dir / "frpc.exe").write_bytes(zf.read(member))
+                break
+    frpc_exe = dest_dir / "frpc.exe"
+    if not frpc_exe.is_file():
+        raise RuntimeError("解压 frp 压缩包后未找到 frpc.exe")
+    _emit(f"✅ frpc.exe 便携版就绪: {frpc_exe}")
+    return str(frpc_exe)
+
+
+def get_frpc_status() -> dict:
+    with FRPC_LOCK:
+        proc = FRPC_STATE.get("proc")
+        running = bool(proc is not None and proc.poll() is None)
+        st = FRPC_STATE.get("status") or "idle"
+        if st in ("connecting", "connected") and not running:
+            st = "stopped"
+            FRPC_STATE["status"] = st
+        return {
+            "ok": True,
+            "running": running,
+            "status": st,
+            "serverAddr": FRPC_STATE.get("serverAddr") or "20.89.120.152",
+            "serverPort": int(FRPC_STATE.get("serverPort") or 7000),
+            "pid": proc.pid if running else None,
+            "startedAt": FRPC_STATE.get("startedAt"),
+            "detail": FRPC_STATE.get("detail") or "",
+            "logTail": "\n".join((FRPC_STATE.get("logs") or [])[-80:]),
+            "localClientCmd": "ssh -N wb  # 本机访问 http://127.0.0.1:28999 & http://127.0.0.1:28998，SSH 用 ssh migu",
+        }
+
+
+def stop_frpc() -> dict:
+    with FRPC_LOCK:
+        proc = FRPC_STATE.get("proc")
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=4)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        FRPC_STATE["proc"] = None
+        FRPC_STATE["status"] = "stopped"
+        FRPC_STATE["detail"] = "frpc 隧道已停止"
+    return get_frpc_status()
+
+
+def start_frpc(
+    server_addr: str = "20.89.120.152",
+    server_port: int = 7000,
+    token: str = "",
+    local_webos_port: int = 18999,
+    local_keeper_port: int = 18998,
+    local_ssh_port: int = 0,
+    remote_webos_port: int = 18999,
+    remote_keeper_port: int = 18998,
+    remote_ssh_port: int = 2222,
+) -> dict:
+    clean_addr = str(server_addr or "20.89.120.152").strip() or "20.89.120.152"
+    clean_port = int(server_port or 7000)
+    clean_tok = str(token or "").strip()
+    if not clean_tok:
+        return {"ok": False, "error": "未提供 frps 认证 Token（请先解锁密文保险箱）"}
+
+    stop_frpc()
+    home = get_sandbox_user_home()
+    data_dir = home / ".web-bridge"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = data_dir / "frpc.toml"
+    logs = []
+
+    def _log(msg: str):
+        line = f"[{time.strftime('%H:%M:%S')}] {redact_secrets(str(msg))}"
+        with FRPC_LOCK:
+            logs.append(line)
+            if len(logs) > 200:
+                del logs[:-200]
+            FRPC_STATE["logs"] = list(logs)
+
+    def _tcp_up(p: int) -> bool:
+        if p <= 0:
+            return False
+        try:
+            with socket.create_connection(("127.0.0.1", p), timeout=0.6):
+                return True
+        except OSError:
+            return False
+
+    try:
+        frpc_exe = _find_or_install_frpc_exe(home, log_cb=_log)
+        eff_ssh = int(local_ssh_port or 0)
+        if eff_ssh <= 0 or (eff_ssh == 22 and not _tcp_up(22) and _tcp_up(2222)):
+            eff_ssh = 2222 if _tcp_up(2222) else 22
+
+        toml_text = (
+            f'serverAddr = "{clean_addr}"\n'
+            f"serverPort = {clean_port}\n"
+            f'auth.method = "token"\n'
+            f'auth.token = "{clean_tok}"\n'
+            f"transport.tls.enable = true\n"
+            f"loginFailExit = false\n\n"
+            f"[[proxies]]\n"
+            f'name = "wb-webos"\n'
+            f'type = "tcp"\n'
+            f'localIP = "127.0.0.1"\n'
+            f"localPort = {int(local_webos_port or 18999)}\n"
+            f"remotePort = {int(remote_webos_port or 18999)}\n\n"
+            f"[[proxies]]\n"
+            f'name = "wb-keeper"\n'
+            f'type = "tcp"\n'
+            f'localIP = "127.0.0.1"\n'
+            f"localPort = {int(local_keeper_port or 18998)}\n"
+            f"remotePort = {int(remote_keeper_port or 18998)}\n\n"
+            f"[[proxies]]\n"
+            f'name = "wb-sshd"\n'
+            f'type = "tcp"\n'
+            f'localIP = "127.0.0.1"\n'
+            f"localPort = {eff_ssh}\n"
+            f"remotePort = {int(remote_ssh_port or 2222)}\n"
+        )
+        cfg_path.write_text(toml_text, encoding="utf-8")
+        _log(f"正在启动 frpc -> {clean_addr}:{clean_port} (TLS, R:{remote_webos_port}/{remote_keeper_port}/{remote_ssh_port})...")
+
+        proc = subprocess.Popen(
+            [frpc_exe, "-c", str(cfg_path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        ok_ev = threading.Event()
+        err_ev = threading.Event()
+
+        with FRPC_LOCK:
+            FRPC_STATE["proc"] = proc
+            FRPC_STATE["status"] = "connecting"
+            FRPC_STATE["serverAddr"] = clean_addr
+            FRPC_STATE["serverPort"] = clean_port
+            FRPC_STATE["startedAt"] = int(time.time() * 1000)
+            FRPC_STATE["detail"] = f"正在连接 frps {clean_addr}:{clean_port}..."
+
+        def _reader():
+            try:
+                while True:
+                    raw = proc.stdout.readline()
+                    if not raw:
+                        break
+                    txt = decode_console_line(raw).rstrip("\r\n")
+                    if not txt:
+                        continue
+                    _log(txt)
+                    low = txt.lower()
+                    if "start proxy success" in low or "login to server success" in low:
+                        ok_ev.set()
+                        with FRPC_LOCK:
+                            FRPC_STATE["status"] = "connected"
+                            FRPC_STATE["detail"] = f"frpc 已连通 {clean_addr}:{clean_port} (TLS · 自动重连)"
+                    if "token in login doesn't match" in low or "connect to server error" in low:
+                        err_ev.set()
+            except Exception:
+                pass
+
+        threading.Thread(target=_reader, daemon=True).start()
+
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if ok_ev.is_set() or proc.poll() is not None:
+                break
+            time.sleep(0.2)
+
+        if proc.poll() is None and ok_ev.is_set():
+            return get_frpc_status()
+        if proc.poll() is None:
+            # loginFailExit=false keeps retrying in background (e.g. if VPS port 7000 NSG not opened yet)
+            with FRPC_LOCK:
+                FRPC_STATE["status"] = "connecting"
+                FRPC_STATE["detail"] = f"frpc 后台持续重连 {clean_addr}:{clean_port} 中（请确认 VPS 端口 {clean_port} 已放行）"
+            return get_frpc_status()
+
+        with FRPC_LOCK:
+            FRPC_STATE["proc"] = None
+            FRPC_STATE["status"] = "failed"
+            FRPC_STATE["detail"] = "frpc 启动退出，请查看日志"
+        res = get_frpc_status()
+        res["ok"] = False
+        res["error"] = res["detail"]
+        return res
+    except Exception as exc:
+        with FRPC_LOCK:
+            FRPC_STATE["proc"] = None
+            FRPC_STATE["status"] = "failed"
+            FRPC_STATE["detail"] = f"frpc 启动异常: {exc}"
+        res = get_frpc_status()
+        res["ok"] = False
+        res["error"] = str(exc)
+        return res
+
+
 SSH_TUNNEL_STATE = {
     "proc": None,
     "status": "idle",  # idle | connecting | connected | stopped | failed
@@ -3851,6 +4100,10 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, get_ssh_reverse_tunnel_status())
             return
 
+        if path == "/api/frpc/status":
+            self._send_json(200, get_frpc_status())
+            return
+
         if path == "/api/clipboard":
             self._send_json(200, {"ok": True, "text": read_host_clipboard()})
             return
@@ -4763,6 +5016,26 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/ssh/reverse-tunnel/stop":
             res = stop_ssh_reverse_tunnel()
+            self._send_json(200, res)
+            return
+
+        if path == "/api/frpc/start":
+            res = start_frpc(
+                server_addr=str(body.get("serverAddr") or "20.89.120.152"),
+                server_port=int(body.get("serverPort") if body.get("serverPort") is not None else 7000),
+                token=str(body.get("token") or ""),
+                local_webos_port=int(body.get("localWebosPort") if body.get("localWebosPort") is not None else self.server.server_port),
+                local_keeper_port=int(body.get("localKeeperPort") if body.get("localKeeperPort") is not None else KEEPER_PORT),
+                local_ssh_port=int(body.get("localSshPort") if body.get("localSshPort") is not None else 0),
+                remote_webos_port=int(body.get("remoteWebosPort") if body.get("remoteWebosPort") is not None else 18999),
+                remote_keeper_port=int(body.get("remoteKeeperPort") if body.get("remoteKeeperPort") is not None else 18998),
+                remote_ssh_port=int(body.get("remoteSshPort") if body.get("remoteSshPort") is not None else 2222),
+            )
+            self._send_json(200 if res.get("ok") else 500, res)
+            return
+
+        if path == "/api/frpc/stop":
+            res = stop_frpc()
             self._send_json(200, res)
             return
 

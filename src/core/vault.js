@@ -598,7 +598,10 @@ export function buildVaultDataFromState(state, { includeGithubToken = true, gith
       githubRepo: effGhRepo,
       githubBranch: effGhBranch,
       mcloudCookie: dp.mcloudCookie || "",
-      mcloudParentDirId: dp.mcloudParentDirId || "/"
+      mcloudParentDirId: dp.mcloudParentDirId || "/",
+      frpServerAddr: dp.frpServerAddr || "20.89.120.152",
+      frpServerPort: Number(dp.frpServerPort) || 7000,
+      frpToken: dp.frpToken || ""
     },
     ignitionConfig: {
       enableKernel: ic.enableKernel !== false,

@@ -366,8 +366,11 @@ function Ensure-ScoopBucketsReady([string[]]$BucketNames = @('main','extras','ve
     if (Test-Path -LiteralPath $gitCmd) {
         if ($env:PATH -notlike "*$gitCmd*") { $env:PATH = "$gitCmd;$env:PATH" }
     }
-    if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-        & $scoopPs1 install --no-update-scoop 7zip git 2>&1 | ForEach-Object { "$_" }
+    $needBoot = @()
+    if (-not (Test-Path -LiteralPath (Join-Path $uHome 'scoop\apps\7zip\current\manifest.json'))) { $needBoot += '7zip' }
+    if (-not (Get-Command git -ErrorAction SilentlyContinue) -and -not (Test-Path -LiteralPath (Join-Path $uHome 'scoop\apps\git\current\manifest.json'))) { $needBoot += 'git' }
+    if ($needBoot.Count -gt 0) {
+        & $scoopPs1 install --no-update-scoop @needBoot 2>&1 | ForEach-Object { "$_" }
         if (Test-Path -LiteralPath $gitCmd) { $env:PATH = "$gitCmd;$env:PATH" }
     }
     $existing = (& $scoopPs1 bucket list 2>&1 | Out-String)

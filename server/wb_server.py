@@ -48,7 +48,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "5.5.38"
+SERVER_VERSION = "5.5.39"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -1363,6 +1363,9 @@ def launch_program(target: str, args=None, cwd: str = "", admin: bool = False):
                         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200),
                     )
                     return {"launched": resolved, "method": "WezTerm-TUI", "cwd": work_dir, "pid": proc.pid}
+                se_rc = ctypes.windll.shell32.ShellExecuteW(None, "open", resolved, arg_str or None, work_dir, 1)
+                if se_rc > 32:
+                    return {"launched": resolved, "method": "ShellExecuteW-TUI", "cwd": work_dir, "pid": None}
                 cmd_list = [resolved] + arg_list
                 proc = subprocess.Popen(
                     cmd_list,
@@ -1370,10 +1373,15 @@ def launch_program(target: str, args=None, cwd: str = "", admin: bool = False):
                     env=get_process_env(),
                     startupinfo=si,
                     creationflags=new_console_flags,
+                    close_fds=True,
                 )
                 return {"launched": resolved, "method": "NewConsole-TUI", "cwd": work_dir, "pid": proc.pid}
 
             if base_n in shells:
+                # ShellExecuteW creates a real interactive conhost (never inherits wb_server's WMI DEVNULL stdin!)
+                se_rc = ctypes.windll.shell32.ShellExecuteW(None, "open", resolved, arg_str or None, work_dir, 1)
+                if se_rc > 32:
+                    return {"launched": resolved, "method": "ShellExecuteW-Console", "cwd": work_dir, "pid": None}
                 cmd_list = [resolved] + arg_list
                 proc = subprocess.Popen(
                     cmd_list,
@@ -1381,21 +1389,27 @@ def launch_program(target: str, args=None, cwd: str = "", admin: bool = False):
                     env=get_process_env(),
                     startupinfo=si,
                     creationflags=new_console_flags,
+                    close_fds=True,
                 )
                 return {"launched": resolved, "method": "NewConsole", "cwd": work_dir, "pid": proc.pid}
 
-            # One-shot CLI tool without args -> wrap in interactive PowerShell console so window doesn't flash & disappear
+            # One-shot CLI tool -> open in interactive console via ShellExecuteW so window stays open & usable!
             cli_dir = os.path.dirname(os.path.abspath(resolved))
             if arg_list:
                 ps_wrap = f"$env:PATH='{cli_dir.replace(chr(39), chr(39)*2)};'+$env:PATH; & '{resolved.replace(chr(39), chr(39)*2)}' {arg_str}"
             else:
                 ps_wrap = f"$env:PATH='{cli_dir.replace(chr(39), chr(39)*2)};'+$env:PATH; Write-Host '=== CLI 工具环境已就绪: {base_n} ===' -ForegroundColor Cyan; & '{resolved.replace(chr(39), chr(39)*2)}' --version 2>$null; if ($LASTEXITCODE -ne 0) {{ & '{resolved.replace(chr(39), chr(39)*2)}' -h 2>&1 | Select-Object -First 25 }}"
+            ps_args = subprocess.list2cmdline(["-NoLogo", "-NoExit", "-Command", ps_wrap])
+            se_rc = ctypes.windll.shell32.ShellExecuteW(None, "open", "powershell.exe", ps_args, work_dir, 1)
+            if se_rc > 32:
+                return {"launched": resolved, "method": "ShellExecuteW-CLI", "cwd": work_dir, "pid": None}
             proc = subprocess.Popen(
                 ["powershell.exe", "-NoLogo", "-NoExit", "-Command", ps_wrap],
                 cwd=work_dir,
                 env=get_process_env(),
                 startupinfo=si,
                 creationflags=new_console_flags,
+                close_fds=True,
             )
             return {"launched": resolved, "method": "NewConsole-CLI", "cwd": work_dir, "pid": proc.pid}
 

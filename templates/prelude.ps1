@@ -388,6 +388,20 @@ function Invoke-ElevatedBlock([string]$ScriptContent) {
     }
 }
 
+function Test-ScoopAppInstalled([string]$PkgSpec) {
+    $uHome = Get-SandboxUserHome
+    $short = ($PkgSpec -split '/')[-1].Trim()
+    if (-not $short) { return $null }
+    $curDir = Join-Path $uHome "scoop\apps\$short\current"
+    $m1 = Join-Path $curDir 'scoop-manifest.json'
+    $m2 = Join-Path $curDir 'manifest.json'
+    $man = if (Test-Path -LiteralPath $m1) { $m1 } elseif (Test-Path -LiteralPath $m2) { $m2 } else { '' }
+    if (-not $man) { return $null }
+    $ver = ''
+    try { $ver = [string]((Get-Content -LiteralPath $man -Raw -Encoding UTF8 | ConvertFrom-Json).version) } catch {}
+    return [PSCustomObject]@{ Name = $short; Dir = $curDir; Manifest = $man; Version = $ver }
+}
+
 function Ensure-ScoopBucketsReady([string[]]$BucketNames = @('main','extras','versions','java'), [string]$PreferredMirror = 'https://gh-proxy.com/') {
     $scoopPs1 = Ensure-ScoopChinaReady -PreferredMirror $PreferredMirror -EnableGhProxy ([bool]$PreferredMirror)
     $uHome = Get-SandboxUserHome
@@ -396,26 +410,95 @@ function Ensure-ScoopBucketsReady([string[]]$BucketNames = @('main','extras','ve
         if ($env:PATH -notlike "*$gitCmd*") { $env:PATH = "$gitCmd;$env:PATH" }
     }
     $needBoot = @()
-    $has7z = (Test-Path -LiteralPath (Join-Path $uHome 'scoop\apps\7zip\current\scoop-manifest.json')) -or (Test-Path -LiteralPath (Join-Path $uHome 'scoop\apps\7zip\current\manifest.json'))
-    $hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath (Join-Path $uHome 'scoop\apps\git\current\scoop-manifest.json')) -or (Test-Path -LiteralPath (Join-Path $uHome 'scoop\apps\git\current\manifest.json'))
-    if (-not $has7z) { $needBoot += '7zip' }
-    if (-not $hasGit) { $needBoot += 'git' }
+    if (-not (Test-ScoopAppInstalled '7zip')) { $needBoot += '7zip' }
+    if (-not (Get-Command git -ErrorAction SilentlyContinue) -and -not (Test-ScoopAppInstalled 'git')) { $needBoot += 'git' }
     if ($needBoot.Count -gt 0) {
-        & $scoopPs1 install --no-update-scoop @needBoot 2>&1 | ForEach-Object { "$_" }
+        # CRITICAL: Always use Write-Host (never bare "$_") so stdout pipeline never pollutes return value $scoopPs1!
+        & $scoopPs1 install --no-update-scoop @needBoot 2>&1 | ForEach-Object { Write-Host "$_" }
         if (Test-Path -LiteralPath $gitCmd) { $env:PATH = "$gitCmd;$env:PATH" }
     }
     $existing = (& $scoopPs1 bucket list 2>&1 | Out-String)
     foreach ($rawName in $BucketNames) {
+        if (-not $rawName) { continue }
         $name = if ($rawName.ToLowerInvariant() -eq 'version') { 'versions' } else { $rawName.ToLowerInvariant() }
         if ($existing -notmatch ("(?m)^\s*" + [regex]::Escape($name) + "\b")) {
             $njuUrl = "https://mirror.nju.edu.cn/git/scoop-$name.git"
             Write-Host ">>> bucket add [$name] -> $njuUrl"
-            & $scoopPs1 bucket add $name $njuUrl 2>&1 | ForEach-Object { "$_" }
+            & $scoopPs1 bucket add $name $njuUrl 2>&1 | ForEach-Object { Write-Host "$_" }
         } else {
             Write-Host "[exists] bucket: $name"
         }
     }
     return $scoopPs1
+}
+
+function Install-ScoopPackagesRobust {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Packages,
+        [string[]]$Buckets = @('main', 'extras'),
+        [string]$PreferredMirror = 'https://gh-proxy.com/'
+    )
+    $uHome = Get-SandboxUserHome
+    $bList = New-Object System.Collections.Generic.List[string]
+    foreach ($b in @('main') + @($Buckets)) {
+        if ($b -and -not $bList.Contains($b)) { $bList.Add($b) }
+    }
+    foreach ($pkg in $Packages) {
+        if ($pkg -match '^([^/]+)/') {
+            $pb = $Matches[1].ToLowerInvariant()
+            if (-not $bList.Contains($pb)) { $bList.Add($pb) }
+        }
+    }
+    $scoopPs1 = Ensure-ScoopBucketsReady -BucketNames $bList.ToArray() -PreferredMirror $PreferredMirror
+    Remove-Item (Join-Path $uHome 'scoop\cache\*.download') -Force -ErrorAction SilentlyContinue
+
+    $installed = New-Object System.Collections.Generic.List[string]
+    $skipped = New-Object System.Collections.Generic.List[string]
+    $failed = New-Object System.Collections.Generic.List[string]
+
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        foreach ($pkg in $Packages) {
+            $pkgTrim = ([string]$pkg).Trim()
+            if (-not $pkgTrim) { continue }
+            $short = ($pkgTrim -split '/')[-1]
+            $cur = Test-ScoopAppInstalled $short
+            if ($cur) {
+                Write-Host "[skip] $pkgTrim ($($cur.Version)) already installed"
+                $skipped.Add($pkgTrim)
+                continue
+            }
+            Write-Host ">>> [scoop install] $pkgTrim"
+            & $scoopPs1 install --no-update-scoop $pkgTrim 2>&1 | ForEach-Object { Write-Host "$_" }
+            $cur = Test-ScoopAppInstalled $short
+            if (-not $cur) {
+                Write-Host "[retry] cleaning partial & switching mirror for $pkgTrim ..."
+                Remove-Item (Join-Path $uHome 'scoop\cache\*.download') -Force -ErrorAction SilentlyContinue
+                & $scoopPs1 uninstall $short 2>$null | Out-Null
+                $altPref = if ($PreferredMirror -like '*gh-proxy.com*') { 'https://ghproxy.net/' } else { 'https://gh-proxy.com/' }
+                $alt = Resolve-WorkingGhProxy -PreferredMirror $altPref
+                if ($alt) { & $scoopPs1 config GH_PROXY $alt 2>$null | Out-Null }
+                & $scoopPs1 install --no-update-scoop $pkgTrim 2>&1 | ForEach-Object { Write-Host "$_" }
+                $cur = Test-ScoopAppInstalled $short
+            }
+            if ($cur) {
+                Write-Host "[ok] $pkgTrim ($($cur.Version)) installed"
+                $installed.Add($pkgTrim)
+            } else {
+                Write-Host "[fail] $pkgTrim install failed"
+                $failed.Add($pkgTrim)
+            }
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    return [PSCustomObject]@{
+        ScoopPs1  = $scoopPs1
+        Installed = $installed.ToArray()
+        Skipped   = $skipped.ToArray()
+        Failed    = $failed.ToArray()
+    }
 }
 
 # Resolve the tailscale.exe that is actually present, so templates stay one-liners.
@@ -464,18 +547,21 @@ function Get-KnownAppTable {
     $apps = Join-Path $h 'scoop\apps'
     $local = $env:LOCALAPPDATA
     return @(
-        [pscustomobject]@{ Id = 'wezterm';     Name = 'WezTerm';          Paths = @((Join-Path $pf 'WezTerm\wezterm.exe'), (Join-Path $shim 'wezterm.exe')) }
-        [pscustomobject]@{ Id = 'nvim';        Name = 'Neovim';           Paths = @((Join-Path $pf 'Neovim\bin\nvim.exe'), (Join-Path $shim 'nvim.exe')) }
+        [pscustomobject]@{ Id = 'wezterm';     Name = 'WezTerm';          Paths = @((Join-Path $apps 'wezterm\current\wezterm-gui.exe'), (Join-Path $shim 'wezterm-gui.exe'), (Join-Path $pf 'WezTerm\wezterm-gui.exe'), (Join-Path $pf 'WezTerm\wezterm.exe'), (Join-Path $shim 'wezterm.exe')) }
+        [pscustomobject]@{ Id = 'nvim';        Name = 'Neovim';           Paths = @((Join-Path $apps 'neovim\current\bin\nvim.exe'), (Join-Path $shim 'nvim.exe'), (Join-Path $pf 'Neovim\bin\nvim.exe')) }
+        [pscustomobject]@{ Id = 'neovim';      Name = 'Neovim';           Paths = @((Join-Path $apps 'neovim\current\bin\nvim.exe'), (Join-Path $shim 'nvim.exe'), (Join-Path $pf 'Neovim\bin\nvim.exe')) }
         [pscustomobject]@{ Id = 'sublime-text';Name = 'Sublime Text';     Paths = @((Join-Path $apps 'sublime-text\current\sublime_text.exe'), (Join-Path $shim 'subl.exe'), (Join-Path $pf 'Sublime Text\sublime_text.exe'), (Join-Path $h 'Tools\sublime-text\sublime_text.exe')) }
-        [pscustomobject]@{ Id = 'yazi';        Name = 'Yazi';             Paths = @((Join-Path $shim 'yazi.exe'), (Join-Path $h 'Tools\yazi\*\yazi.exe')) }
-        [pscustomobject]@{ Id = 'neohtop';     Name = 'NeoHtop';          Paths = @((Join-Path $local 'Programs\neohtop\NeoHtop.exe'), (Join-Path $pf 'NeoHtop\NeoHtop.exe'), (Join-Path $shim 'neohtop.exe')) }
-        [pscustomobject]@{ Id = 'qutebrowser'; Name = 'qutebrowser';      Paths = @((Join-Path $pf 'qutebrowser\qutebrowser.exe'), (Join-Path $local 'Programs\qutebrowser\qutebrowser.exe'), (Join-Path $h 'Tools\qutebrowser\qutebrowser.exe'), (Join-Path $h 'Tools\qutebrowser\*\qutebrowser.exe'), (Join-Path $apps 'qutebrowser\current\qutebrowser.exe'), (Join-Path $shim 'qutebrowser.exe')) }
-        [pscustomobject]@{ Id = '7zip';        Name = '7-Zip';            Paths = @((Join-Path $pf '7-Zip\7zFM.exe')) }
+        [pscustomobject]@{ Id = 'yazi';        Name = 'Yazi';             Paths = @((Join-Path $apps 'yazi\current\yazi.exe'), (Join-Path $shim 'yazi.exe'), (Join-Path $h 'Tools\yazi\*\yazi.exe')) }
+        [pscustomobject]@{ Id = 'neohtop';     Name = 'NeoHtop';          Paths = @((Join-Path $apps 'neohtop\current\NeoHtop.exe'), (Join-Path $local 'Programs\neohtop\NeoHtop.exe'), (Join-Path $pf 'NeoHtop\NeoHtop.exe'), (Join-Path $shim 'neohtop.exe')) }
+        [pscustomobject]@{ Id = 'qutebrowser'; Name = 'qutebrowser';      Paths = @((Join-Path $apps 'qutebrowser\current\qutebrowser.exe'), (Join-Path $pf 'qutebrowser\qutebrowser.exe'), (Join-Path $local 'Programs\qutebrowser\qutebrowser.exe'), (Join-Path $h 'Tools\qutebrowser\qutebrowser.exe'), (Join-Path $h 'Tools\qutebrowser\*\qutebrowser.exe'), (Join-Path $shim 'qutebrowser.exe')) }
+        [pscustomobject]@{ Id = '7zip';        Name = '7-Zip';            Paths = @((Join-Path $apps '7zip\current\7zFM.exe'), (Join-Path $pf '7-Zip\7zFM.exe')) }
+        [pscustomobject]@{ Id = 'git';         Name = 'Git Bash';         Paths = @((Join-Path $apps 'git\current\git-bash.exe'), (Join-Path $pf 'Git\git-bash.exe')) }
         [pscustomobject]@{ Id = 'lightwan';    Name = 'LightWAN';         Paths = @((Join-Path $pf 'LightWAN\LightWAN.exe'), (Join-Path $pf86 'LightWAN\LightWAN.exe')) }
-        [pscustomobject]@{ Id = 'wt';          Name = 'Windows Terminal'; Paths = @((Join-Path $local 'Microsoft\WindowsApps\wt.exe')) }
+        [pscustomobject]@{ Id = 'wt';          Name = 'Windows Terminal'; Paths = @((Join-Path $apps 'windows-terminal\current\WindowsTerminal.exe'), (Join-Path $shim 'wt.exe'), (Join-Path $local 'Microsoft\WindowsApps\wt.exe')) }
+        [pscustomobject]@{ Id = 'windows-terminal'; Name = 'Windows Terminal'; Paths = @((Join-Path $apps 'windows-terminal\current\WindowsTerminal.exe'), (Join-Path $shim 'wt.exe'), (Join-Path $local 'Microsoft\WindowsApps\wt.exe')) }
         [pscustomobject]@{ Id = 'ghidra';      Name = 'Ghidra';           Paths = @((Join-Path $apps 'ghidra\current\ghidraRun.bat')) }
-        [pscustomobject]@{ Id = 'x64dbg';      Name = 'x64dbg';           Paths = @((Join-Path $shim 'x64dbg.exe'), (Join-Path $apps 'x64dbg\current\release\x64\x64dbg.exe')) }
-        [pscustomobject]@{ Id = 'imhex';       Name = 'ImHex';            Paths = @((Join-Path $shim 'imhex.exe'), (Join-Path $apps 'imhex\current\ImHex.exe'), (Join-Path $pf 'ImHex\imhex-gui.exe'), (Join-Path $pf 'ImHex\imhex.exe')) }
+        [pscustomobject]@{ Id = 'x64dbg';      Name = 'x64dbg';           Paths = @((Join-Path $apps 'x64dbg\current\release\x64\x64dbg.exe'), (Join-Path $shim 'x64dbg.exe')) }
+        [pscustomobject]@{ Id = 'imhex';       Name = 'ImHex';            Paths = @((Join-Path $apps 'imhex\current\ImHex.exe'), (Join-Path $shim 'imhex.exe'), (Join-Path $pf 'ImHex\imhex-gui.exe'), (Join-Path $pf 'ImHex\imhex.exe')) }
         [pscustomobject]@{ Id = 'tailscale';   Name = 'Tailscale';        Paths = @((Join-Path $pf 'Tailscale\tailscale-ipn.exe'), (Join-Path $apps 'tailscale\current\tailscale-ipn.exe'), (Join-Path $shim 'tailscale-ipn.exe')) }
     )
 }
@@ -507,8 +593,12 @@ function Apply-SoftwarePostConfig([string]$Id, [object]$Profile, [string]$Instal
             $shArgs = if ($shellExe -match 'cmd') { "'cmd.exe'" } elseif ($shellExe -match 'pwsh') { "'pwsh.exe', '-NoLogo'" } else { "'powershell.exe', '-NoLogo'" }
             $lua = "return {`n  default_prog = { $shArgs },`n}`n"
             [IO.File]::WriteAllText((Join-Path $h '.wezterm.lua'), $lua, (New-Object System.Text.UTF8Encoding($false)))
-            Add-SandboxUserPath @("$env:ProgramFiles\WezTerm")
+            $wzDir = Join-Path $h 'scoop\apps\wezterm\current'
+            if (Test-Path -LiteralPath $wzDir) { Add-SandboxUserPath @($wzDir) }
+            if (Test-Path -LiteralPath "$env:ProgramFiles\WezTerm") { Add-SandboxUserPath @("$env:ProgramFiles\WezTerm") }
             Write-Output "[config] wezterm -> wrote ~/.wezterm.lua (default_prog=$shellExe)"
+            $wzExe = if ($InstalledPath) { $InstalledPath } else { Resolve-KnownApp 'wezterm' }
+            if ($AutoLaunch -and $wzExe) { Start-GuiOrLauncher -FilePath $wzExe | Out-Null }
         }
         'neovim' {
             Add-SandboxUserPath @("$env:ProgramFiles\Neovim\bin")
@@ -778,26 +868,28 @@ function Invoke-SoftwareDeploy([string]$SpecJson) {
         }
     }
 
-    # 4. Batch Scoop installation
+    # 4. Batch Scoop installation (per-package verification + mirror retry, never false-positives!)
     if ($scoopItems.Count -gt 0) {
         Write-Output ("=== [Scoop] installing " + $scoopItems.Count + " package(s) ===")
-        $scoopPs1 = Ensure-ScoopBucketsReady -BucketNames $neededBuckets.ToArray() -PreferredMirror $mirror
         $pkgs = New-Object System.Collections.Generic.List[string]
-        $pkgs.Add('7zip')
-        $pkgs.Add('dark')
         foreach ($it in $scoopItems) {
-            $specPkg = if ($it.scoop.bucket) { "$($it.scoop.bucket)/$($it.scoop.pkg)" } else { [string]$it.scoop.pkg }
-            if (-not $pkgs.Contains($specPkg)) { $pkgs.Add($specPkg) }
             if ($it.id -eq 'ghidra' -and -not $pkgs.Contains('java/temurin25-jdk')) { $pkgs.Add('java/temurin25-jdk') }
+            $specPkg = if ($it.scoop.bucket) { "$($it.scoop.bucket)/$($it.scoop.pkg)" } else { [string]$it.scoop.pkg }
+            if ($specPkg -and -not $pkgs.Contains($specPkg)) { $pkgs.Add($specPkg) }
         }
-        $prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        & $scoopPs1 install --no-update-scoop @($pkgs.ToArray()) 2>&1 | Out-String | Write-Output
-        $ErrorActionPreference = $prevEap
+        $scRes = Install-ScoopPackagesRobust -Packages $pkgs.ToArray() -Buckets $neededBuckets.ToArray() -PreferredMirror $mirror
         foreach ($it in $scoopItems) {
+            $short = [string]$it.scoop.pkg
+            $instInfo = Test-ScoopAppInstalled $short
+            if (-not $instInfo) {
+                Write-Output "[warn] skipping post-config/launch for failed package: $($it.id)"
+                continue
+            }
             $wantLaunch = if ($null -ne $it.autoLaunch) { [bool]$it.autoLaunch } else { $autoLaunch }
-            Apply-SoftwarePostConfig -Id ([string]$it.id) -Profile $profile -CustomScript ([string]$it.postScript) -AutoLaunch $wantLaunch
-            if ($wantLaunch -and $it.launchExe -and (Test-Path -LiteralPath ([string]$it.launchExe))) {
-                Start-GuiOrLauncher -FilePath ([string]$it.launchExe) | Out-Null
+            $resolvedExe = if ($it.launchExe -and (Test-Path -LiteralPath ([string]$it.launchExe))) { [string]$it.launchExe } else { [string](Resolve-KnownApp ([string]$it.id)) }
+            Apply-SoftwarePostConfig -Id ([string]$it.id) -Profile $profile -InstalledPath $resolvedExe -CustomScript ([string]$it.postScript) -AutoLaunch $wantLaunch
+            if ($wantLaunch -and $resolvedExe -and ([string]$it.id -notin @('wezterm', 'qutebrowser', 'lightwan'))) {
+                Start-GuiOrLauncher -FilePath $resolvedExe | Out-Null
             }
         }
     }

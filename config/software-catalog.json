@@ -1,10 +1,20 @@
 {
-  "version": "3.3.0",
+  "version": "3.4.0",
   "presets": [
     {
       "id": "starter",
-      "name": "⚡ 开局常用",
-      "items": ["lightwan", "wezterm", "neovim", "sublime-text", "7zip", "git", "python"]
+      "name": "⚡ 开局必备 (Scoop)",
+      "items": ["wezterm", "neovim", "sublime-text", "7zip", "git", "python"]
+    },
+    {
+      "id": "tools",
+      "name": "🧰 终端效率全家桶",
+      "items": ["wezterm", "windows-terminal", "neovim", "yazi", "ripgrep", "fd", "fzf", "jq"]
+    },
+    {
+      "id": "reverse",
+      "name": "🔬 逆向与分析套件",
+      "items": ["temurin25-jdk", "ghidra", "x64dbg", "imhex"]
     },
     {
       "id": "remote",
@@ -12,14 +22,9 @@
       "items": ["openssh", "tailscale"]
     },
     {
-      "id": "reverse",
-      "name": "🔬 逆向与开发套件",
-      "items": ["temurin25-jdk", "ghidra", "x64dbg", "imhex"]
-    },
-    {
-      "id": "tools",
-      "name": "🧰 效率终端工具",
-      "items": ["wezterm", "neovim", "sublime-text", "yazi", "neohtop"]
+      "id": "direct-only",
+      "name": "🌐 仅直链手动",
+      "items": ["lightwan"]
     }
   ],
   "items": [
@@ -27,8 +32,8 @@
       "id": "lightwan",
       "name": "LightWAN",
       "category": "网络与远程",
-      "description": "国内直连 SD-WAN 客户端",
-      "defaultChecked": true,
+      "description": "国内直连 SD-WAN 客户端（仅直链，按需手动勾选）",
+      "defaultChecked": false,
       "autoLaunch": true,
       "launchExe": "",
       "launchArgs": "",
@@ -358,7 +363,7 @@
       "category": "终端与编辑",
       "description": "微软现代多标签终端（Scoop 免商店直装）",
       "defaultChecked": false,
-      "autoLaunch": false,
+      "autoLaunch": true,
       "launchExe": "",
       "launchArgs": "",
       "configHint": "Scoop shims 自动就绪",
@@ -367,6 +372,74 @@
       "scoop": {
         "bucket": "extras",
         "pkg": "windows-terminal"
+      }
+    },
+    {
+      "id": "ripgrep",
+      "name": "ripgrep (rg)",
+      "category": "基础工具",
+      "description": "极速全文正则搜索工具",
+      "defaultChecked": false,
+      "autoLaunch": false,
+      "launchExe": "",
+      "launchArgs": "",
+      "configHint": "Scoop shims 自动加入 PATH",
+      "postScript": "",
+      "direct": null,
+      "scoop": {
+        "bucket": "main",
+        "pkg": "ripgrep"
+      }
+    },
+    {
+      "id": "fd",
+      "name": "fd",
+      "category": "基础工具",
+      "description": "极速文件检索工具（替代 find）",
+      "defaultChecked": false,
+      "autoLaunch": false,
+      "launchExe": "",
+      "launchArgs": "",
+      "configHint": "Scoop shims 自动加入 PATH",
+      "postScript": "",
+      "direct": null,
+      "scoop": {
+        "bucket": "main",
+        "pkg": "fd"
+      }
+    },
+    {
+      "id": "fzf",
+      "name": "fzf",
+      "category": "基础工具",
+      "description": "终端交互式模糊搜索器",
+      "defaultChecked": false,
+      "autoLaunch": false,
+      "launchExe": "",
+      "launchArgs": "",
+      "configHint": "Scoop shims 自动加入 PATH",
+      "postScript": "",
+      "direct": null,
+      "scoop": {
+        "bucket": "main",
+        "pkg": "fzf"
+      }
+    },
+    {
+      "id": "jq",
+      "name": "jq",
+      "category": "基础工具",
+      "description": "命令行 JSON 解析与过滤神器",
+      "defaultChecked": false,
+      "autoLaunch": false,
+      "launchExe": "",
+      "launchArgs": "",
+      "configHint": "Scoop shims 自动加入 PATH",
+      "postScript": "",
+      "direct": null,
+      "scoop": {
+        "bucket": "main",
+        "pkg": "jq"
       }
     }
   ]

@@ -48,7 +48,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "5.5.37"
+SERVER_VERSION = "5.5.38"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -197,6 +197,7 @@ def deploy_software_items(
             return
         exe = str(item.get("launchExe") or "").strip() or installed_path or resolve_known_app_path(item.get("id"))
         if not exe:
+            log(tag, f"⚠️ 未找到可执行路径，跳过自动启动 (id={item.get('id')})")
             return
         try:
             launch_args = item.get("launchArgs") or ""
@@ -204,9 +205,12 @@ def deploy_software_items(
                 q_url = str((profile or {}).get("quteStartUrl") or "").strip() or f"http://127.0.0.1:{int(listen_port)}/"
                 launch_args = [q_url]
             res = launch_program(exe, args=launch_args)
-            log(tag, f"🚀 已启动: {exe}" + (f" ({launch_args[0]})" if isinstance(launch_args, list) and launch_args else "") + (f" (PID {res['pid']})" if res.get("pid") else ""))
+            extra = f" [{res.get('method')}]" if res.get("method") else ""
+            pid_s = f" (PID {res['pid']})" if res.get("pid") else ""
+            arg_s = f" ({launch_args[0]})" if isinstance(launch_args, list) and launch_args else ""
+            log(tag, f"🚀 已启动: {exe}{arg_s}{pid_s}{extra}")
         except Exception as exc:
-            log(tag, f"⚠️ 自动启动跳过: {exc}")
+            log(tag, f"⚠️ 自动启动失败: {exc}")
 
     def worker_direct(item: dict):
         name = str(item.get("name") or item.get("id") or "app")
@@ -296,35 +300,49 @@ def deploy_software_items(
         names = [str(it.get("name") or it.get("id")) for it in scoop_items]
         log("Scoop", f"并行线程启动：准备安装 {len(scoop_items)} 个 Scoop 软件 ({', '.join(names)})")
         buckets = ["main"]
-        pkgs = ["7zip", "dark"]
+        pkgs = []
         for it in scoop_items:
             sc = it.get("scoop") or {}
             b = str(sc.get("bucket") or "main")
             p = str(sc.get("pkg") or "")
             if b not in buckets:
                 buckets.append(b)
-            full_p = f"{b}/{p}" if b else p
-            if full_p and full_p not in pkgs:
-                pkgs.append(full_p)
             if it.get("id") == "ghidra":
                 if "java" not in buckets:
                     buckets.append("java")
                 if "java/temurin25-jdk" not in pkgs:
                     pkgs.append("java/temurin25-jdk")
+            full_p = f"{b}/{p}" if b else p
+            if full_p and full_p not in pkgs:
+                pkgs.append(full_p)
         b_arr = ",".join("'" + b.replace("'", "''") + "'" for b in buckets)
         p_arr = ",".join("'" + p.replace("'", "''") + "'" for p in pkgs)
         m_esc = mirror.replace("'", "''")
         ps_code = (
-            f"$s = Ensure-ScoopBucketsReady -BucketNames @({b_arr}) -PreferredMirror '{m_esc}'\n"
-            f"$ErrorActionPreference = 'Continue'\n"
-            f"& $s install --no-update-scoop @({p_arr}) 2>&1 | Out-String | Write-Output\n"
+            f"$res = Install-ScoopPackagesRobust -Packages @({p_arr}) -Buckets @({b_arr}) -PreferredMirror '{m_esc}'\n"
+            f"Write-Output \"[Scoop] 汇总: 新装=$($res.Installed.Count) 跳过=$($res.Skipped.Count) 失败=$($res.Failed.Count)\"\n"
         )
-        run_ps_with_prelude(ps_code, "Scoop", timeout_sec=900)
+        run_ps_with_prelude(ps_code, "Scoop", timeout_sec=1200)
+
+        # Invalidate cached app list so resolve_known_app_path and /api/apps see freshly installed Scoop apps
+        with SYSTEM_APPS_LOCK:
+            SYSTEM_APPS_CACHE["ts"] = 0.0
+            SYSTEM_APPS_CACHE["data"] = None
+
+        home = get_sandbox_user_home()
         results = []
         for it in scoop_items:
             n = str(it.get("name") or it.get("id"))
+            sc = it.get("scoop") or {}
+            pkg_short = str(sc.get("pkg") or it.get("id") or "").split("/")[-1]
+            cur_dir = home / "scoop" / "apps" / pkg_short / "current"
+            is_ok = (cur_dir / "scoop-manifest.json").is_file() or (cur_dir / "manifest.json").is_file()
+            if not is_ok:
+                log(n, f"❌ Scoop 安装未完成（未找到 {cur_dir} 清单），跳过后配置与启动")
+                results.append((n, False, "Scoop install failed"))
+                continue
             try:
-                ip = resolve_known_app_path(it.get("id"))
+                ip = resolve_known_app_path(it.get("id")) or _resolve_scoop_app_entry(cur_dir, pkg_short)[0]
                 run_item_post_config(it, ip, n)
                 maybe_launch_item(it, ip, n)
                 results.append((n, True, "OK"))
@@ -405,6 +423,11 @@ def deploy_software_items(
     if post_script and not cancel_ev.is_set():
         log("PostScript", "执行全局收尾脚本...")
         run_ps_with_prelude(post_script, "PostScript", timeout_sec=300)
+
+    # Always invalidate app scan cache after any deployment so UI immediately reflects new installs
+    with SYSTEM_APPS_LOCK:
+        SYSTEM_APPS_CACHE["ts"] = 0.0
+        SYSTEM_APPS_CACHE["data"] = None
 
     return outcomes
 
@@ -568,6 +591,86 @@ def get_quick_bookmarks():
     return out
 
 
+def _detect_pe_subsystem(exe_path: str) -> int:
+    """Return Windows PE OptionalHeader.Subsystem: 2=GUI, 3=CUI (console), 0=unknown/non-PE."""
+    try:
+        if not exe_path or not exe_path.lower().endswith(".exe") or not os.path.isfile(exe_path):
+            return 0
+        with open(exe_path, "rb") as fh:
+            mz = fh.read(64)
+            if len(mz) < 64 or mz[:2] != b"MZ":
+                return 0
+            pe_off = int.from_bytes(mz[60:64], "little")
+            fh.seek(pe_off)
+            pe_hdr = fh.read(24 + 96)
+            if len(pe_hdr) < 24 + 70 or pe_hdr[:4] != b"PE\x00\x00":
+                return 0
+            # OptionalHeader starts at pe_off + 24; Subsystem is uint16 at +68 inside OptionalHeader (both PE32 & PE32+)
+            return int.from_bytes(pe_hdr[24 + 68 : 24 + 70], "little")
+    except Exception:
+        return 0
+
+
+def _resolve_scoop_app_entry(cur_dir: Path, pkg_name: str):
+    """Parse Scoop current/scoop-manifest.json (or manifest.json) -> (best_launch_path, version, kind)."""
+    man_path = cur_dir / "scoop-manifest.json"
+    if not man_path.is_file():
+        man_path = cur_dir / "manifest.json"
+    version = ""
+    candidates = []
+    if man_path.is_file():
+        try:
+            m = json.loads(man_path.read_text(encoding="utf-8", errors="ignore"))
+            version = str(m.get("version") or "")
+            # 1. Prefer Scoop `shortcuts` (these are the official GUI entrypoints!)
+            shortcuts = m.get("shortcuts") or []
+            if isinstance(shortcuts, list):
+                for sc in shortcuts:
+                    if isinstance(sc, list) and sc:
+                        rel = str(sc[0]).strip()
+                        if rel:
+                            p = cur_dir / rel
+                            if p.is_file():
+                                candidates.append((0, str(p)))
+            # 2. Next check `bin` entries
+            bins = m.get("bin")
+            if isinstance(bins, str):
+                bins = [bins]
+            if isinstance(bins, list):
+                for b in bins:
+                    rel = b[0] if isinstance(b, list) and b else (b if isinstance(b, str) else "")
+                    if rel:
+                        p = cur_dir / str(rel).strip()
+                        if p.is_file():
+                            sub = _detect_pe_subsystem(str(p))
+                            prio = 1 if sub == 2 else 3
+                            candidates.append((prio, str(p)))
+        except Exception:
+            pass
+    # Sort: GUI shortcuts (0) -> GUI bins (1) -> CUI bins (3); prefer *-gui.exe or FM.exe or bash.exe
+    def _sort_key(item):
+        prio, p = item
+        bn = os.path.basename(p).lower()
+        gui_bonus = 0 if any(k in bn for k in ("-gui", "gui.", "fm.exe", "bash.exe", "run.bat", "terminal")) else 1
+        return (prio, gui_bonus, len(bn))
+
+    if candidates:
+        candidates.sort(key=_sort_key)
+        best = candidates[0][1]
+    else:
+        best = _pick_exe_in_dir(str(cur_dir), pkg_name)
+    if not best:
+        return ("", version, "cli")
+    sub = _detect_pe_subsystem(best)
+    if sub == 2 or best.lower().endswith(".bat"):
+        kind = "gui"
+    elif os.path.basename(best).lower() in ("nvim.exe", "yazi.exe", "fzf.exe", "htop.exe", "btop.exe", "lazygit.exe", "powershell.exe", "pwsh.exe", "cmd.exe"):
+        kind = "tui"
+    else:
+        kind = "cli"
+    return (best, version, kind)
+
+
 def scan_known_apps():
     home = get_sandbox_user_home()
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
@@ -578,13 +681,15 @@ def scan_known_apps():
 
     registry = [
         ("wt", "Windows Terminal", "Terminal", [
+            str(apps_dir / "windows-terminal" / "current" / "WindowsTerminal.exe"),
+            str(shims / "wt.exe"),
             os.path.join(local, r"Microsoft\WindowsApps\wt.exe"),
         ]),
         ("wezterm", "WezTerm", "Terminal", [
-            os.path.join(pf, r"WezTerm\wezterm-gui.exe"),
-            os.path.join(pf, r"WezTerm\wezterm.exe"),
             str(apps_dir / "wezterm" / "current" / "wezterm-gui.exe"),
             str(shims / "wezterm-gui.exe"),
+            os.path.join(pf, r"WezTerm\wezterm-gui.exe"),
+            os.path.join(pf, r"WezTerm\wezterm.exe"),
             str(shims / "wezterm.exe"),
         ]),
         ("powershell", "Windows PowerShell", "Terminal", [
@@ -593,10 +698,14 @@ def scan_known_apps():
         ("cmd", "Command Prompt", "Terminal", [
             os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), r"System32\cmd.exe"),
         ]),
+        ("git", "Git Bash", "Terminal", [
+            str(apps_dir / "git" / "current" / "git-bash.exe"),
+            os.path.join(pf, r"Git\git-bash.exe"),
+        ]),
         ("nvim", "Neovim", "Editor", [
-            os.path.join(pf, r"Neovim\bin\nvim.exe"),
             str(apps_dir / "neovim" / "current" / "bin" / "nvim.exe"),
             str(shims / "nvim.exe"),
+            os.path.join(pf, r"Neovim\bin\nvim.exe"),
         ]),
         ("sublime-text", "Sublime Text", "Editor", [
             str(apps_dir / "sublime-text" / "current" / "sublime_text.exe"),
@@ -605,13 +714,17 @@ def scan_known_apps():
             str(home / "Tools" / "sublime-text" / "sublime_text.exe"),
         ]),
         ("yazi", "Yazi File Manager", "Tools", [
+            str(apps_dir / "yazi" / "current" / "yazi.exe"),
             str(shims / "yazi.exe"),
             str(home / "Tools" / "yazi" / "*" / "yazi.exe"),
             str(home / "Tools" / "yazi" / "yazi.exe"),
         ]),
         ("7zip", "7-Zip File Manager", "Tools", [
-            os.path.join(pf, r"7-Zip\7zFM.exe"),
             str(apps_dir / "7zip" / "current" / "7zFM.exe"),
+            os.path.join(pf, r"7-Zip\7zFM.exe"),
+        ]),
+        ("python", "Python (Scoop)", "Dev", [
+            str(apps_dir / "python" / "current" / "python.exe"),
         ]),
         ("lightwan", "LightWAN", "Network", [
             os.path.join(pf, r"LightWAN\LightWAN.exe"),
@@ -635,16 +748,17 @@ def scan_known_apps():
             str(shims / "imhex.exe"),
         ]),
         ("neohtop", "NeoHtop", "Monitor", [
+            str(apps_dir / "neohtop" / "current" / "NeoHtop.exe"),
             os.path.join(local, r"Programs\neohtop\NeoHtop.exe"),
             os.path.join(pf, r"NeoHtop\NeoHtop.exe"),
             str(shims / "neohtop.exe"),
         ]),
         ("qutebrowser", "qutebrowser", "Browser", [
+            str(apps_dir / "qutebrowser" / "current" / "qutebrowser.exe"),
             os.path.join(pf, r"qutebrowser\qutebrowser.exe"),
             os.path.join(local, r"Programs\qutebrowser\qutebrowser.exe"),
             str(home / "Tools" / "qutebrowser" / "qutebrowser.exe"),
             str(home / "Tools" / "qutebrowser" / "*" / "qutebrowser.exe"),
-            str(apps_dir / "qutebrowser" / "current" / "qutebrowser.exe"),
             str(shims / "qutebrowser.exe"),
         ]),
         ("chrome", "Google Chrome", "Browser", [
@@ -673,22 +787,34 @@ def scan_known_apps():
             elif os.path.isfile(pat):
                 found_path = pat
                 break
+        is_sc = bool(found_path and ("\\scoop\\" in found_path.lower()))
+        sub = _detect_pe_subsystem(found_path) if found_path else 0
+        kind = "gui" if (sub == 2 or (found_path or "").lower().endswith(".bat")) else ("tui" if app_id in ("powershell", "cmd", "nvim", "yazi", "python") else "cli")
         results.append({
             "id": app_id,
             "name": name,
             "category": category,
             "installed": bool(found_path),
             "path": found_path or "",
+            "isScoop": is_sc,
+            "appKind": kind,
         })
 
-    # Also discover Scoop-installed apps dynamically
+    # Also discover Scoop-installed apps dynamically (validate manifest to ignore broken installs!)
     scoop_apps = []
     if apps_dir.is_dir():
         for entry in sorted(apps_dir.iterdir()):
             if entry.is_dir() and entry.name != "scoop":
                 cur = entry / "current"
-                if cur.is_dir():
-                    scoop_apps.append({"name": entry.name, "dir": str(cur)})
+                if cur.is_dir() and ((cur / "scoop-manifest.json").is_file() or (cur / "manifest.json").is_file()):
+                    exe_path, ver, kind = _resolve_scoop_app_entry(cur, entry.name)
+                    scoop_apps.append({
+                        "name": entry.name,
+                        "dir": str(cur),
+                        "version": ver,
+                        "exe": exe_path,
+                        "appKind": kind,
+                    })
 
     return {"known": results, "scoop": scoop_apps}
 
@@ -974,6 +1100,11 @@ def scan_system_apps(force_refresh: bool = False):
             if lt_norm and not lt_norm.startswith("shell:"):
                 path_to_key[lt_norm] = key
             return
+        # Preserve Scoop membership flag across merges so the Scoop filter always shows every Scoop-installed app!
+        if entry.get("isScoop"):
+            cur["isScoop"] = True
+        if not cur.get("appKind") and entry.get("appKind"):
+            cur["appKind"] = entry["appKind"]
         # Enrich existing item with missing metadata or launch capability
         if not cur.get("version") and entry.get("version"):
             cur["version"] = entry["version"]
@@ -1004,8 +1135,10 @@ def scan_system_apps(force_refresh: bool = False):
             "id": "known_" + k["id"],
             "name": k["name"],
             "version": "",
-            "publisher": "常用工具",
+            "publisher": "Scoop" if k.get("isScoop") else "常用工具",
             "source": "known",
+            "isScoop": bool(k.get("isScoop")),
+            "appKind": k.get("appKind") or "gui",
             "category": k.get("category") or "常用",
             "path": k["path"],
             "launchTarget": k["path"],
@@ -1013,18 +1146,22 @@ def scan_system_apps(force_refresh: bool = False):
             "canLaunch": True,
         }, priority=1)
 
-    # 2. Scoop apps
+    # 2. Scoop apps (uses manifest shortcuts -> GUI exe first, preserves exact version & isScoop flag!)
     for sc in known_bundle.get("scoop") or []:
         sname = sc["name"]
         sdir = sc["dir"]
-        shim_exe = shims_dir / f"{sname}.exe"
-        exe = str(shim_exe) if shim_exe.is_file() else _pick_exe_in_dir(sdir, sname)
+        exe = sc.get("exe") or ""
+        if not exe:
+            shim_exe = shims_dir / f"{sname}.exe"
+            exe = str(shim_exe) if shim_exe.is_file() else _pick_exe_in_dir(sdir, sname)
         _upsert({
             "id": "scoop_" + _normalize_app_key(sname)[:32],
             "name": sname,
-            "version": "",
+            "version": sc.get("version") or "",
             "publisher": "Scoop",
             "source": "scoop",
+            "isScoop": True,
+            "appKind": sc.get("appKind") or "cli",
             "category": "Scoop",
             "path": exe or sdir,
             "launchTarget": exe,
@@ -1053,6 +1190,9 @@ def scan_system_apps(force_refresh: bool = False):
         s_key = it.get("source")
         if s_key in counts:
             counts[s_key] += 1
+        # Count every Scoop-installed app (even if promoted into `known`, like WezTerm/Neovim/7-Zip!)
+        if it.get("isScoop") and s_key != "scoop":
+            counts["scoop"] += 1
 
     result = {
         "known": known_bundle.get("known") or [],
@@ -1142,53 +1282,150 @@ def launch_program(target: str, args=None, cwd: str = "", admin: bool = False):
     if not target:
         raise ValueError("path or target URL is required")
 
+    # Resolve bare executable names (e.g. "powershell.exe", "wezterm-gui.exe") via PATH / known apps
+    resolved = target
+    is_uri = "://" in target or target.lower().startswith(("ms-", "shell:"))
+    if not is_uri and not os.path.isfile(target):
+        which_hit = shutil.which(target, path=get_process_env().get("PATH"))
+        if which_hit:
+            resolved = which_hit
+
     work_dir = cwd.strip() if cwd else ""
-    if not work_dir and os.path.isfile(target):
-        work_dir = os.path.dirname(os.path.abspath(target))
+    if not work_dir and os.path.isfile(resolved):
+        # For terminals/shells/TUI tools, default CWD to user home instead of System32!
+        base_n = os.path.basename(resolved).lower()
+        if base_n in ("powershell.exe", "pwsh.exe", "cmd.exe", "wezterm-gui.exe", "wezterm.exe", "wt.exe", "windowsterminal.exe", "nvim.exe", "yazi.exe", "git-bash.exe"):
+            work_dir = str(get_sandbox_user_home())
+        else:
+            work_dir = os.path.dirname(os.path.abspath(resolved))
     if not work_dir or not os.path.isdir(work_dir):
         work_dir = str(get_sandbox_user_home())
 
-    is_uri = "://" in target or target.lower().startswith(("ms-", "shell:"))
+    arg_list = []
     arg_str = ""
     if isinstance(args, list):
-        arg_str = subprocess.list2cmdline([str(x) for x in args])
-    elif isinstance(args, str):
+        arg_list = [str(x) for x in args]
+        arg_str = subprocess.list2cmdline(arg_list)
+    elif isinstance(args, str) and args.strip():
+        import shlex
         arg_str = args.strip()
+        arg_list = shlex.split(arg_str, posix=False)
 
-    if os.name == "nt" and (is_uri or admin or target.lower().endswith((".bat", ".cmd", ".lnk", ".msc", ".cpl"))):
+    if os.name == "nt" and (is_uri or admin or resolved.lower().endswith((".bat", ".cmd", ".lnk", ".msc", ".cpl"))):
         verb = "runas" if admin else "open"
         rc = ctypes.windll.shell32.ShellExecuteW(
             None,
             verb,
-            target,
+            resolved,
             arg_str or None,
             work_dir,
             1,  # SW_SHOWNORMAL
         )
         if rc <= 32:
-            if target.lower().startswith("shell:"):
+            if resolved.lower().startswith("shell:"):
                 proc = subprocess.Popen(
-                    ["explorer.exe", target],
+                    ["explorer.exe", resolved],
                     cwd=work_dir,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-                return {"launched": target, "method": "explorer", "cwd": work_dir, "pid": proc.pid}
-            raise RuntimeError(f"ShellExecuteW failed with code {rc} for {target}")
-        return {"launched": target, "method": "ShellExecuteW", "cwd": work_dir, "pid": None}
+                return {"launched": resolved, "method": "explorer", "cwd": work_dir, "pid": proc.pid}
+            raise RuntimeError(f"ShellExecuteW failed with code {rc} for {resolved}")
+        return {"launched": resolved, "method": "ShellExecuteW", "cwd": work_dir, "pid": None}
 
-    cmd_list = [target]
-    if isinstance(args, list):
-        cmd_list.extend(str(x) for x in args)
-    elif isinstance(args, str) and args.strip():
-        import shlex
-        cmd_list.extend(shlex.split(args.strip(), posix=False))
-
-    creationflags = 0
+    # Windows PE subsystem-aware launching:
+    #   Subsystem 3 (CUI console/TUI): NEVER pass DETACHED_PROCESS or stdin=DEVNULL (causes instant silent exit!).
+    #     - Interactive TUI (nvim, yazi, etc.): prefer launching inside WezTerm GUI if installed, else CREATE_NEW_CONSOLE!
+    #     - Shells (powershell, pwsh, cmd, python): launch with CREATE_NEW_CONSOLE so a real visible console window opens!
+    #     - One-shot CLI tools (rg, fd, jq, git, 7z, ssh): open an interactive console running `<exe> --help` / staying open!
+    #   Subsystem 2 (GUI): launch with SW_SHOWNORMAL & CREATE_NEW_PROCESS_GROUP (no DETACHED_PROCESS) + short liveness check!
     if os.name == "nt":
-        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        sub = _detect_pe_subsystem(resolved)
+        base_n = os.path.basename(resolved).lower()
+        if sub == 3:
+            tui_tools = {"nvim.exe", "yazi.exe", "btop.exe", "htop.exe", "lazygit.exe", "fzf.exe"}
+            shells = {"powershell.exe", "pwsh.exe", "cmd.exe", "python.exe", "bash.exe"}
+            new_console_flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 1  # SW_SHOWNORMAL
 
+            if base_n in tui_tools:
+                wez_gui = resolve_known_app_path("wezterm")
+                if wez_gui and os.path.isfile(wez_gui) and "wezterm-gui" in wez_gui.lower():
+                    cmd_list = [wez_gui, "start", "--cwd", work_dir, "--", resolved] + arg_list
+                    proc = subprocess.Popen(
+                        cmd_list,
+                        cwd=work_dir,
+                        env=get_process_env(),
+                        startupinfo=si,
+                        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200),
+                    )
+                    return {"launched": resolved, "method": "WezTerm-TUI", "cwd": work_dir, "pid": proc.pid}
+                cmd_list = [resolved] + arg_list
+                proc = subprocess.Popen(
+                    cmd_list,
+                    cwd=work_dir,
+                    env=get_process_env(),
+                    startupinfo=si,
+                    creationflags=new_console_flags,
+                )
+                return {"launched": resolved, "method": "NewConsole-TUI", "cwd": work_dir, "pid": proc.pid}
+
+            if base_n in shells:
+                cmd_list = [resolved] + arg_list
+                proc = subprocess.Popen(
+                    cmd_list,
+                    cwd=work_dir,
+                    env=get_process_env(),
+                    startupinfo=si,
+                    creationflags=new_console_flags,
+                )
+                return {"launched": resolved, "method": "NewConsole", "cwd": work_dir, "pid": proc.pid}
+
+            # One-shot CLI tool without args -> wrap in interactive PowerShell console so window doesn't flash & disappear
+            cli_dir = os.path.dirname(os.path.abspath(resolved))
+            if arg_list:
+                ps_wrap = f"$env:PATH='{cli_dir.replace(chr(39), chr(39)*2)};'+$env:PATH; & '{resolved.replace(chr(39), chr(39)*2)}' {arg_str}"
+            else:
+                ps_wrap = f"$env:PATH='{cli_dir.replace(chr(39), chr(39)*2)};'+$env:PATH; Write-Host '=== CLI 工具环境已就绪: {base_n} ===' -ForegroundColor Cyan; & '{resolved.replace(chr(39), chr(39)*2)}' --version 2>$null; if ($LASTEXITCODE -ne 0) {{ & '{resolved.replace(chr(39), chr(39)*2)}' -h 2>&1 | Select-Object -First 25 }}"
+            proc = subprocess.Popen(
+                ["powershell.exe", "-NoLogo", "-NoExit", "-Command", ps_wrap],
+                cwd=work_dir,
+                env=get_process_env(),
+                startupinfo=si,
+                creationflags=new_console_flags,
+            )
+            return {"launched": resolved, "method": "NewConsole-CLI", "cwd": work_dir, "pid": proc.pid}
+
+        # GUI executable (Subsystem 2 or unknown)
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 1  # SW_SHOWNORMAL
+        cmd_list = [resolved] + arg_list
+        proc = subprocess.Popen(
+            cmd_list,
+            cwd=work_dir,
+            env=get_process_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            startupinfo=si,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200),
+        )
+        # Brief check to detect immediate launch crashes (some GUI launchers fork and exit 0, which is fine!)
+        time.sleep(0.25)
+        rc = proc.poll()
+        if rc is not None and rc != 0:
+            # Fallback to ShellExecuteW for apps requiring Explorer shell context
+            se_rc = ctypes.windll.shell32.ShellExecuteW(None, "open", resolved, arg_str or None, work_dir, 1)
+            if se_rc > 32:
+                return {"launched": resolved, "method": "ShellExecuteW-Fallback", "cwd": work_dir, "pid": None}
+            raise RuntimeError(f"Process exited immediately with code {rc} for {resolved}")
+        return {"launched": resolved, "method": "GUI", "cwd": work_dir, "pid": proc.pid}
+
+    cmd_list = [resolved] + arg_list
     proc = subprocess.Popen(
         cmd_list,
         cwd=work_dir,
@@ -1196,9 +1433,8 @@ def launch_program(target: str, args=None, cwd: str = "", admin: bool = False):
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        creationflags=creationflags,
     )
-    return {"launched": target, "method": "Popen", "cwd": work_dir, "pid": proc.pid}
+    return {"launched": resolved, "method": "Popen", "cwd": work_dir, "pid": proc.pid}
 
 
 def list_running_processes(query: str = "", limit: int = 120):

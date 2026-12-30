@@ -2,14 +2,48 @@
   "groupId": "python-scoop",
   "templates": [
     {
-      "id": "scoop-china-bootstrap",
-      "title": "一键安装 Scoop + 四大桶 + 全新 Python",
-      "subtitle": "防空目录离线包机制部署 Scoop，挂载南大 main / extras / versions / java 四大桶并新装最新版 Python",
+      "id": "scoop-checklist-install",
+      "title": "🪣 Scoop 软件清单勾选 · 批量安装并启动",
+      "subtitle": "勾选需要的 Scoop 软件一键批量安装（自动跳过已装、逐包校验与镜像切换重试、自动注入配置），装完可自动拉起 GUI/终端应用",
       "api": "ps-exec",
       "usePrelude": true,
-      "timeoutMs": 600000,
-      "tags": ["Scoop", "Python", "四大桶"],
+      "timeoutMs": 1200000,
+      "tags": ["核心推荐", "Scoop", "勾选装机", "启动"],
       "params": [
+        {
+          "key": "packages",
+          "label": "勾选要安装的 Scoop 软件（支持下拉搜索多选）",
+          "type": "multiselect",
+          "default": ["extras/wezterm", "main/neovim", "extras/sublime-text", "main/7zip", "main/git", "main/python"],
+          "options": [
+            { "label": "WezTerm（现代 GPU 终端 · extras/wezterm）", "value": "extras/wezterm" },
+            { "label": "Windows Terminal（微软终端 · extras/windows-terminal）", "value": "extras/windows-terminal" },
+            { "label": "Neovim（终端编辑器 · main/neovim）", "value": "main/neovim" },
+            { "label": "Sublime Text 4（轻量代码/大日志编辑器 · extras/sublime-text）", "value": "extras/sublime-text" },
+            { "label": "Yazi（终端文件管理器 · main/yazi）", "value": "main/yazi" },
+            { "label": "7-Zip（压缩工具 · main/7zip）", "value": "main/7zip" },
+            { "label": "Git（版本控制 + Git Bash · main/git）", "value": "main/git" },
+            { "label": "Python 3（全新独立版 + 清华 Pip 源 · main/python）", "value": "main/python" },
+            { "label": "ripgrep / rg（全文极速搜索 · main/ripgrep）", "value": "main/ripgrep" },
+            { "label": "fd（极速文件检索 · main/fd）", "value": "main/fd" },
+            { "label": "fzf（交互模糊搜索 · main/fzf）", "value": "main/fzf" },
+            { "label": "jq（JSON 命令行工具 · main/jq）", "value": "main/jq" },
+            { "label": "Temurin JDK 25（Ghidra 必需 · java/temurin25-jdk）", "value": "java/temurin25-jdk" },
+            { "label": "Ghidra（逆向反编译平台 · extras/ghidra）", "value": "extras/ghidra" },
+            { "label": "x64dbg（Windows 动态调试器 · extras/x64dbg）", "value": "extras/x64dbg" },
+            { "label": "ImHex（十六进制编辑器 · extras/imhex）", "value": "extras/imhex" },
+            { "label": "NeoHtop（图形进程监控 · extras/neohtop）", "value": "extras/neohtop" },
+            { "label": "qutebrowser（Vim 键位浏览器 · extras/qutebrowser）", "value": "extras/qutebrowser" },
+            { "label": "OpenSSH（main/openssh）", "value": "main/openssh" }
+          ]
+        },
+        {
+          "key": "extraPkgs",
+          "label": "额外补充 Scoop 包名（可选，空格或逗号分隔，如 extras/vscode main/curl）",
+          "type": "text",
+          "default": "",
+          "placeholder": "留空仅装上面勾选的软件"
+        },
         {
           "key": "mirrorPrefix",
           "label": "GitHub 下载镜像源",
@@ -17,52 +51,18 @@
           "default": "https://gh-proxy.com/",
           "options": [
             { "label": "gh-proxy.com（推荐，失败自动切 ghproxy）", "value": "https://gh-proxy.com/" },
-            { "label": "ghproxy.net", "value": "https://ghproxy.net/" }
+            { "label": "ghproxy.net", "value": "https://ghproxy.net/" },
+            { "label": "关闭镜像（已连代理）", "value": "" }
           ]
-        }
-      ],
-      "command": "$s=Ensure-ScoopBucketsReady -BucketNames @('main','extras','versions','java') -PreferredMirror {{ps:mirrorPrefix}};$h=Get-SandboxUserHome;& $s install --no-update-scoop 7zip dark sudo git python 2>&1|Out-String|Write-Output;$py=Join-Path $h 'scoop\\apps\\python\\current';$exe=Join-Path $py 'python.exe';if(Test-Path $exe){Add-SandboxUserPath @($py,(Join-Path $py 'Scripts'));& $exe -m pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple|Out-Null;'python ready: '+(& $exe --version 2>&1)}"
-    },
-    {
-      "id": "scoop-add-buckets",
-      "title": "🪣 添加 Scoop 软件桶 (extras / versions / java)",
-      "subtitle": "走南京大学镜像添加指定软件桶，version 自动识别为官方 versions",
-      "api": "ps-exec",
-      "usePrelude": true,
-      "timeoutMs": 300000,
-      "tags": ["Scoop", "Buckets"],
-      "params": [
-        {
-          "key": "buckets",
-          "label": "桶名（空格分隔）",
-          "type": "text",
-          "default": "extras versions java"
-        }
-      ],
-      "command": "$n=@({{ps:buckets}}.Trim() -split '\\s+'|Where-Object{$_});$s=Ensure-ScoopBucketsReady -BucketNames $n;& $s bucket list 2>&1|Out-String"
-    },
-    {
-      "id": "env-export-snapshot",
-      "title": "📤 导出当前满意环境（快照）",
-      "subtitle": "汇总 Scoop 桶（转南大源）、已装软件与 Pip 库为标准 JSON",
-      "api": "ps-exec",
-      "usePrelude": true,
-      "tags": ["导出配置", "环境备份"],
-      "params": [
-        {
-          "key": "includePip",
-          "label": "记录 Pip 顶层库",
-          "type": "switch",
-          "default": true
         },
         {
-          "key": "copyToClipboard",
-          "label": "自动复制到剪贴板",
+          "key": "autoLaunch",
+          "label": "安装完成后自动启动所选 GUI / 终端软件（如 WezTerm、Sublime Text、x64dbg 等）",
           "type": "switch",
           "default": true
         }
       ],
-      "command": "$h=Get-SandboxUserHome;$s=Join-Path $h 'scoop\\apps\\scoop\\current\\bin\\scoop.ps1';if(-not(Test-Path -LiteralPath $s)){throw 'scoop not installed yet'};$d=((& $s export|Out-String)|ConvertFrom-Json);$nju=@('main','extras','versions','java','nonportable');$b=@($d.buckets|ForEach-Object{$n=[string]$_.Name;$src=if($nju -contains $n.ToLower()){\"https://mirror.nju.edu.cn/git/scoop-$($n.ToLower()).git\"}else{[string]$_.Source};[ordered]@{Name=$n;Source=$src}});$a=@($d.apps|ForEach-Object{[ordered]@{Name=[string]$_.Name;Source=[string]$_.Source}});$pip=@();$exe=Join-Path $h 'scoop\\apps\\python\\current\\python.exe';if({{includePip}} -and (Test-Path $exe)){try{$p=(& $exe -m pip list --not-required --format=json 2>$null|ConvertFrom-Json);$pip=@($p|Where-Object{@('pip','setuptools','wheel') -notcontains $_.name.ToLower()}|ForEach-Object{[string]$_.name})}catch{}};$o=[ordered]@{buckets=$b;apps=$a;pipPackages=$pip}|ConvertTo-Json -Depth 5;if({{copyToClipboard}}){Set-Clipboard -Value $o;Write-Output '# snapshot copied to clipboard, paste into config/scoopfile.json'};Write-Output $o"
+      "command": "$sel=@({{packages}} -split '[,\\s]+'|Where-Object{$_});$ext=@(({{b64:extraPkgs}}) -split '[,\\s]+'|Where-Object{$_});$all=New-Object System.Collections.Generic.List[string];foreach($x in ($sel+$ext)){if($x -and -not $all.Contains($x)){if($x -match 'ghidra' -and -not $all.Contains('java/temurin25-jdk')){$all.Add('java/temurin25-jdk')};$all.Add($x)}};if($all.Count -eq 0){throw 'select at least one Scoop package'};$m={{ps:mirrorPrefix}};$doLaunch={{autoLaunch}};$res=Install-ScoopPackagesRobust -Packages $all.ToArray() -PreferredMirror $m;$guiIds=@('wezterm','windows-terminal','sublime-text','imhex','x64dbg','ghidra','qutebrowser','neohtop','7zip');$prof=[pscustomobject]@{defaultShell='powershell.exe';quteStartUrl='http://127.0.0.1:18999/';pipPackages='requests httpx rich'};foreach($pkg in $all){$short=($pkg -split '/')[-1].ToLowerInvariant();if(-not (Test-ScoopAppInstalled $short)){continue};$exe=[string](Resolve-KnownApp $short);Apply-SoftwarePostConfig -Id $short -Profile $prof -InstalledPath $exe -AutoLaunch:$false;if($doLaunch -and ($guiIds -contains $short) -and $exe -and (Test-Path -LiteralPath $exe)){Write-Output \"[launch] $short -> $exe\";Start-GuiOrLauncher -FilePath $exe|Out-Null}};Write-Output \"=== Scoop batch done: installed=$($res.Installed.Count) skipped=$($res.Skipped.Count) failed=$($res.Failed.Count) ===\";if($res.Failed.Count -gt 0){Write-Output ('FAILED: '+($res.Failed -join ', '))};& $res.ScoopPs1 list | Format-Table -AutoSize | Out-String | Write-Output"
     },
     {
       "id": "env-reproduce-snapshot",
@@ -108,7 +108,70 @@
           "default": false
         }
       ],
-      "command": "$mode={{ps:sourceMode}};$inline=({{b64:inlineJson}}).Trim();$m={{ps:mirrorPrefix}};$doUp={{upgradeOutdated}};if($mode -eq 'inline'){if(-not $inline){throw 'paste snapshot json first or switch to repo mode'};$snap=$inline|ConvertFrom-Json}else{$sp=Join-Path (Get-SandboxDownloadsDir) 'scoopfile-latest.json';Remove-Item -LiteralPath $sp -Force -ErrorAction SilentlyContinue;$u=@('{{url:config/scoopfile.json}}')+(Expand-GitHubMirrorUrls 'https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/config/scoopfile.json' $m)+@('https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/config/scoopfile.json');Invoke-RobustDownload -Urls $u -DestPath $sp -ExpectedType 'TEXT' -MinBytes 50|Out-Null;$snap=(Get-Content -LiteralPath $sp -Raw -Encoding UTF8)|ConvertFrom-Json};$bn=@($snap.buckets|ForEach-Object{[string]$_.Name}|Where-Object{$_});$s=Ensure-ScoopBucketsReady -BucketNames $bn -PreferredMirror $m;$h=Get-SandboxUserHome;Remove-Item (Join-Path $h 'scoop\\cache\\*.download') -Force -ErrorAction SilentlyContinue;$t=@($snap.apps|ForEach-Object{if($_.Source -and ($_.Source -notmatch '^https?:')){\"$($_.Source)/$($_.Name)\"}else{[string]$_.Name}}|Where-Object{$_});$okList=@();$skipList=@();$upList=@();$failList=@();foreach($pkg in $t){$parts=$pkg -split '/';$bkt=if($parts.Count -gt 1){$parts[0]}else{'main'};$short=$parts[-1];$curDir=Join-Path $h \"scoop\\apps\\$short\\current\";$curMan=if(Test-Path -LiteralPath (Join-Path $curDir 'scoop-manifest.json')){Join-Path $curDir 'scoop-manifest.json'}elseif(Test-Path -LiteralPath (Join-Path $curDir 'manifest.json')){Join-Path $curDir 'manifest.json'}else{''};if($curMan){$instVer='';try{$instVer=[string]((Get-Content -LiteralPath $curMan -Raw -Encoding UTF8|ConvertFrom-Json).version)}catch{};$bktMan=Join-Path $h \"scoop\\buckets\\$bkt\\bucket\\$short.json\";$latVer='';if(Test-Path -LiteralPath $bktMan){try{$latVer=[string]((Get-Content -LiteralPath $bktMan -Raw -Encoding UTF8|ConvertFrom-Json).version)}catch{}};if((-not $doUp) -or (-not $latVer) -or ($instVer -eq $latVer)){Write-Output \"[skip] $pkg ($instVer) already installed\";$skipList+=$pkg;$okList+=$pkg;continue};$newer=$false;try{if([version]($instVer -replace '[^0-9.]','') -gt [version]($latVer -replace '[^0-9.]','')){$newer=$true}}catch{};if($newer){Write-Output \"[skip] $pkg ($instVer > bucket $latVer) already newer\";$skipList+=$pkg;$okList+=$pkg;continue};Write-Output \">>> [upgrade] $pkg ($instVer -> $latVer)\";& $s update $short 2>&1|ForEach-Object{\"$_\"};$upList+=$pkg;$okList+=$pkg;continue};Write-Output \">>> [install] $pkg\";& $s install --no-update-scoop $pkg 2>&1|ForEach-Object{\"$_\"};$curMan=if(Test-Path -LiteralPath (Join-Path $curDir 'scoop-manifest.json')){Join-Path $curDir 'scoop-manifest.json'}elseif(Test-Path -LiteralPath (Join-Path $curDir 'manifest.json')){Join-Path $curDir 'manifest.json'}else{''};if(-not $curMan){Write-Output \"[retry] cleaning partial & switching mirror for $pkg\";Remove-Item (Join-Path $h 'scoop\\cache\\*.download') -Force -ErrorAction SilentlyContinue;& $s uninstall $short 2>$null|Out-Null;$alt=Resolve-WorkingGhProxy -PreferredMirror $(if($m -like '*gh-proxy.com*'){'https://ghproxy.net/'}else{'https://gh-proxy.com/'});if($alt){& $s config GH_PROXY $alt|Out-Null}else{& $s config rm GH_PROXY 2>$null|Out-Null};& $s install --no-update-scoop $pkg 2>&1|ForEach-Object{\"$_\"};$curMan=if(Test-Path -LiteralPath (Join-Path $curDir 'scoop-manifest.json')){Join-Path $curDir 'scoop-manifest.json'}elseif(Test-Path -LiteralPath (Join-Path $curDir 'manifest.json')){Join-Path $curDir 'manifest.json'}else{''}};if($curMan){$okList+=$pkg}else{$failList+=$pkg}};$py=Join-Path $h 'scoop\\apps\\python\\current';$exe=Join-Path $py 'python.exe';if(Test-Path $exe){Add-SandboxUserPath @($py,(Join-Path $py 'Scripts'));& $exe -m pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple|Out-Null;if($snap.pipPackages){$p=@($snap.pipPackages|ForEach-Object{[string]$_}|Where-Object{$_});& $exe -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple @p 2>&1|ForEach-Object{\"$_\"}}};$jdk=Join-Path $h 'scoop\\apps\\temurin25-jdk\\current';if(Test-Path $jdk){[Environment]::SetEnvironmentVariable('JAVA_HOME',$jdk,'User');Add-SandboxUserPath @((Join-Path $jdk 'bin'));Write-Output \"[config] JAVA_HOME=$jdk\"};$st=Join-Path $h 'scoop\\apps\\sublime-text\\current';if(Test-Path $st){Add-SandboxUserPath @($st)};if($t -match 'wezterm'){[IO.File]::WriteAllText((Join-Path $h '.wezterm.lua'),\"return {`n  default_prog = { 'powershell.exe', '-NoLogo' },`n}`n\",(New-Object System.Text.UTF8Encoding($false)))};Write-Output \"=== reproduce done: ok=$($okList.Count)/$($t.Count) skipped=$($skipList.Count) upgraded=$($upList.Count) failed=$($failList.Count) ===\";if($failList.Count -gt 0){Write-Output ('FAILED: '+($failList -join ', '))};& $s list 2>&1|ForEach-Object{\"$_\"}"
+      "command": "$mode={{ps:sourceMode}};$inline=({{b64:inlineJson}}).Trim();$m={{ps:mirrorPrefix}};$doUp={{upgradeOutdated}};if($mode -eq 'inline'){if(-not $inline){throw 'paste snapshot json first or switch to repo mode'};$snap=$inline|ConvertFrom-Json}else{$sp=Join-Path (Get-SandboxDownloadsDir) 'scoopfile-latest.json';Remove-Item -LiteralPath $sp -Force -ErrorAction SilentlyContinue;$u=@('{{url:config/scoopfile.json}}')+(Expand-GitHubMirrorUrls 'https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/config/scoopfile.json' $m)+@('https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/config/scoopfile.json');Invoke-RobustDownload -Urls $u -DestPath $sp -ExpectedType 'TEXT' -MinBytes 50|Out-Null;$snap=(Get-Content -LiteralPath $sp -Raw -Encoding UTF8)|ConvertFrom-Json};$bn=@($snap.buckets|ForEach-Object{[string]$_.Name}|Where-Object{$_});$s=Ensure-ScoopBucketsReady -BucketNames $bn -PreferredMirror $m;$h=Get-SandboxUserHome;Remove-Item (Join-Path $h 'scoop\\cache\\*.download') -Force -ErrorAction SilentlyContinue;$t=@($snap.apps|ForEach-Object{if($_.Source -and ($_.Source -notmatch '^https?:')){\"$($_.Source)/$($_.Name)\"}else{[string]$_.Name}}|Where-Object{$_});$okList=@();$skipList=@();$upList=@();$failList=@();foreach($pkg in $t){$parts=$pkg -split '/';$bkt=if($parts.Count -gt 1){$parts[0]}else{'main'};$short=$parts[-1];$cur=Test-ScoopAppInstalled $short;if($cur){$instVer=$cur.Version;$bktMan=Join-Path $h \"scoop\\buckets\\$bkt\\bucket\\$short.json\";$latVer='';if(Test-Path -LiteralPath $bktMan){try{$latVer=[string]((Get-Content -LiteralPath $bktMan -Raw -Encoding UTF8|ConvertFrom-Json).version)}catch{}};if((-not $doUp) -or (-not $latVer) -or ($instVer -eq $latVer)){Write-Output \"[skip] $pkg ($instVer) already installed\";$skipList+=$pkg;$okList+=$pkg;continue};$newer=$false;try{if([version]($instVer -replace '[^0-9.]','') -gt [version]($latVer -replace '[^0-9.]','')){$newer=$true}}catch{};if($newer){Write-Output \"[skip] $pkg ($instVer > bucket $latVer) already newer\";$skipList+=$pkg;$okList+=$pkg;continue};Write-Output \">>> [upgrade] $pkg ($instVer -> $latVer)\";& $s update $short 2>&1|ForEach-Object{Write-Host \"$_\"};$upList+=$pkg;$okList+=$pkg;continue};Write-Output \">>> [install] $pkg\";& $s install --no-update-scoop $pkg 2>&1|ForEach-Object{Write-Host \"$_\"};$cur=Test-ScoopAppInstalled $short;if(-not $cur){Write-Output \"[retry] cleaning partial & switching mirror for $pkg\";Remove-Item (Join-Path $h 'scoop\\cache\\*.download') -Force -ErrorAction SilentlyContinue;& $s uninstall $short 2>$null|Out-Null;$alt=Resolve-WorkingGhProxy -PreferredMirror $(if($m -like '*gh-proxy.com*'){'https://ghproxy.net/'}else{'https://gh-proxy.com/'});if($alt){& $s config GH_PROXY $alt|Out-Null}else{& $s config rm GH_PROXY 2>$null|Out-Null};& $s install --no-update-scoop $pkg 2>&1|ForEach-Object{Write-Host \"$_\"};$cur=Test-ScoopAppInstalled $short};if($cur){$okList+=$pkg}else{$failList+=$pkg}};$py=Join-Path $h 'scoop\\apps\\python\\current';$exe=Join-Path $py 'python.exe';if(Test-Path $exe){Add-SandboxUserPath @($py,(Join-Path $py 'Scripts'));& $exe -m pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple|Out-Null;if($snap.pipPackages){$p=@($snap.pipPackages|ForEach-Object{[string]$_}|Where-Object{$_});& $exe -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple @p 2>&1|ForEach-Object{Write-Host \"$_\"}}};$jdk=Join-Path $h 'scoop\\apps\\temurin25-jdk\\current';if(Test-Path $jdk){[Environment]::SetEnvironmentVariable('JAVA_HOME',$jdk,'User');Add-SandboxUserPath @((Join-Path $jdk 'bin'));Write-Output \"[config] JAVA_HOME=$jdk\"};$st=Join-Path $h 'scoop\\apps\\sublime-text\\current';if(Test-Path $st){Add-SandboxUserPath @($st)};if($t -match 'wezterm'){[IO.File]::WriteAllText((Join-Path $h '.wezterm.lua'),\"return {`n  default_prog = { 'powershell.exe', '-NoLogo' },`n}`n\",(New-Object System.Text.UTF8Encoding($false)))};Write-Output \"=== reproduce done: ok=$($okList.Count)/$($t.Count) skipped=$($skipList.Count) upgraded=$($upList.Count) failed=$($failList.Count) ===\";if($failList.Count -gt 0){Write-Output ('FAILED: '+($failList -join ', '))};& $s list | Format-Table -AutoSize | Out-String | Write-Output"
+    },
+    {
+      "id": "scoop-china-bootstrap",
+      "title": "一键安装 Scoop + 四大桶 + 全新 Python",
+      "subtitle": "防空目录离线包机制部署 Scoop，挂载南大 main / extras / versions / java 四大桶并新装最新版 Python",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "timeoutMs": 600000,
+      "tags": ["Scoop", "Python", "四大桶"],
+      "params": [
+        {
+          "key": "mirrorPrefix",
+          "label": "GitHub 下载镜像源",
+          "type": "select",
+          "default": "https://gh-proxy.com/",
+          "options": [
+            { "label": "gh-proxy.com（推荐，失败自动切 ghproxy）", "value": "https://gh-proxy.com/" },
+            { "label": "ghproxy.net", "value": "https://ghproxy.net/" }
+          ]
+        }
+      ],
+      "command": "$res=Install-ScoopPackagesRobust -Packages @('main/7zip','main/dark','main/sudo','main/git','main/python') -Buckets @('main','extras','versions','java') -PreferredMirror {{ps:mirrorPrefix}};$h=Get-SandboxUserHome;$py=Join-Path $h 'scoop\\apps\\python\\current';$exe=Join-Path $py 'python.exe';if(Test-Path $exe){Add-SandboxUserPath @($py,(Join-Path $py 'Scripts'));& $exe -m pip config set global.index-url https://pypi.tuna.tsinghua.edu.cn/simple|Out-Null;'python ready: '+(& $exe --version 2>&1)}"
+    },
+    {
+      "id": "scoop-add-buckets",
+      "title": "🪣 添加 Scoop 软件桶 (extras / versions / java)",
+      "subtitle": "走南京大学镜像添加指定软件桶，version 自动识别为官方 versions",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "timeoutMs": 300000,
+      "tags": ["Scoop", "Buckets"],
+      "params": [
+        {
+          "key": "buckets",
+          "label": "桶名（空格分隔）",
+          "type": "text",
+          "default": "extras versions java"
+        }
+      ],
+      "command": "$n=@({{ps:buckets}}.Trim() -split '\\s+'|Where-Object{$_});$s=Ensure-ScoopBucketsReady -BucketNames $n;& $s bucket list | Format-Table -AutoSize | Out-String | Write-Output"
+    },
+    {
+      "id": "env-export-snapshot",
+      "title": "📤 导出当前满意环境（快照）",
+      "subtitle": "汇总 Scoop 桶（转南大源）、已装软件与 Pip 库为标准 JSON",
+      "api": "ps-exec",
+      "usePrelude": true,
+      "tags": ["导出配置", "环境备份"],
+      "params": [
+        {
+          "key": "includePip",
+          "label": "记录 Pip 顶层库",
+          "type": "switch",
+          "default": true
+        },
+        {
+          "key": "copyToClipboard",
+          "label": "自动复制到剪贴板",
+          "type": "switch",
+          "default": true
+        }
+      ],
+      "command": "$h=Get-SandboxUserHome;$s=Join-Path $h 'scoop\\apps\\scoop\\current\\bin\\scoop.ps1';if(-not(Test-Path -LiteralPath $s)){throw 'scoop not installed yet'};$d=((& $s export|Out-String)|ConvertFrom-Json);$nju=@('main','extras','versions','java','nonportable');$b=@($d.buckets|ForEach-Object{$n=[string]$_.Name;$src=if($nju -contains $n.ToLower()){\"https://mirror.nju.edu.cn/git/scoop-$($n.ToLower()).git\"}else{[string]$_.Source};[ordered]@{Name=$n;Source=$src}});$a=@($d.apps|ForEach-Object{[ordered]@{Name=[string]$_.Name;Source=[string]$_.Source}});$pip=@();$exe=Join-Path $h 'scoop\\apps\\python\\current\\python.exe';if({{includePip}} -and (Test-Path $exe)){try{$p=(& $exe -m pip list --not-required --format=json 2>$null|ConvertFrom-Json);$pip=@($p|Where-Object{@('pip','setuptools','wheel') -notcontains $_.name.ToLower()}|ForEach-Object{[string]$_.name})}catch{}};$o=[ordered]@{buckets=$b;apps=$a;pipPackages=$pip}|ConvertTo-Json -Depth 5;if({{copyToClipboard}}){Set-Clipboard -Value $o;Write-Output '# snapshot copied to clipboard, paste into config/scoopfile.json'};Write-Output $o"
     },
     {
       "id": "scoop-python-run",
@@ -153,35 +216,6 @@
         }
       ],
       "command": "$h=Get-SandboxUserHome;$py=Join-Path $h 'scoop\\apps\\python\\current\\python.exe';if(-not(Test-Path -LiteralPath $py)){throw 'scoop python not installed'};$p={{ps:packages}}.Trim() -split '\\s+';& $py -m pip install -i https://pypi.tuna.tsinghua.edu.cn/simple @p 2>&1|Out-String"
-    },
-    {
-      "id": "scoop-batch-install",
-      "title": "Scoop 按需增装任意包",
-      "subtitle": "随时补充安装，自动走已注入的国内镜像",
-      "api": "ps-exec",
-      "usePrelude": true,
-      "timeoutMs": 600000,
-      "tags": ["Scoop", "扩展"],
-      "params": [
-        {
-          "key": "pkgList",
-          "label": "包名（空格分隔）",
-          "type": "text",
-          "default": "ripgrep fd fzf yazi jq"
-        },
-        {
-          "key": "mirrorPrefix",
-          "label": "GitHub 下载镜像源",
-          "type": "select",
-          "default": "https://gh-proxy.com/",
-          "options": [
-            { "label": "gh-proxy.com（推荐）", "value": "https://gh-proxy.com/" },
-            { "label": "ghproxy.net", "value": "https://ghproxy.net/" },
-            { "label": "关闭镜像（已连代理）", "value": "" }
-          ]
-        }
-      ],
-      "command": "$s=Ensure-ScoopChinaReady -PreferredMirror {{ps:mirrorPrefix}} -EnableGhProxy ([bool]{{ps:mirrorPrefix}});$p={{ps:pkgList}}.Trim() -split '\\s+';& $s install --no-update-scoop @p 2>&1|Out-String"
     }
   ]
 }

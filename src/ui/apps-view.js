@@ -19,6 +19,7 @@ export function createAppsView({
   let loading = false;
   let profileExpanded = false;
   let swCategoryFilter = "all";
+  let swSourceFilter = "all"; // "all" | "scoop" | "direct" | "installed" | "missing"
   let dropdownOpen = false;
   let dropdownQuery = "";
   let appSearchQuery = "";
@@ -84,13 +85,15 @@ export function createAppsView({
     }
   }
 
-  async function launchTarget({ path, args = "", admin = false }) {
+  async function launchTarget({ path, args = "", admin = false, label = "" }) {
     const s = store.getState();
     try {
       const res = await agentPost(s.agentBaseUrl, s.agentToken, "/api/launch", { path, args, admin });
-      showToast(`🚀 已启动: ${path}${res.pid ? " (PID " + res.pid + ")" : ""}`);
+      const title = label || path.split(/[\\/]/).pop() || path;
+      const meta = [res.method ? res.method : "", res.pid ? `PID ${res.pid}` : ""].filter(Boolean).join(" · ");
+      showToast(`🚀 已启动 ${title}${meta ? ` (${meta})` : ""}`);
     } catch (err) {
-      showToast("启动失败: " + err.message, 3200);
+      showToast("启动失败: " + err.message, 3600);
     }
   }
 
@@ -118,20 +121,39 @@ export function createAppsView({
     };
   }
 
-  function getInstalledIdSet() {
-    const set = new Set();
-    if (!appsData) return set;
+  function getInstalledInfoMap() {
+    const map = new Map();
+    if (!appsData) return map;
+    for (const sc of appsData.scoop || []) {
+      const info = {
+        path: sc.exe || "",
+        version: sc.version || "",
+        isScoop: true,
+        appKind: sc.appKind || "cli"
+      };
+      map.set(sc.name, info);
+      if (sc.name === "neovim") map.set("nvim", info);
+      if (sc.name === "windows-terminal") map.set("wt", info);
+    }
     for (const k of appsData.known || []) {
       if (k.installed) {
-        set.add(k.id);
-        if (k.id === "nvim") set.add("neovim");
-        if (k.id === "wt") set.add("windows-terminal");
+        const prev = map.get(k.id) || {};
+        const info = {
+          path: k.path || prev.path || "",
+          version: prev.version || "",
+          isScoop: Boolean(k.isScoop || prev.isScoop),
+          appKind: k.appKind || prev.appKind || "gui"
+        };
+        map.set(k.id, info);
+        if (k.id === "nvim") map.set("neovim", info);
+        if (k.id === "wt") map.set("windows-terminal", info);
       }
     }
-    for (const sc of appsData.scoop || []) {
-      set.add(sc.name);
-    }
-    return set;
+    return map;
+  }
+
+  function getInstalledIdSet() {
+    return new Set(getInstalledInfoMap().keys());
   }
 
   function openSoftwareRowModal(existing = null) {
@@ -361,7 +383,7 @@ export function createAppsView({
       showToast("⚠️ 请至少勾选一个软件");
       return;
     }
-    const mode = state.softwareInstallMode || "direct";
+    const mode = state.softwareInstallMode || "scoop";
     const mirror = state.softwareMirror ?? "https://gh-proxy.com/";
     const concurrency = Number(state.softwareConcurrency) || 4;
     const autoLaunch = state.softwareAutoLaunch !== false;
@@ -410,8 +432,10 @@ export function createAppsView({
   function renderDeployTab(s) {
     const { items, presets } = getMergedSoftwareItems(s);
     const selSet = new Set(s.selectedSoftwareIds || []);
-    const installedSet = getInstalledIdSet();
-    const mode = s.softwareInstallMode || "direct";
+    const installedMap = getInstalledInfoMap();
+    const installedSet = new Set(installedMap.keys());
+    const agentOnline = Boolean(s.agentHealth && s.agentHealth.online);
+    const mode = s.softwareInstallMode || "scoop";
     const concurrency = Number(s.softwareConcurrency) || 4;
     const mirror = s.softwareMirror ?? "https://gh-proxy.com/";
     const profile = s.deployProfile || {};
@@ -419,8 +443,25 @@ export function createAppsView({
       (s.hiddenSoftwareIds || []).length + Object.keys(s.softwareOverrides || {}).length;
 
     const categories = Array.from(new Set(items.map((x) => x.category || "其他")));
-    const visibleItems = swCategoryFilter === "all" ? items : items.filter((x) => (x.category || "其他") === swCategoryFilter);
+    const scoopCount = items.filter((x) => Boolean(x.scoop && x.scoop.pkg)).length;
+    const directOnlyCount = items.filter((x) => !(x.scoop && x.scoop.pkg) && Boolean(x.direct && x.direct.url)).length;
+    const installedCount = items.filter((x) => installedSet.has(x.id)).length;
+    const visibleItems = items.filter((x) => {
+      if (swCategoryFilter !== "all" && (x.category || "其他") !== swCategoryFilter) return false;
+      if (swSourceFilter === "scoop" && !(x.scoop && x.scoop.pkg)) return false;
+      if (swSourceFilter === "direct" && !(!(x.scoop && x.scoop.pkg) && x.direct && x.direct.url)) return false;
+      if (swSourceFilter === "installed" && !installedSet.has(x.id)) return false;
+      if (swSourceFilter === "missing" && installedSet.has(x.id)) return false;
+      return true;
+    });
     const chosenItems = items.filter((x) => selSet.has(x.id));
+    const chosenLaunchable = chosenItems
+      .map((it) => {
+        const inf = installedMap.get(it.id);
+        const lp = (it.launchExe || "").trim() || (inf && inf.path) || "";
+        return lp ? { it, path: lp } : null;
+      })
+      .filter(Boolean);
 
     const dq = dropdownQuery.trim().toLowerCase();
     const ddItems = dq
@@ -444,9 +485,9 @@ export function createAppsView({
         <div class="surface-card" style="margin-bottom:10px;padding:10px 12px;display:flex;flex-direction:column;gap:8px">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              <strong style="font-size:12.5px">方式：</strong>
+              <strong style="font-size:12.5px">安装方式：</strong>
+              <button type="button" class="btn ${mode === "scoop" ? "btn-primary" : "btn-secondary"} btn-xs" id="dp-mode-scoop">🪣 Scoop 优先（推荐）</button>
               <button type="button" class="btn ${mode === "direct" ? "btn-primary" : "btn-secondary"} btn-xs" id="dp-mode-direct">🌐 直链优先</button>
-              <button type="button" class="btn ${mode === "scoop" ? "btn-primary" : "btn-secondary"} btn-xs" id="dp-mode-scoop">🪣 Scoop 优先</button>
               <select id="dp-threads" style="height:26px;padding:0 6px;border:1px solid var(--border-strong);border-radius:6px;font-size:12px" title="多线程并发数">
                 <option value="1" ${concurrency === 1 ? "selected" : ""}>1 线程串行</option>
                 <option value="2" ${concurrency === 2 ? "selected" : ""}>2 线程并行</option>
@@ -514,15 +555,25 @@ export function createAppsView({
           <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
             <span style="font-size:11.5px;color:var(--text-muted)">预设：</span>
             ${presets.map((p) => `<button type="button" class="btn btn-ghost btn-xs" data-dp-preset="${escapeHtml(p.id)}">${escapeHtml(p.name)}</button>`).join("")}
-            <span style="margin-left:auto;display:flex;gap:4px;flex-wrap:wrap">
-              <button type="button" class="cmd-pill ${swCategoryFilter === "all" ? "active" : ""}" style="height:23px;font-size:11px" data-sw-cat="all">全部 (${items.length})</button>
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
+            <div style="display:flex;gap:4px;flex-wrap:wrap">
+              <button type="button" class="cmd-pill ${swSourceFilter === "all" ? "active" : ""}" style="height:23px;font-size:11px" data-sw-src="all">全部 (${items.length})</button>
+              <button type="button" class="cmd-pill ${swSourceFilter === "scoop" ? "active" : ""}" style="height:23px;font-size:11px" data-sw-src="scoop">🪣 Scoop (${scoopCount})</button>
+              <button type="button" class="cmd-pill ${swSourceFilter === "direct" ? "active" : ""}" style="height:23px;font-size:11px" data-sw-src="direct">🌐 仅直链 (${directOnlyCount})</button>
+              <button type="button" class="cmd-pill ${swSourceFilter === "installed" ? "active" : ""}" style="height:23px;font-size:11px" data-sw-src="installed">✅ 已装 (${installedCount})</button>
+              <button type="button" class="cmd-pill ${swSourceFilter === "missing" ? "active" : ""}" style="height:23px;font-size:11px" data-sw-src="missing">⬜ 未装 (${items.length - installedCount})</button>
+            </div>
+            <div style="display:flex;gap:4px;flex-wrap:wrap">
+              <button type="button" class="cmd-pill ${swCategoryFilter === "all" ? "active" : ""}" style="height:23px;font-size:11px" data-sw-cat="all">全部分类</button>
               ${categories
                 .map(
                   (c) =>
                     `<button type="button" class="cmd-pill ${swCategoryFilter === c ? "active" : ""}" style="height:23px;font-size:11px" data-sw-cat="${escapeHtml(c)}">${escapeHtml(c)}</button>`
                 )
                 .join("")}
-            </span>
+            </div>
           </div>
         </div>
 
@@ -537,21 +588,23 @@ export function createAppsView({
                   <th style="width:155px">下载地址 / Scoop</th>
                   <th style="width:76px">安装参数</th>
                   <th>安装后环境配置</th>
-                  <th style="width:44px;text-align:center">启动</th>
-                  <th style="width:94px;text-align:right">操作</th>
+                  <th style="width:44px;text-align:center" title="批量安装结束后是否自动启动">装完启</th>
+                  <th style="width:140px;text-align:right">启动 / 安装 / 编辑</th>
                 </tr>
               </thead>
               <tbody>
                 ${visibleItems
                   .map((it) => {
                     const checked = selSet.has(it.id);
-                    const isInstalled = installedSet.has(it.id);
+                    const instInfo = installedMap.get(it.id);
+                    const isInstalled = Boolean(instInfo);
+                    const launchPath = (it.launchExe || "").trim() || (instInfo && instInfo.path) || "";
                     const hasD = Boolean(it.direct && it.direct.url);
                     const hasS = Boolean(it.scoop && it.scoop.pkg);
                     const useDirect = it.id !== "openssh" && (mode === "direct" ? hasD : !hasS && hasD);
                     const sourceText =
                       it.id === "openssh"
-                        ? "Windows 内置 OpenSSH / Scoop"
+                        ? "Scoop main/openssh（备选便携包）"
                         : useDirect
                         ? it.direct.url
                         : hasS
@@ -562,7 +615,7 @@ export function createAppsView({
                         ? "系统服务"
                         : useDirect
                         ? `${it.direct.type || "EXE"} ${it.direct.silentArgs || (it.direct.type === "ZIP" ? "解压" : "向导")}`
-                        : "Scoop 静默";
+                        : "Scoop 镜像";
                     return `
                       <tr class="${checked ? "checked" : ""}">
                         <td style="text-align:center">
@@ -571,14 +624,14 @@ export function createAppsView({
                         <td>
                           <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
                             <strong>${escapeHtml(it.name)}</strong>
-                            ${isInstalled ? `<span class="badge badge-green">已装</span>` : ""}
+                            ${isInstalled ? `<span class="badge badge-green">已装${instInfo.version ? " v" + escapeHtml(instInfo.version) : ""}</span>` : ""}
                             ${it.hasOverride || it.isCustom ? `<span class="badge badge-blue">自定义</span>` : ""}
                           </div>
                           <div style="font-size:11px;color:var(--text-muted)">${escapeHtml(it.description || it.category || "")}</div>
                         </td>
                         <td>
                           <div class="sw-url-cell" title="${escapeHtml(sourceText)}">
-                            <span class="badge ${useDirect ? "badge-blue" : ""}" style="margin-right:4px">${it.id === "openssh" ? "服务" : useDirect ? "直链" : "Scoop"}</span>${escapeHtml(
+                            <span class="badge ${useDirect ? "badge-blue" : "badge-green"}" style="margin-right:4px">${it.id === "openssh" ? "服务" : useDirect ? "直链" : "Scoop"}</span>${escapeHtml(
                               sourceText.replace(/^https:\/\/github\.com\//, "gh:/")
                             )}
                           </div>
@@ -591,7 +644,12 @@ export function createAppsView({
                           <input type="checkbox" data-sw-launch-cb="${escapeHtml(it.id)}" ${it.autoLaunch ? "checked" : ""} title="此软件装完后自动启动" style="width:15px;height:15px" />
                         </td>
                         <td style="text-align:right;white-space:nowrap">
-                          <button type="button" class="btn btn-primary btn-xs" data-sw-run-one="${escapeHtml(it.id)}" title="单独安装、配置并启动这一项" ${s.runningTask ? "disabled" : ""}>▶</button>
+                          ${
+                            agentOnline && isInstalled && launchPath
+                              ? `<button type="button" class="btn btn-success btn-xs" data-sw-launch-one="${escapeHtml(launchPath)}" data-sw-launch-name="${escapeHtml(it.name)}" data-sw-launch-args="${escapeHtml(it.launchArgs || "")}" title="直接启动 ${escapeHtml(it.name)} (${escapeHtml(launchPath)})">🚀 启动</button>`
+                              : ""
+                          }
+                          <button type="button" class="btn ${isInstalled ? "btn-secondary" : "btn-primary"} btn-xs" data-sw-run-one="${escapeHtml(it.id)}" title="${isInstalled ? "重新检查/配置此软件" : "单独安装并配置此软件"}" ${s.runningTask ? "disabled" : ""}>${isInstalled ? "↻" : "⬇ 装"}</button>
                           <button type="button" class="btn btn-ghost btn-xs" data-sw-edit="${escapeHtml(it.id)}" title="编辑此行下载地址、安装参数、环境配置与启动设置">✎</button>
                           <button type="button" class="btn btn-ghost btn-xs" style="color:#dc2626" data-sw-del="${escapeHtml(it.id)}" data-sw-custom="${it.isCustom ? "1" : "0"}" title="删除/移除此行">✕</button>
                         </td>
@@ -683,9 +741,14 @@ export function createAppsView({
             <span style="color:var(--text-muted)">(${mode === "direct" ? "直链优先" : "Scoop 优先"} · ⚡ ${concurrency} 线程并行${s.agentHealth && s.agentHealth.online ? " · 服务端多线程流式" : " · RunspacePool 并行"})</span>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
+            ${
+              agentOnline && chosenLaunchable.length > 0
+                ? `<button type="button" class="btn btn-success btn-sm" id="dp-launch-selected">🚀 启动已装勾选 (${chosenLaunchable.length})</button>`
+                : ""
+            }
             <button type="button" class="btn btn-secondary btn-sm" id="dp-to-term" ${chosenItems.length === 0 ? "disabled" : ""}>↗ 导出命令到终端</button>
             <button type="button" class="btn btn-primary" id="dp-run-now" ${chosenItems.length === 0 || s.runningTask ? "disabled" : ""}>
-              ${s.runningTask ? "⏳ 部署运行中..." : `▶ 多线程安装、配置并启动 (${chosenItems.length} 项)`}
+              ${s.runningTask ? "⏳ 部署运行中..." : `▶ 批量安装、配置并启动 (${chosenItems.length} 项)`}
             </button>
           </div>
         </div>
@@ -748,7 +811,11 @@ export function createAppsView({
       const aq = appSearchQuery.trim().toLowerCase();
       const filteredApps = rawSystemApps.filter((a) => {
         if (appOnlyLaunchable && !a.canLaunch) return false;
-        if (appSourceFilter !== "all" && a.source !== appSourceFilter) return false;
+        if (appSourceFilter === "scoop") {
+          if (!(a.isScoop || a.source === "scoop")) return false;
+        } else if (appSourceFilter !== "all" && a.source !== appSourceFilter) {
+          return false;
+        }
         if (aq) {
           const hay = `${a.name} ${a.publisher || ""} ${a.category || ""} ${a.path || ""} ${a.version || ""}`.toLowerCase();
           if (!hay.includes(aq)) return false;
@@ -764,9 +831,36 @@ export function createAppsView({
         if (src === "registry") return { cls: "", label: "系统已装" };
         return { cls: "", label: "开始菜单" };
       };
+      const kindBadge = (k) => {
+        if (k === "gui") return `<span class="badge" style="font-size:10px">GUI</span>`;
+        if (k === "tui") return `<span class="badge badge-blue" style="font-size:10px">终端</span>`;
+        if (k === "cli") return `<span class="badge" style="font-size:10px">CLI</span>`;
+        return "";
+      };
       const missingKnown = known.filter((a) => !a.installed);
+      const quickDockIds = ["wezterm", "wt", "powershell", "cmd", "git", "sublime-text", "nvim", "yazi", "7zip", "x64dbg", "imhex", "ghidra", "qutebrowser"];
+      const knownById = new Map(known.map((k) => [k.id, k]));
+      const quickDockItems = quickDockIds.map((id) => knownById.get(id)).filter(Boolean);
 
       bodyHtml = `
+        <div class="surface-card" style="margin-bottom:12px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+            <strong>🚀 常用终端与工具一键速启（点击已装直接弹窗，未装一键去 Scoop 安装）</strong>
+            <span style="font-size:11.5px;color:var(--text-muted)">终端 TUI 自动在 WezTerm / 独立控制台打开，不再静默闪退</span>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${quickDockItems
+              .map((k) => {
+                const catalogId = k.id === "nvim" ? "neovim" : k.id === "wt" ? "windows-terminal" : k.id;
+                if (k.installed && k.path) {
+                  return `<button type="button" class="btn btn-primary btn-xs" data-launch-path="${escapeHtml(k.path)}" data-launch-label="${escapeHtml(k.name)}" title="启动 ${escapeHtml(k.name)} (${escapeHtml(k.path)})">🚀 ${escapeHtml(k.name)}</button>`;
+                }
+                return `<button type="button" class="btn btn-ghost btn-xs" style="border:1px dashed var(--border-strong);color:var(--text-muted)" data-quick-install="${escapeHtml(catalogId)}" title="尚未安装，点击前往 Scoop 装机表勾选并安装">＋ 装 ${escapeHtml(k.name)}</button>`;
+              })
+              .join("")}
+          </div>
+        </div>
+
         <div class="surface-card" style="margin-bottom:12px">
           <div style="font-weight:700;margin-bottom:8px">⚡ 快速运行任意程序 / 微软商店 / 网址（无需 Explorer）</div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
@@ -830,7 +924,11 @@ export function createAppsView({
                   <div class="app-tile">
                     <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px">
                       <strong style="word-break:break-word;line-height:1.3">${escapeHtml(a.name)}</strong>
-                      <span class="badge ${sb.cls}" style="flex-shrink:0">${escapeHtml(sb.label)}</span>
+                      <div style="display:flex;gap:3px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end">
+                        ${a.isScoop && a.source !== "scoop" ? `<span class="badge badge-blue" style="font-size:10px">Scoop</span>` : ""}
+                        ${kindBadge(a.appKind)}
+                        <span class="badge ${sb.cls}">${escapeHtml(sb.label)}</span>
+                      </div>
                     </div>
                     <div style="font-size:11px;color:var(--text-secondary);display:flex;gap:6px;flex-wrap:wrap">
                       ${a.version ? `<span style="font-family:var(--font-mono)">v${escapeHtml(a.version)}</span>` : ""}
@@ -840,7 +938,7 @@ export function createAppsView({
                     <div style="display:flex;gap:5px;flex-wrap:wrap;margin-top:auto">
                       ${
                         a.canLaunch
-                          ? `<button type="button" class="btn btn-primary btn-xs" data-launch-path="${escapeHtml(a.launchTarget)}">▶ 启动</button>`
+                          ? `<button type="button" class="btn btn-primary btn-xs" data-launch-path="${escapeHtml(a.launchTarget)}" data-launch-label="${escapeHtml(a.name)}">▶ 启动</button>`
                           : `<span class="badge" title="注册表未提供可执行入口，可点击目录查看">仅记录</span>`
                       }
                       ${
@@ -937,8 +1035,8 @@ export function createAppsView({
       <div class="apps-layout">
         <div class="apps-subbar">
           <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button type="button" class="cmd-pill ${subTab === "deploy" ? "active" : ""}" data-sub="deploy">📥 装机配置表</button>
-            <button type="button" class="cmd-pill ${subTab === "apps" ? "active" : ""}" data-sub="apps">📦 应用启动器</button>
+            <button type="button" class="cmd-pill ${subTab === "deploy" ? "active" : ""}" data-sub="deploy">🪣 Scoop & 装机清单</button>
+            <button type="button" class="cmd-pill ${subTab === "apps" ? "active" : ""}" data-sub="apps">🚀 应用启动器</button>
             <button type="button" class="cmd-pill ${subTab === "procs" ? "active" : ""}" data-sub="procs">📊 进程管理</button>
             <button type="button" class="cmd-pill ${subTab === "clipboard" ? "active" : ""}" data-sub="clipboard">📋 剪贴板同步</button>
           </div>
@@ -966,7 +1064,16 @@ export function createAppsView({
     if (subTab === "deploy") {
       const { items, presets } = getMergedSoftwareItems(s);
       const itemMap = new Map(items.map((x) => [x.id, x]));
-      const visibleItems = swCategoryFilter === "all" ? items : items.filter((x) => (x.category || "其他") === swCategoryFilter);
+      const installedMap = getInstalledInfoMap();
+      const installedSet = new Set(installedMap.keys());
+      const visibleItems = items.filter((x) => {
+        if (swCategoryFilter !== "all" && (x.category || "其他") !== swCategoryFilter) return false;
+        if (swSourceFilter === "scoop" && !(x.scoop && x.scoop.pkg)) return false;
+        if (swSourceFilter === "direct" && !(!(x.scoop && x.scoop.pkg) && x.direct && x.direct.url)) return false;
+        if (swSourceFilter === "installed" && !installedSet.has(x.id)) return false;
+        if (swSourceFilter === "missing" && installedSet.has(x.id)) return false;
+        return true;
+      });
 
       container.querySelector("#dp-mode-direct").onclick = () => store.setState({ softwareInstallMode: "direct" });
       container.querySelector("#dp-mode-scoop").onclick = () => store.setState({ softwareInstallMode: "scoop" });
@@ -1014,6 +1121,9 @@ export function createAppsView({
       const selNone = container.querySelector("#dp-sel-none");
       if (selNone) selNone.onclick = () => store.setState({ selectedSoftwareIds: [] });
 
+      container.querySelectorAll("[data-sw-src]").forEach((btn) => {
+        btn.onclick = () => { swSourceFilter = btn.getAttribute("data-sw-src"); render(); };
+      });
       container.querySelectorAll("[data-sw-cat]").forEach((btn) => {
         btn.onclick = () => { swCategoryFilter = btn.getAttribute("data-sw-cat"); render(); };
       });
@@ -1054,6 +1164,35 @@ export function createAppsView({
         };
       });
 
+      container.querySelectorAll("[data-sw-launch-one]").forEach((btn) => {
+        btn.onclick = () => {
+          launchTarget({
+            path: btn.getAttribute("data-sw-launch-one"),
+            args: btn.getAttribute("data-sw-launch-args") || "",
+            label: btn.getAttribute("data-sw-launch-name") || ""
+          });
+        };
+      });
+
+      const launchSelBtn = container.querySelector("#dp-launch-selected");
+      if (launchSelBtn) {
+        launchSelBtn.onclick = async () => {
+          const cur = store.getState();
+          const selSet = new Set(cur.selectedSoftwareIds || []);
+          const imap = getInstalledInfoMap();
+          const chosen = getMergedSoftwareItems(cur).items.filter((x) => selSet.has(x.id));
+          let okN = 0;
+          for (const it of chosen) {
+            const inf = imap.get(it.id);
+            const lp = (it.launchExe || "").trim() || (inf && inf.path) || "";
+            if (!lp) continue;
+            await launchTarget({ path: lp, args: it.launchArgs || "", label: it.name });
+            okN += 1;
+          }
+          if (okN === 0) showToast("⚠️ 已勾选项中暂无可直接启动的已装软件");
+        };
+      }
+
       container.querySelectorAll("[data-sw-run-one]").forEach((btn) => {
         btn.onclick = () => {
           const it = itemMap.get(btn.getAttribute("data-sw-run-one"));
@@ -1089,7 +1228,7 @@ export function createAppsView({
         try {
           const cmd = buildSoftwareDeployCommand({
             items: chosen,
-            mode: cur.softwareInstallMode || "direct",
+            mode: cur.softwareInstallMode || "scoop",
             mirror: cur.softwareMirror ?? "https://gh-proxy.com/",
             autoLaunch: cur.softwareAutoLaunch !== false,
             profile: cur.deployProfile || {},
@@ -1174,7 +1313,28 @@ export function createAppsView({
       };
     }
     container.querySelectorAll("[data-launch-path]").forEach((btn) => {
-      btn.onclick = () => launchTarget({ path: btn.getAttribute("data-launch-path") });
+      btn.onclick = () =>
+        launchTarget({
+          path: btn.getAttribute("data-launch-path"),
+          label: btn.getAttribute("data-launch-label") || ""
+        });
+    });
+    container.querySelectorAll("[data-quick-install]").forEach((btn) => {
+      btn.onclick = () => {
+        const id = btn.getAttribute("data-quick-install");
+        const cur = store.getState();
+        const set = new Set(cur.selectedSoftwareIds || []);
+        if (id) set.add(id);
+        store.setState(
+          {
+            selectedSoftwareIds: Array.from(set),
+            softwareInstallMode: "scoop",
+            appsSubTab: "deploy"
+          },
+          { persist: true, notify: true }
+        );
+        showToast(`🪣 已为您选中「${id}」，点底部「批量安装、配置并启动」或行尾「⬇ 装」即可安装`);
+      };
     });
     container.querySelectorAll("[data-launch-admin]").forEach((btn) => {
       btn.onclick = () => launchTarget({ path: btn.getAttribute("data-launch-admin"), admin: true });

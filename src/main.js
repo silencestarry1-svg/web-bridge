@@ -647,7 +647,7 @@ async function bootstrapApp() {
     showToast("服务端正在重启或已完成，请手动刷新页面检查版本", 4000);
   }
 
-  function runMultiThreadDeploy({ items, selectedIds, mode = "direct", mirror = "https://gh-proxy.com/", concurrency = 4, autoLaunch = true }) {
+  function runMultiThreadDeploy({ items, selectedIds, mode = "scoop", mirror = "https://gh-proxy.com/", concurrency = 4, autoLaunch = true }) {
     const state = store.getState();
     if (state.runningTask) {
       showToast("当前已有任务在运行，请等待完成或点击中止");
@@ -704,7 +704,7 @@ async function bootstrapApp() {
     return started.promise.then((result) => {
       store.setState({ runningTask: null }, { persist: false, notify: false });
       store.addHistoryEntry(result);
-      if (appsView) appsView.refreshApps();
+      if (appsView) appsView.refreshApps({ force: true });
       return result;
     });
   }
@@ -1164,7 +1164,7 @@ async function bootstrapApp() {
     },
     onIgnitionComplete: () => {
       refreshTailscaleStatus({ silent: true });
-      if (appsView) appsView.refreshApps();
+      if (appsView) appsView.refreshApps({ force: true });
     },
     onAttachJob: (jobId, title) => attachJobToTerminal(jobId, title),
     onShowOutputInTerminal: (title, text) => {

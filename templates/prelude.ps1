@@ -272,17 +272,56 @@ function Ensure-ScoopChinaReady([string]$PreferredMirror = 'https://gh-proxy.com
     }
 
     # Inject GH_PROXY + China Python mirror support into Scoop's download.ps1 so `scoop install`
-    # accelerates github.com, raw.githubusercontent.com, and python.org while preserving SHA256 checks
+    # accelerates github.com, raw.githubusercontent.com, and python.org while preserving SHA256 checks.
+    # Uses PowerShell AST validation + auto-repair + plain IndexOf/Substring (never Regex.Replace with `$'`).
     $dlLib = Join-Path $scoopDir 'apps\scoop\current\lib\download.ps1'
     if (Test-Path -LiteralPath $dlLib) {
-        $libText = Get-Content -LiteralPath $dlLib -Raw -Encoding UTF8
-        if ($libText -notmatch 'WEB_BRIDGE_GH_PROXY_V2') {
-            $hook = "    # WEB_BRIDGE_GH_PROXY_V2`r`n    if (`$url -match '^https?://(?:www\.)?python\.org/ftp/python/(.+)$') { `$url = 'https://mirrors.huaweicloud.com/python/' + `$Matches[1] }`r`n    if ((`$ghp = get_config GH_PROXY) -and (`$url -match '^https://(github\.com|raw\.githubusercontent\.com)/')) { `$url = `$ghp.TrimEnd('/') + '/' + `$url }`r`n    return `$url"
-            $libText = [regex]::Replace($libText, '(?m)^    # WEB_BRIDGE_GH_PROXY\r?\n    if \(\(\$ghp = get_config GH_PROXY\).*\r?\n    return \$url\r?$', $hook, 1)
-            if ($libText -notmatch 'WEB_BRIDGE_GH_PROXY_V2') {
-                $libText = [regex]::Replace($libText, '(?m)^    return \$url\r?$', $hook, 1)
+        $parseErrs = $null
+        [void][System.Management.Automation.Language.Parser]::ParseFile($dlLib, [ref]$null, [ref]$parseErrs)
+        if ($parseErrs -and $parseErrs.Count -gt 0) {
+            Write-Host "[repair] detected syntax error in Scoop lib\download.ps1 ($($parseErrs.Count) errors), restoring clean copy..."
+            $dlFixed = $false
+            $scoopAppDir = Join-Path $scoopDir 'apps\scoop\current'
+            if ((Test-Path (Join-Path $scoopAppDir '.git')) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+                try { & git -C $scoopAppDir checkout -- lib/download.ps1 2>$null | Out-Null; $dlFixed = $true } catch {}
             }
-            Set-Content -LiteralPath $dlLib -Value $libText -Encoding UTF8
+            if (-not $dlFixed) {
+                $cleanUrls = Expand-GitHubMirrorUrls 'https://raw.githubusercontent.com/ScoopInstaller/Scoop/master/lib/download.ps1' $PreferredMirror
+                $cleanUrls += 'https://fastly.jsdelivr.net/gh/ScoopInstaller/Scoop@master/lib/download.ps1'
+                Invoke-RobustDownload -Urls $cleanUrls -DestPath $dlLib -ExpectedType 'TEXT' -MinBytes 10000 | Out-Null
+            }
+        }
+        $libText = Get-Content -LiteralPath $dlLib -Raw -Encoding UTF8
+        if ($libText -notmatch 'WEB_BRIDGE_GH_PROXY_V3') {
+            $origText = $libText
+            # Strip any legacy V1/V2 hook lines first
+            $lines = @($libText -split "`r?`n")
+            $cleanLines = New-Object System.Collections.Generic.List[string]
+            foreach ($ln in $lines) {
+                if ($ln -match 'WEB_BRIDGE_GH_PROXY' -or $ln -match 'mirrors\.huaweicloud\.com/python/' -or ($ln -match 'get_config GH_PROXY' -and $ln -match 'raw\\\.githubusercontent\\\.com')) {
+                    continue
+                }
+                $cleanLines.Add($ln)
+            }
+            $rebuilt = ($cleanLines -join "`r`n")
+            $needle = "    return `$url"
+            $pos = $rebuilt.IndexOf($needle)
+            if ($pos -ge 0) {
+                $hook = @'
+    # WEB_BRIDGE_GH_PROXY_V3
+    if ($url -match '^https?://(?:www\.)?python\.org/ftp/python/(.+)$') { $url = 'https://mirrors.huaweicloud.com/python/' + $Matches[1] }
+    if (($ghp = get_config GH_PROXY) -and ($url -match '^https://(github\.com|raw\.githubusercontent\.com)/')) { $url = $ghp.TrimEnd('/') + '/' + $url }
+    return $url
+'@
+                $patchedLib = $rebuilt.Substring(0, $pos) + $hook + $rebuilt.Substring($pos + $needle.Length)
+                Set-Content -LiteralPath $dlLib -Value $patchedLib -Encoding UTF8
+                $postErrs = $null
+                [void][System.Management.Automation.Language.Parser]::ParseFile($dlLib, [ref]$null, [ref]$postErrs)
+                if ($postErrs -and $postErrs.Count -gt 0) {
+                    Write-Host "[warn] patched download.ps1 failed AST check, reverting to original"
+                    Set-Content -LiteralPath $dlLib -Value $origText -Encoding UTF8
+                }
+            }
         }
     }
 

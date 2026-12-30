@@ -293,28 +293,26 @@ function Ensure-ScoopChinaReady([string]$PreferredMirror = 'https://gh-proxy.com
             }
         }
         $libText = Get-Content -LiteralPath $dlLib -Raw -Encoding UTF8
-        if ($libText -notmatch 'WEB_BRIDGE_GH_PROXY_V3') {
+        if ($libText -notmatch 'WEB_BRIDGE_GH_PROXY_V4') {
             $origText = $libText
-            # Strip any legacy V1/V2 hook lines first
+            # Strip any legacy V1/V2/V3 hook lines first
             $lines = @($libText -split "`r?`n")
-            $cleanLines = New-Object System.Collections.Generic.List[string]
+            $outLines = New-Object System.Collections.Generic.List[string]
+            $inserted = $false
             foreach ($ln in $lines) {
                 if ($ln -match 'WEB_BRIDGE_GH_PROXY' -or $ln -match 'mirrors\.huaweicloud\.com/python/' -or ($ln -match 'get_config GH_PROXY' -and $ln -match 'raw\\\.githubusercontent\\\.com')) {
                     continue
                 }
-                $cleanLines.Add($ln)
+                $outLines.Add($ln)
+                if ((-not $inserted) -and ($ln.Trim() -eq '$url = handle_special_urls $url')) {
+                    $outLines.Add('        # WEB_BRIDGE_GH_PROXY_V4')
+                    $outLines.Add("        if (`$url -match '^https?://(?:www\.)?python\.org/ftp/python/(.+)$') { `$url = 'https://mirrors.huaweicloud.com/python/' + `$Matches[1] }")
+                    $outLines.Add("        if ((`$ghp = get_config GH_PROXY) -and (`$url -match '^https://(github\.com|raw\.githubusercontent\.com)/')) { `$url = `$ghp.TrimEnd('/') + '/' + `$url }")
+                    $inserted = $true
+                }
             }
-            $rebuilt = ($cleanLines -join "`r`n")
-            $needle = "    return `$url"
-            $pos = $rebuilt.IndexOf($needle)
-            if ($pos -ge 0) {
-                $hook = @'
-    # WEB_BRIDGE_GH_PROXY_V3
-    if ($url -match '^https?://(?:www\.)?python\.org/ftp/python/(.+)$') { $url = 'https://mirrors.huaweicloud.com/python/' + $Matches[1] }
-    if (($ghp = get_config GH_PROXY) -and ($url -match '^https://(github\.com|raw\.githubusercontent\.com)/')) { $url = $ghp.TrimEnd('/') + '/' + $url }
-    return $url
-'@
-                $patchedLib = $rebuilt.Substring(0, $pos) + $hook + $rebuilt.Substring($pos + $needle.Length)
+            if ($inserted) {
+                $patchedLib = ($outLines -join "`r`n")
                 Set-Content -LiteralPath $dlLib -Value $patchedLib -Encoding UTF8
                 $postErrs = $null
                 [void][System.Management.Automation.Language.Parser]::ParseFile($dlLib, [ref]$null, [ref]$postErrs)

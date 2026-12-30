@@ -367,8 +367,10 @@ function Ensure-ScoopBucketsReady([string[]]$BucketNames = @('main','extras','ve
         if ($env:PATH -notlike "*$gitCmd*") { $env:PATH = "$gitCmd;$env:PATH" }
     }
     $needBoot = @()
-    if (-not (Test-Path -LiteralPath (Join-Path $uHome 'scoop\apps\7zip\current\manifest.json'))) { $needBoot += '7zip' }
-    if (-not (Get-Command git -ErrorAction SilentlyContinue) -and -not (Test-Path -LiteralPath (Join-Path $uHome 'scoop\apps\git\current\manifest.json'))) { $needBoot += 'git' }
+    $has7z = (Test-Path -LiteralPath (Join-Path $uHome 'scoop\apps\7zip\current\scoop-manifest.json')) -or (Test-Path -LiteralPath (Join-Path $uHome 'scoop\apps\7zip\current\manifest.json'))
+    $hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath (Join-Path $uHome 'scoop\apps\git\current\scoop-manifest.json')) -or (Test-Path -LiteralPath (Join-Path $uHome 'scoop\apps\git\current\manifest.json'))
+    if (-not $has7z) { $needBoot += '7zip' }
+    if (-not $hasGit) { $needBoot += 'git' }
     if ($needBoot.Count -gt 0) {
         & $scoopPs1 install --no-update-scoop @needBoot 2>&1 | ForEach-Object { "$_" }
         if (Test-Path -LiteralPath $gitCmd) { $env:PATH = "$gitCmd;$env:PATH" }

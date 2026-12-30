@@ -57,10 +57,10 @@ const DEFAULT_SCAN_PORTS = [
 
 const MIRROR_TARGETS = [
   {
-    id: "ghfast",
-    name: "ghfast.top (国内 Raw 代理)",
-    url: "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/templates/manifest.json",
-    basePrefix: "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/",
+    id: "ghproxy",
+    name: "gh-proxy.com (国内 Raw 代理)",
+    url: "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/templates/manifest.json",
+    basePrefix: "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/",
     mode: "cors"
   },
   {
@@ -78,10 +78,10 @@ const MIRROR_TARGETS = [
     mode: "cors"
   },
   {
-    id: "ghproxy",
-    name: "gh-proxy.com (国内备用代理)",
-    url: "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/templates/manifest.json",
-    basePrefix: "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/",
+    id: "ghproxynet",
+    name: "ghproxy.net (国内备用代理)",
+    url: "https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/templates/manifest.json",
+    basePrefix: "https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/",
     mode: "cors"
   },
   {
@@ -881,9 +881,9 @@ function buildStage1Commands() {
     `[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;` +
     `$d=Join-Path $HOME '.web-bridge\\keeper';New-Item -ItemType Directory -Force -Path $d|Out-Null;` +
     `$k=Join-Path $d 'wb_keeper.py';` +
-    `$us=@('${keeperUrl}','https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py','https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/wb_keeper.py');` +
-    `foreach($u in $us){try{& curl.exe -fsSL --connect-timeout 6 --max-time 15 $u -o $k 2>$null}catch{};if((Test-Path $k) -and ((gi $k).Length -gt 4000)){break};try{iwr $u -OutFile $k -UseBasicParsing -TimeoutSec 15;if((Test-Path $k) -and ((gi $k).Length -gt 4000)){break}}catch{}};` +
-    `$py=(Get-Command python -EA 0|Select -Exp Source);if(-not $py){$py='D:\\python37\\python.exe'};` +
+    `$us=@('${keeperUrl}','https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py','https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/wb_keeper.py','https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py');` +
+    `foreach($u in $us){Remove-Item $k -Force -EA 0;$rc=-1;try{& curl.exe -fsSL --connect-timeout 6 --max-time 15 $u -o $k 2>$null;$rc=$LASTEXITCODE}catch{};if($rc -ne 0){Remove-Item $k -Force -EA 0;try{iwr $u -OutFile $k -UseBasicParsing -TimeoutSec 15}catch{}};if((Test-Path $k) -and ((gi $k).Length -gt 20000)){$tx=gc $k -Raw -EA 0;if($tx -match 'KEEPER_VERSION' -and $tx -match 'if __name__'){break}}};` +
+    `$py='';foreach($c in @('D:\\python37\\python.exe',(Join-Path $HOME 'scoop\\apps\\python\\current\\python.exe'))){if(Test-Path $c){$py=$c;break}};if(-not $py){$gc=Get-Command python -EA 0;if($gc -and ($gc.Source -notmatch 'WindowsApps')){$py=$gc.Source}};` +
     `Start-Process -FilePath $py -ArgumentList @($k,'--host','0.0.0.0','--port','18998','--webos-port','${port}','--base-url','${base}','--auto-bootstrap') -WindowStyle Hidden;` +
     `Write-Host 'Stage 1 Keeper (:18998) started -> auto-booting WebOS (:${port})' -ForegroundColor Green`;
 
@@ -956,8 +956,8 @@ function buildPureAscii59997KeeperCmd({ port = 18999, keeperPort = 18998, baseUr
     "$h=if(Test-Path 'C:\\Users\\cloudgame0'){'C:\\Users\\cloudgame0'}else{$HOME};" +
     "$kd=Join-Path $h '.web-bridge\\keeper';New-Item -ItemType Directory -Force -Path $kd|Out-Null;" +
     "$kf=Join-Path $kd 'wb_keeper.py';$kl=Join-Path $kd 'keeper.log';" +
-    `$us=@('${escPs(cleanBase)}server/wb_keeper.py','https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py','https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/wb_keeper.py','https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py','https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py');` +
-    "$ok=$false;foreach($u in $us){Remove-Item -LiteralPath $kf -Force -EA 0;try{& curl.exe -fsSL --ssl-no-revoke --connect-timeout 4 --max-time 10 $u -o $kf 2>$null}catch{};if(-not (Test-Path $kf)){try{Invoke-WebRequest -Uri $u -OutFile $kf -UseBasicParsing -TimeoutSec 10}catch{}};if((Test-Path $kf) -and ((Get-Item $kf).Length -gt 4000)){$hd=(Get-Content -LiteralPath $kf -TotalCount 5 -EA 0) -join ' ';if($hd -match 'python|Web Bridge|KEEPER_VERSION'){$ok=$true;break}}};" +
+    `$us=@('${escPs(cleanBase)}server/wb_keeper.py','https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py','https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/wb_keeper.py','https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py','https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/wb_keeper.py');` +
+    "$ok=$false;foreach($u in $us){Remove-Item -LiteralPath $kf -Force -EA 0;$rc=-1;try{& curl.exe -fsSL --connect-timeout 4 --max-time 12 $u -o $kf 2>$null;$rc=$LASTEXITCODE}catch{};if($rc -ne 0){Remove-Item -LiteralPath $kf -Force -EA 0;try{Invoke-WebRequest -Uri $u -OutFile $kf -UseBasicParsing -TimeoutSec 12}catch{}};if((Test-Path $kf) -and ((Get-Item $kf).Length -gt 20000)){$tx=Get-Content -LiteralPath $kf -Raw -EA 0;if($tx -match 'KEEPER_VERSION' -and $tx -match 'if __name__'){$ok=$true;break}}};" +
     "if(-not $ok){throw 'Failed to download valid wb_keeper.py'};" +
     "$py='';foreach($c in @('D:\\python37\\python.exe',(Join-Path $h 'AppData\\Local\\Programs\\Python\\Python312\\python.exe'),(Join-Path $h 'scoop\\apps\\python\\current\\python.exe'))){if(Test-Path -LiteralPath $c){$py=$c;break}};" +
     "if(-not $py){$gc=Get-Command python.exe -EA 0;if($gc -and ($gc.Source -notmatch 'WindowsApps')){$py=$gc.Source}};" +

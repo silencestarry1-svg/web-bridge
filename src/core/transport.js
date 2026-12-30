@@ -834,7 +834,7 @@ export function executeAgentDeployStreamSyncStart({
   baseUrl,
   token = "",
   mode = "direct",
-  mirror = "https://ghfast.top/",
+  mirror = "https://gh-proxy.com/",
   concurrency = 4,
   autoLaunch = true,
   items = [],

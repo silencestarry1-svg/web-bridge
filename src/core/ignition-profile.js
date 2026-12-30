@@ -56,7 +56,7 @@ export function buildIgnitionPayload(state, overrides = {}) {
       runSandboxCheck: Boolean(ic.runSandboxCheck),
       softwareIds: Array.isArray(state.selectedSoftwareIds) ? state.selectedSoftwareIds : [],
       softwareMode: "scoop",
-      softwareMirror: state.softwareMirror !== undefined ? state.softwareMirror : "https://ghfast.top/",
+      softwareMirror: state.softwareMirror !== undefined ? state.softwareMirror : "https://gh-proxy.com/",
       softwareConcurrency: Number(state.softwareConcurrency) || 4,
       softwareAutoLaunch: state.softwareAutoLaunch !== false,
       force: Boolean(overrides.force)
@@ -79,7 +79,7 @@ export function buildPortableIgnitionUrl(state, baseHref = "") {
     ic,
     sw: Array.isArray(state.selectedSoftwareIds) ? state.selectedSoftwareIds : [],
     sm: "scoop",
-    mr: state.softwareMirror !== undefined ? state.softwareMirror : "https://ghfast.top/",
+    mr: state.softwareMirror !== undefined ? state.softwareMirror : "https://gh-proxy.com/",
     al: state.softwareAutoLaunch !== false,
     dp: {}
   };
@@ -134,12 +134,12 @@ export function parseIgnitionHash(hashStr = "") {
 }
 
 function resolveFastPrimaryRoot(baseRoot) {
-  const fallbackRoot = "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/";
+  const fallbackRoot = "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/";
   const cleanRoot = String(baseRoot || "").replace(/\/+$/, "") + "/";
   // Only trust baseRoot as primary if it is already a fast China mirror or jsDelivr fast/cf node!
-  // Never try github.io or raw.githubusercontent.com before China mirrors on cloud sandboxes.
+  // Never try github.io, dead ghfast.top, or raw.githubusercontent.com before China mirrors on cloud sandboxes.
   if (
-    /^https:\/\/(?:ghfast\.top|gh-proxy\.com|ghproxy\.net|fastly\.jsdelivr\.net|testingcf\.jsdelivr\.net|gcore\.jsdelivr\.net)\//i.test(
+    /^https:\/\/(?:gh-proxy\.com|ghproxy\.net|fastly\.jsdelivr\.net|testingcf\.jsdelivr\.net|gcore\.jsdelivr\.net)\//i.test(
       cleanRoot
     ) &&
     !/testingcf\.jsdelivr\.net\/.*@(?:main|latest)\//i.test(cleanRoot)
@@ -164,15 +164,16 @@ export function buildMiniIgnitionCommand({
   state = null
 } = {}) {
   const safePort = Math.max(1024, Math.min(65535, Number(port) || 18999));
-  const fallbackRoot = "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/";
+  const fallbackRoot = "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/";
   const primaryRoot = resolveFastPrimaryRoot(baseRoot);
 
   const scriptUrls = Array.from(
     new Set([
       primaryRoot + "server/start-server.ps1",
       fallbackRoot + "server/start-server.ps1",
+      "https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
       "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
-      "https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1"
+      "https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1"
     ])
   );
 
@@ -197,7 +198,7 @@ export function buildMiniIgnitionCommand({
     "[Net.ServicePointManager]::SecurityProtocol=3072;" +
     "$f=Join-Path $env:TEMP 'wb-start-server.ps1';Remove-Item -LiteralPath $f -Force -EA SilentlyContinue;" +
     `$us=@(${urlListLiteral});` +
-    "foreach($u in $us){try{& curl.exe -fsSL --connect-timeout 4 --max-time 10 $u -o $f 2>$null}catch{};if((Test-Path $f) -and ((gi $f).Length -gt 200)){break};try{iwr $u -OutFile $f -UseBasicParsing -TimeoutSec 10;if((Test-Path $f) -and ((gi $f).Length -gt 200)){break}}catch{}};" +
+    "foreach($u in $us){Remove-Item -LiteralPath $f -Force -EA 0;$rc=-1;try{& curl.exe -fsSL --connect-timeout 4 --max-time 12 $u -o $f 2>$null;$rc=$LASTEXITCODE}catch{};if($rc -ne 0){Remove-Item -LiteralPath $f -Force -EA 0;try{iwr $u -OutFile $f -UseBasicParsing -TimeoutSec 12}catch{}};if((Test-Path $f) -and ((gi $f).Length -gt 8000)){$tx=gc $f -Raw -EA 0;if($tx -match 'Sync-AssetsFast' -and $tx -match '\\[4/4\\]'){break}}};" +
     `& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $f -Port ${safePort} -BaseUrl '${primaryRoot}'${tokenArg}${igniteArg}${profArg}`
   );
 }
@@ -221,15 +222,15 @@ export function buildDetachedTmBootstrapCommand({
 } = {}) {
   const safePort = Math.max(1024, Math.min(65535, Number(port) || 18999));
   const safeKeeper = Math.max(1024, Math.min(65535, Number(keeperPort) || 18998));
-  const fallbackRoot = "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/";
+  const fallbackRoot = "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/";
   const primaryRoot = resolveFastPrimaryRoot(baseRoot);
   const keeperUrls = Array.from(
     new Set([
       primaryRoot + "server/wb_keeper.py",
       fallbackRoot + "server/wb_keeper.py",
-      "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/wb_keeper.py",
       "https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/wb_keeper.py",
-      "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py"
+      "https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/wb_keeper.py",
+      "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/wb_keeper.py"
     ])
   );
   const tokenArg =
@@ -255,9 +256,10 @@ export function buildDetachedTmBootstrapCommand({
     `$us=@(${keeperUrls.map((u) => `'${u}'`).join(",")})`,
     "$got=$false;Remove-Item -LiteralPath $kPy -Force -EA SilentlyContinue",
     "foreach($u in $us){",
-    "  try{& curl.exe -fsSL --connect-timeout 4 --max-time 10 $u -o $kPy 2>$null}catch{}",
-    "  if((Test-Path -LiteralPath $kPy) -and ((Get-Item -LiteralPath $kPy).Length -gt 2000)){$got=$true;break}",
-    "  try{Invoke-WebRequest -Uri $u -OutFile $kPy -UseBasicParsing -TimeoutSec 10;if((Test-Path -LiteralPath $kPy) -and ((Get-Item -LiteralPath $kPy).Length -gt 2000)){$got=$true;break}}catch{}",
+    "  Remove-Item -LiteralPath $kPy -Force -EA SilentlyContinue;$rc=-1",
+    "  try{& curl.exe -fsSL --connect-timeout 4 --max-time 12 $u -o $kPy 2>$null;$rc=$LASTEXITCODE}catch{}",
+    "  if($rc -ne 0){Remove-Item -LiteralPath $kPy -Force -EA SilentlyContinue;try{Invoke-WebRequest -Uri $u -OutFile $kPy -UseBasicParsing -TimeoutSec 12}catch{}}",
+    "  if((Test-Path -LiteralPath $kPy) -and ((Get-Item -LiteralPath $kPy).Length -gt 20000)){$tx=Get-Content -LiteralPath $kPy -Raw -EA SilentlyContinue;if($tx -match 'KEEPER_VERSION' -and $tx -match 'if __name__'){$got=$true;break}}",
     "}",
     "if(-not $got){throw 'Failed to download server/wb_keeper.py from all mirrors'}",
     "foreach($fp in @($kPort,$wPort)){try{if(-not (Get-NetFirewallRule -Name ('WebBridge-Agent-'+$fp) -EA SilentlyContinue)){New-NetFirewallRule -Name ('WebBridge-Agent-'+$fp) -DisplayName ('Web Bridge ('+$fp+')') -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort $fp -EA SilentlyContinue|Out-Null}}catch{}}",

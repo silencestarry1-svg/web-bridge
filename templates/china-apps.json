@@ -62,10 +62,9 @@
           "key": "mirrorPrefix",
           "label": "GitHub 镜像源",
           "type": "select",
-          "default": "https://ghfast.top/",
+          "default": "https://gh-proxy.com/",
           "options": [
-            { "label": "ghfast.top（失败自动切备选）", "value": "https://ghfast.top/" },
-            { "label": "gh-proxy.com", "value": "https://gh-proxy.com/" },
+            { "label": "gh-proxy.com（推荐，失败自动切备选）", "value": "https://gh-proxy.com/" },
             { "label": "ghproxy.net", "value": "https://ghproxy.net/" },
             { "label": "直连 GitHub", "value": "" }
           ]
@@ -77,7 +76,7 @@
           "default": true
         }
       ],
-      "command": "$ids=@({{items}} -split ','|Where-Object{$_});if($ids.Count -eq 0){throw 'select at least one app'};$cf=Join-Path $env:TEMP 'wb-sw-catalog.json';Remove-Item -LiteralPath $cf -Force -EA SilentlyContinue;$us=@('{{url:config/software-catalog.json}}','https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/config/software-catalog.json','https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/config/software-catalog.json');Invoke-RobustDownload -Urls $us -DestPath $cf -ExpectedType 'TEXT' -MinBytes 200|Out-Null;$cat=(Get-Content -LiteralPath $cf -Raw -Encoding UTF8)|ConvertFrom-Json;$sel=@($cat.items|Where-Object{$ids -contains $_.id});if($sel.Count -eq 0){throw 'no matching items in catalog'};$spec=@{mode={{ps:installMode}};mirror={{ps:mirrorPrefix}};concurrency=[int]({{ps:concurrency}});autoLaunch={{autoLaunch}};items=$sel;profile=@{defaultShell='powershell.exe';wbUrl='{{url:scripts/wb.ps1}}'}}|ConvertTo-Json -Depth 6 -Compress;Invoke-SoftwareDeploy -SpecJson $spec"
+      "command": "$ids=@({{items}} -split ','|Where-Object{$_});if($ids.Count -eq 0){throw 'select at least one app'};$cf=Join-Path $env:TEMP 'wb-sw-catalog.json';Remove-Item -LiteralPath $cf -Force -EA SilentlyContinue;$us=@('{{url:config/software-catalog.json}}','https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/config/software-catalog.json','https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/config/software-catalog.json');Invoke-RobustDownload -Urls $us -DestPath $cf -ExpectedType 'TEXT' -MinBytes 200|Out-Null;$cat=(Get-Content -LiteralPath $cf -Raw -Encoding UTF8)|ConvertFrom-Json;$sel=@($cat.items|Where-Object{$ids -contains $_.id});if($sel.Count -eq 0){throw 'no matching items in catalog'};$spec=@{mode={{ps:installMode}};mirror={{ps:mirrorPrefix}};concurrency=[int]({{ps:concurrency}});autoLaunch={{autoLaunch}};items=$sel;profile=@{defaultShell='powershell.exe';wbUrl='{{url:scripts/wb.ps1}}'}}|ConvertTo-Json -Depth 6 -Compress;Invoke-SoftwareDeploy -SpecJson $spec"
     }
   ]
 }

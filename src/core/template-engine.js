@@ -215,7 +215,7 @@ export function shouldRequireConfirm(template, rawValues = {}) {
 export function buildSoftwareDeployCommand({
   items = [],
   mode = "direct",
-  mirror = "https://ghfast.top/",
+  mirror = "https://gh-proxy.com/",
   autoLaunch = true,
   profile = {},
   includePrelude = true
@@ -232,7 +232,7 @@ export function buildSoftwareDeployCommand({
   }));
   const payload = {
     mode: mode === "scoop" ? "scoop" : "direct",
-    mirror: mirror ?? "https://ghfast.top/",
+    mirror: mirror ?? "https://gh-proxy.com/",
     autoLaunch: Boolean(autoLaunch),
     items: cleanItems,
     profile: {

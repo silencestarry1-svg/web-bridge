@@ -39,13 +39,13 @@ function Add-SandboxUserPath([string[]]$Dirs) {
     }
 }
 
-function Expand-GitHubMirrorUrls([string]$Url, [string]$PreferredMirror = 'https://ghfast.top/') {
+function Expand-GitHubMirrorUrls([string]$Url, [string]$PreferredMirror = 'https://gh-proxy.com/') {
     if ($Url -notmatch '^https://(github\.com|raw\.githubusercontent\.com)/') {
         return @($Url)
     }
     $mirrors = @()
-    if ($PreferredMirror) { $mirrors += $PreferredMirror }
-    $mirrors += @('https://ghfast.top/', 'https://gh-proxy.com/', 'https://ghproxy.net/')
+    if ($PreferredMirror -and ($PreferredMirror -notlike '*ghfast.top*')) { $mirrors += $PreferredMirror }
+    $mirrors += @('https://gh-proxy.com/', 'https://ghproxy.net/')
     $result = New-Object System.Collections.Generic.List[string]
     foreach ($m in $mirrors) {
         $prefix = $m.TrimEnd('/') + '/'
@@ -107,25 +107,55 @@ function Invoke-RobustDownload {
     $ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
     $errors = @()
 
+    $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
+    $curlNoRevoke = $false
+    if ($curlCmd) {
+        try {
+            $hAll = ((& curl.exe --help all 2>$null) -join ' ')
+            if (-not $hAll) { $hAll = ((& curl.exe --help 2>$null) -join ' ') }
+            $curlNoRevoke = $hAll -match '--ssl-no-revoke'
+        } catch {}
+    }
+
     foreach ($u in $Urls) {
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
         Write-Host ">>> downloading: $u"
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = 'Continue'
         $dlOk = $false
-        try {
-            & curl.exe -fsSL --ssl-no-revoke --connect-timeout 15 --max-time 600 --retry 2 --retry-delay 2 -A $ua $u -o $tmp 2>$null
-            if ($LASTEXITCODE -eq 0) { $dlOk = $true }
-        } catch {}
+        if ($curlCmd) {
+            try {
+                $cArgs = @('-fsSL')
+                if ($curlNoRevoke) { $cArgs += '--ssl-no-revoke' }
+                $cArgs += @('--connect-timeout', '12', '--max-time', '600', '--retry', '2', '--retry-delay', '2', '-A', $ua, $u, '-o', $tmp)
+                & curl.exe @cArgs 2>$null
+                if ($LASTEXITCODE -eq 0) { $dlOk = $true }
+            } catch {}
+        }
         $ErrorActionPreference = $prevEap
 
         if (-not $dlOk) {
             Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
             try {
-                $wc = New-Object System.Net.WebClient
-                $wc.Headers.Add('User-Agent', $ua)
-                $wc.DownloadFile($u, $tmp)
-                $dlOk = $true
+                $req = [System.Net.HttpWebRequest]::Create($u)
+                $req.UserAgent = $ua
+                $req.Timeout = 15000
+                $req.ReadWriteTimeout = 30000
+                $req.AllowAutoRedirect = $true
+                $resp = $req.GetResponse()
+                $expectedLen = -1
+                try {
+                    $expectedLen = $resp.ContentLength
+                    $inS = $resp.GetResponseStream()
+                    $outS = [IO.File]::Create($tmp)
+                    try { $inS.CopyTo($outS) } finally { $outS.Close(); $inS.Close() }
+                } finally { $resp.Close() }
+                $actualLen = if (Test-Path -LiteralPath $tmp) { (Get-Item -LiteralPath $tmp).Length } else { 0 }
+                if (($actualLen -ge $MinBytes) -and (($expectedLen -le 0) -or ($actualLen -ge $expectedLen))) {
+                    $dlOk = $true
+                } else {
+                    $errors += "$u -> truncated ($actualLen/$expectedLen)"
+                }
             } catch {
                 $errors += "$u -> $($_.Exception.Message)"
             }
@@ -169,7 +199,7 @@ function Start-GuiOrLauncher([string]$FilePath, [string[]]$ArgumentList = @()) {
     }
 }
 
-function Install-WbScript([string]$PrimaryUrl = '', [string]$PreferredMirror = 'https://ghfast.top/') {
+function Install-WbScript([string]$PrimaryUrl = '', [string]$PreferredMirror = 'https://gh-proxy.com/') {
     $dl = Get-SandboxDownloadsDir
     $dest = Join-Path $dl 'wb.ps1'
     $tmp = Join-Path $dl 'wb.ps1.latest'
@@ -177,7 +207,7 @@ function Install-WbScript([string]$PrimaryUrl = '', [string]$PreferredMirror = '
     $urls = New-Object System.Collections.Generic.List[string]
     if ($PrimaryUrl) { $urls.Add($PrimaryUrl) }
     foreach ($u in @(
-        'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/scripts/wb.ps1',
+        'https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/scripts/wb.ps1',
         'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/scripts/wb.ps1'
     )) {
         if (-not $urls.Contains($u)) { $urls.Add($u) }
@@ -203,7 +233,8 @@ function Install-WbScript([string]$PrimaryUrl = '', [string]$PreferredMirror = '
 
 function Resolve-WorkingGhProxy([string]$PreferredMirror = 'https://gh-proxy.com/') {
     $cands = @()
-    foreach ($m in @($PreferredMirror, 'https://gh-proxy.com/', 'https://ghproxy.net/', 'https://ghfast.top/')) {
+    foreach ($m in @($PreferredMirror, 'https://gh-proxy.com/', 'https://ghproxy.net/')) {
+        if ($m -and ($m -like '*ghfast.top*')) { continue }
         $cm = if ($m) { $m.TrimEnd('/') + '/' } else { '' }
         if ($cm -and ($cands -notcontains $cm)) { $cands += $cm }
     }
@@ -658,7 +689,7 @@ function Invoke-ParallelDownloadBatch([object[]]$Tasks, [int]$MaxThreads = 4) {
 function Invoke-SoftwareDeploy([string]$SpecJson) {
     $spec = $SpecJson | ConvertFrom-Json
     $mode = if ($spec.mode) { ([string]$spec.mode).ToLowerInvariant() } else { 'direct' }
-    $mirror = if ($null -ne $spec.mirror) { [string]$spec.mirror } else { 'https://ghfast.top/' }
+    $mirror = if ($null -ne $spec.mirror) { [string]$spec.mirror } else { 'https://gh-proxy.com/' }
     $concurrency = if ($spec.concurrency) { [int]$spec.concurrency } else { 4 }
     $autoLaunch = [bool]$spec.autoLaunch
     $profile = $spec.profile

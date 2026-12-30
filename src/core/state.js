@@ -133,6 +133,10 @@ export function createStore(initialRuntime = {}) {
     } catch (_) {}
   }
 
+  if (persisted && typeof persisted.softwareMirror === "string" && persisted.softwareMirror.includes("ghfast.top")) {
+    persisted.softwareMirror = "https://gh-proxy.com/";
+  }
+
   let state = {
     ...persisted,
     searchQuery: "",

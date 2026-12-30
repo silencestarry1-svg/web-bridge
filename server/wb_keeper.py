@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-KEEPER_VERSION = "5.5.4"
+KEEPER_VERSION = "5.5.35"
 STARTED_AT = time.time()
 
 AUTH_TOKEN = ""
@@ -307,6 +307,32 @@ def _resolve_fresh_base(base_url: str = "") -> str:
     return "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/"
 
 
+def _kill_process_tree(proc) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.call(
+                ["taskkill.exe", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=0x08000000,
+                timeout=8,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
 def _curl_supports_no_revoke(curl_bin: str) -> bool:
     if not curl_bin:
         return False
@@ -448,11 +474,8 @@ def do_upgrade_webos(base_url: str = "", keep_log: bool = False) -> dict:
             def _kill_on_timeout():
                 if proc.poll() is None:
                     timed_out[0] = True
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                    _append_op_log("[Keeper] ❌ 部署超时 (120s) 已强杀")
+                    _kill_process_tree(proc)
+                    _append_op_log("[Keeper] ❌ 部署超时 (120s) 已强杀进程树")
             watchdog = threading.Timer(120.0, _kill_on_timeout)
             watchdog.daemon = True
             watchdog.start()
@@ -626,32 +649,34 @@ def do_auto_uninstall_defender(force: bool = False, keep_busy: bool = False):
                 bufsize=0,
                 creationflags=0x08000000 if os.name == "nt" else 0,
             )
-            deadline = time.time() + 120.0
-            timed_out = False
-            while True:
-                line = proc.stdout.readline()
-                if not line:
-                    if proc.poll() is not None:
-                        break
-                    if time.time() > deadline:
-                        timed_out = True
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
-                        _append_op_log("[uninstall] ❌ 执行超时 (120s) 已中止")
-                        break
-                    time.sleep(0.05)
-                    continue
-                try:
-                    decoded = line.decode("utf-8").rstrip("\r\n")
-                except UnicodeDecodeError:
-                    decoded = line.decode("gb18030", errors="replace").rstrip("\r\n")
-                if decoded.strip():
-                    out_lines.append(decoded)
-                    _append_op_log(f"[uninstall] {decoded}")
+            timed_out = [False]
+            def _kill_uninst_on_timeout():
+                if proc.poll() is None:
+                    timed_out[0] = True
+                    _kill_process_tree(proc)
+                    _append_op_log("[uninstall] ❌ 执行超时 (120s) 已强杀进程树")
+            uninst_watchdog = threading.Timer(120.0, _kill_uninst_on_timeout)
+            uninst_watchdog.daemon = True
+            uninst_watchdog.start()
+            try:
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        if proc.poll() is not None:
+                            break
+                        time.sleep(0.05)
+                        continue
+                    try:
+                        decoded = line.decode("utf-8").rstrip("\r\n")
+                    except UnicodeDecodeError:
+                        decoded = line.decode("gb18030", errors="replace").rstrip("\r\n")
+                    if decoded.strip():
+                        out_lines.append(decoded)
+                        _append_op_log(f"[uninstall] {decoded}")
+            finally:
+                uninst_watchdog.cancel()
 
-            rc = -2 if timed_out else proc.wait(timeout=10)
+            rc = -2 if timed_out[0] else proc.wait(timeout=10)
             dur_ms = int((time.time() - t0) * 1000)
             remaining = _verify_defender_removed()
             # Some uninstall.ps1 commands (taskkill / sc delete) return non-zero when a service/process is already absent;

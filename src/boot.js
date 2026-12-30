@@ -24,8 +24,8 @@
   ];
 
   var RAW_CHINA_MIRRORS = [
-    "https://ghfast.top/https://raw.githubusercontent.com",
-    "https://gh-proxy.com/https://raw.githubusercontent.com"
+    "https://gh-proxy.com/https://raw.githubusercontent.com",
+    "https://ghproxy.net/https://raw.githubusercontent.com"
   ];
 
   var REF_CACHE_KEY = "web_bridge_latest_ref_cache_v3";
@@ -150,7 +150,7 @@
       });
 
     var ghFastVerTask = fetchWithTimeout(
-      "https://ghfast.top/https://raw.githubusercontent.com/" +
+      "https://gh-proxy.com/https://raw.githubusercontent.com/" +
         encodeURIComponent(coords.owner) +
         "/" +
         encodeURIComponent(coords.repo) +
@@ -162,7 +162,7 @@
       2400
     )
       .then(function (r) {
-        if (!r.ok) throw new Error("GHFAST " + r.status);
+        if (!r.ok) throw new Error("GHPROXY " + r.status);
         return r.json();
       })
       .then(function (mf) {

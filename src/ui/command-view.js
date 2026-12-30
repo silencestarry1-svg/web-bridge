@@ -264,7 +264,7 @@ export function createCommandView({
       onRunMultiThreadDeploy({
         selectedIds,
         mode: vals.installMode || "direct",
-        mirror: vals.mirrorPrefix ?? "https://ghfast.top/",
+        mirror: vals.mirrorPrefix ?? "https://gh-proxy.com/",
         concurrency: Number(vals.concurrency) || 4,
         autoLaunch: Boolean(vals.autoLaunch)
       });

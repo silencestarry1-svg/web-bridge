@@ -48,7 +48,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "5.5.4"
+SERVER_VERSION = "5.5.35"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -112,7 +112,7 @@ def deploy_software_items(
     items: list,
     profile: dict,
     mode: str = "direct",
-    mirror: str = "https://ghfast.top/",
+    mirror: str = "https://gh-proxy.com/",
     concurrency: int = 4,
     auto_launch: bool = True,
     log_cb=None,
@@ -1769,7 +1769,6 @@ def _find_or_install_frpc_exe(home: Path, log_cb=None) -> str:
     urls = [
         "https://gh-proxy.com/" + raw_url,
         "https://ghproxy.net/" + raw_url,
-        "https://ghfast.top/" + raw_url,
         raw_url,
     ]
     dl_dir = get_downloads_dir()
@@ -2058,7 +2057,7 @@ def _find_healthy_ssh_exe(home: Path, log_cb=None) -> str:
         zip_dest = dl_dir / "OpenSSH-Win64.zip"
         raw_url = "https://github.com/PowerShell/Win32-OpenSSH/releases/download/v9.8.3.0p2-Preview/OpenSSH-Win64.zip"
         download_file_robust(
-            expand_github_mirrors(raw_url, "https://ghfast.top/"),
+            expand_github_mirrors(raw_url, "https://gh-proxy.com/"),
             zip_dest,
             expected_type="ZIP",
             min_bytes=2000000,
@@ -2409,14 +2408,61 @@ def open_firewall_port(port: int) -> dict:
             pass
 
 
-def expand_github_mirrors(url: str, preferred_mirror: str = "https://ghfast.top/"):
+_CURL_NO_REVOKE_SUPPORT = None
+
+
+def _curl_has_no_revoke(curl_bin: str) -> bool:
+    global _CURL_NO_REVOKE_SUPPORT
+    if _CURL_NO_REVOKE_SUPPORT is not None:
+        return _CURL_NO_REVOKE_SUPPORT
+    try:
+        out = subprocess.check_output(
+            [curl_bin, "--help", "all"],
+            stderr=subprocess.STDOUT,
+            timeout=4,
+            creationflags=0x08000000 if os.name == "nt" else 0,
+        )
+        _CURL_NO_REVOKE_SUPPORT = b"--ssl-no-revoke" in out
+    except Exception:
+        _CURL_NO_REVOKE_SUPPORT = False
+    return _CURL_NO_REVOKE_SUPPORT
+
+
+def kill_process_tree(proc) -> None:
+    """Force-terminate a subprocess AND its entire child tree on Windows (prevents zombie Scoop/curl locks)."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.call(
+                ["taskkill.exe", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=0x08000000,
+                timeout=8,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def expand_github_mirrors(url: str, preferred_mirror: str = "https://gh-proxy.com/"):
     url = str(url or "").strip()
     if not (url.startswith("https://github.com/") or url.startswith("https://raw.githubusercontent.com/")):
         return [url]
     mirrors = []
-    if preferred_mirror:
+    if preferred_mirror and "ghfast.top" not in preferred_mirror:
         mirrors.append(preferred_mirror)
-    for m in ("https://ghfast.top/", "https://gh-proxy.com/", "https://ghproxy.net/"):
+    for m in ("https://gh-proxy.com/", "https://ghproxy.net/"):
         if m not in mirrors:
             mirrors.append(m)
     out = []
@@ -2500,7 +2546,10 @@ def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_
                     c_args = [
                         curl,
                         "-fsSL",
-                        "--ssl-no-revoke",
+                    ]
+                    if _curl_has_no_revoke(curl):
+                        c_args.append("--ssl-no-revoke")
+                    c_args.extend([
                         "--connect-timeout",
                         "12",
                         "--speed-limit",
@@ -2515,7 +2564,7 @@ def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_
                         "2",
                         "-A",
                         ua,
-                    ]
+                    ])
                     if attempt > 0 and tmp.exists() and tmp.stat().st_size > 1024 * 1024:
                         c_args.extend(["-C", "-"])
                         if log_cb:
@@ -2536,7 +2585,7 @@ def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_
                             break
                         if cancel_ev is not None and cancel_ev.is_set():
                             try:
-                                proc.kill()
+                                kill_process_tree(proc)
                                 proc.wait(timeout=3)
                             except Exception:
                                 pass
@@ -2544,7 +2593,7 @@ def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_
                             raise RuntimeError("cancelled")
                         if time.time() > deadline:
                             try:
-                                proc.kill()
+                                kill_process_tree(proc)
                                 proc.wait(timeout=3)
                             except Exception:
                                 pass
@@ -2574,7 +2623,8 @@ def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_
                 raise RuntimeError("cancelled")
             try:
                 req = urllib.request.Request(u, headers={"User-Agent": ua})
-                with urllib.request.urlopen(req, timeout=25) as resp, open(str(tmp), "wb") as out_f:
+                ctx = ssl._create_unverified_context()
+                with urllib.request.urlopen(req, timeout=25, context=ctx) as resp, open(str(tmp), "wb") as out_f:
                     expected_len = int(resp.headers.get("Content-Length") or "0")
                     got = 0
                     while True:
@@ -2707,7 +2757,7 @@ def resolve_latest_remote_base(preferred_base: str = "") -> str:
         pass
 
     # 3. Zero-lag China raw mirror (always live main HEAD)
-    return "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/"
+    return "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/"
 
 
 def trigger_self_upgrade(listen_port: int, base_url: str = "", token: str = "") -> dict:
@@ -2716,10 +2766,10 @@ def trigger_self_upgrade(listen_port: int, base_url: str = "", token: str = "") 
 
     starter_urls = [
         clean_base + "server/start-server.ps1",
-        "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
-        "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
-        "https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
         "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
+        "https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
+        "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
+        "https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
     ]
     tmp_dir = Path(tempfile.gettempdir())
     tmp_starter = tmp_dir / "wb-self-upgrade.ps1"
@@ -2730,7 +2780,14 @@ def trigger_self_upgrade(listen_port: int, base_url: str = "", token: str = "") 
             tmp_starter.unlink()
     except OSError:
         pass
-    download_file_robust(starter_urls, tmp_starter, expected_type="TEXT", min_bytes=500)
+    download_file_robust(starter_urls, tmp_starter, expected_type="TEXT", min_bytes=8000)
+    starter_raw = tmp_starter.read_bytes()
+    if (b"Sync-AssetsFast" not in starter_raw) or (b"[4/4]" not in starter_raw):
+        try:
+            tmp_starter.unlink()
+        except OSError:
+            pass
+        raise RuntimeError("Downloaded start-server.ps1 failed integrity check (missing EOF markers)")
 
     is_git_repo = (STATIC_ROOT / ".git").exists()
     app_root = str(STATIC_ROOT)
@@ -4484,7 +4541,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
                 raw_out, _ = proc.communicate(timeout=max(5, int(timeout_sec)))
                 exit_code = proc.returncode
             except subprocess.TimeoutExpired:
-                proc.kill()
+                kill_process_tree(proc)
                 raw_out, _ = proc.communicate()
                 exit_code = -1
                 raw_out += b"\n[wb-server] Command timed out and was terminated.\n"
@@ -4566,11 +4623,8 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             while True:
                 remaining = max(0.05, deadline - time.monotonic())
                 if time.monotonic() >= deadline:
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                    emit("chunk", {"text": "\n[wb-server] Execution timeout reached; process terminated.\n"})
+                    kill_process_tree(proc)
+                    emit("chunk", {"text": "\n[wb-server] Execution timeout reached; process tree terminated.\n"})
                     break
                 try:
                     kind, payload = q.get(timeout=min(0.4, remaining))
@@ -4595,10 +4649,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, OSError):
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            kill_process_tree(proc)
         finally:
             with ACTIVE_TASKS_LOCK:
                 ACTIVE_TASKS.pop(task_id, None)
@@ -4611,7 +4662,7 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
         """Multi-threaded software deployment pipeline (download -> install -> auto-config -> launch) with live SSE."""
         task_id = str(body.get("taskId") or f"dep_{uuid.uuid4().hex[:8]}")
         mode = str(body.get("mode") or "direct").lower()
-        mirror = str(body.get("mirror") if body.get("mirror") is not None else "https://ghfast.top/")
+        mirror = str(body.get("mirror") if body.get("mirror") is not None else "https://gh-proxy.com/")
         concurrency = max(1, min(8, int(body.get("concurrency") or 4)))
         global_auto_launch = bool(body.get("autoLaunch", True))
         items = body.get("items") or []

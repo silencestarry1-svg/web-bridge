@@ -9,7 +9,7 @@
 param(
     [int]$Port = 18999,
     [int]$KeeperPort = 18998,
-    [string]$BaseUrl = 'https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
+    [string]$BaseUrl = 'https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
     [string]$Token = '',
     [string]$AppRoot = '',
     [switch]$SkipSync,
@@ -477,6 +477,7 @@ $logFile = Join-Path $appRoot 'server.log'
 $filesToSync = @(
     'server/wb_server.py',
     'server/wb_keeper.py',
+    'server/start-server.ps1',
     'server/webos_runtime.py',
     'server/ignition_engine.py',
     'server/log_manager.py',

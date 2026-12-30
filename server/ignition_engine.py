@@ -1012,7 +1012,7 @@ class IgnitionOrchestrator:
             pub_keys = str(deploy_profile.get("sshPubKeys") or "").strip()
             ssh_cfg = str(deploy_profile.get("sshConfig") or "").strip()
             def_shell = str(deploy_profile.get("defaultShell") or "powershell.exe").strip() or "powershell.exe"
-            mirror = str(cfg.get("softwareMirror") if cfg.get("softwareMirror") is not None else "https://ghfast.top/")
+            mirror = str(cfg.get("softwareMirror") if cfg.get("softwareMirror") is not None else "https://gh-proxy.com/")
 
             def _is_port22_listening() -> bool:
                 ps = (
@@ -1194,7 +1194,7 @@ class IgnitionOrchestrator:
                 mirror_urls = []
                 if mirror:
                     mirror_urls.append(mirror.rstrip("/") + "/" + raw_url)
-                for m in ("https://gh-proxy.com/", "https://ghproxy.net/", "https://ghfast.top/"):
+                for m in ("https://gh-proxy.com/", "https://ghproxy.net/"):
                     u = m.rstrip("/") + "/" + raw_url
                     if u not in mirror_urls:
                         mirror_urls.append(u)
@@ -1519,7 +1519,7 @@ class IgnitionOrchestrator:
                 items=items,
                 profile=deploy_profile,
                 mode="scoop",
-                mirror=str(cfg.get("softwareMirror") if cfg.get("softwareMirror") is not None else "https://ghfast.top/"),
+                mirror=str(cfg.get("softwareMirror") if cfg.get("softwareMirror") is not None else "https://gh-proxy.com/"),
                 concurrency=max(1, min(6, int(cfg.get("softwareConcurrency") or 4))),
                 auto_launch=bool(cfg.get("softwareAutoLaunch", True)),
                 log_cb=self._log,

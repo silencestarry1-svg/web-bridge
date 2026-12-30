@@ -16,8 +16,7 @@
           "type": "select",
           "default": "https://gh-proxy.com/",
           "options": [
-            { "label": "ghfast.top（失败自动切 gh-proxy / ghproxy）", "value": "https://ghfast.top/" },
-            { "label": "gh-proxy.com", "value": "https://gh-proxy.com/" },
+            { "label": "gh-proxy.com（推荐，失败自动切 ghproxy）", "value": "https://gh-proxy.com/" },
             { "label": "ghproxy.net", "value": "https://ghproxy.net/" }
           ]
         }
@@ -99,8 +98,7 @@
           "default": "https://gh-proxy.com/",
           "options": [
             { "label": "gh-proxy.com（推荐）", "value": "https://gh-proxy.com/" },
-            { "label": "ghproxy.net", "value": "https://ghproxy.net/" },
-            { "label": "ghfast.top", "value": "https://ghfast.top/" }
+            { "label": "ghproxy.net", "value": "https://ghproxy.net/" }
           ]
         },
         {
@@ -177,8 +175,7 @@
           "type": "select",
           "default": "https://gh-proxy.com/",
           "options": [
-            { "label": "ghfast.top", "value": "https://ghfast.top/" },
-            { "label": "gh-proxy.com", "value": "https://gh-proxy.com/" },
+            { "label": "gh-proxy.com（推荐）", "value": "https://gh-proxy.com/" },
             { "label": "ghproxy.net", "value": "https://ghproxy.net/" },
             { "label": "关闭镜像（已连代理）", "value": "" }
           ]

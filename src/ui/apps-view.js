@@ -362,7 +362,7 @@ export function createAppsView({
       return;
     }
     const mode = state.softwareInstallMode || "direct";
-    const mirror = state.softwareMirror ?? "https://ghfast.top/";
+    const mirror = state.softwareMirror ?? "https://gh-proxy.com/";
     const concurrency = Number(state.softwareConcurrency) || 4;
     const autoLaunch = state.softwareAutoLaunch !== false;
 
@@ -413,7 +413,7 @@ export function createAppsView({
     const installedSet = getInstalledIdSet();
     const mode = s.softwareInstallMode || "direct";
     const concurrency = Number(s.softwareConcurrency) || 4;
-    const mirror = s.softwareMirror ?? "https://ghfast.top/";
+    const mirror = s.softwareMirror ?? "https://gh-proxy.com/";
     const profile = s.deployProfile || {};
     const hiddenOrEdited =
       (s.hiddenSoftwareIds || []).length + Object.keys(s.softwareOverrides || {}).length;
@@ -454,7 +454,6 @@ export function createAppsView({
                 <option value="6" ${concurrency === 6 ? "selected" : ""}>🚀 6 线程极速</option>
               </select>
               <select id="dp-mirror" style="height:26px;padding:0 6px;border:1px solid var(--border-strong);border-radius:6px;font-size:12px">
-                <option value="https://ghfast.top/" ${mirror === "https://ghfast.top/" ? "selected" : ""}>镜像: ghfast.top</option>
                 <option value="https://gh-proxy.com/" ${mirror === "https://gh-proxy.com/" ? "selected" : ""}>镜像: gh-proxy.com</option>
                 <option value="https://ghproxy.net/" ${mirror === "https://ghproxy.net/" ? "selected" : ""}>镜像: ghproxy.net</option>
                 <option value="" ${mirror === "" ? "selected" : ""}>直连 GitHub</option>
@@ -1091,7 +1090,7 @@ export function createAppsView({
           const cmd = buildSoftwareDeployCommand({
             items: chosen,
             mode: cur.softwareInstallMode || "direct",
-            mirror: cur.softwareMirror ?? "https://ghfast.top/",
+            mirror: cur.softwareMirror ?? "https://gh-proxy.com/",
             autoLaunch: cur.softwareAutoLaunch !== false,
             profile: cur.deployProfile || {},
             includePrelude: true

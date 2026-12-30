@@ -647,7 +647,7 @@ async function bootstrapApp() {
     showToast("服务端正在重启或已完成，请手动刷新页面检查版本", 4000);
   }
 
-  function runMultiThreadDeploy({ items, selectedIds, mode = "direct", mirror = "https://ghfast.top/", concurrency = 4, autoLaunch = true }) {
+  function runMultiThreadDeploy({ items, selectedIds, mode = "direct", mirror = "https://gh-proxy.com/", concurrency = 4, autoLaunch = true }) {
     const state = store.getState();
     if (state.runningTask) {
       showToast("当前已有任务在运行，请等待完成或点击中止");

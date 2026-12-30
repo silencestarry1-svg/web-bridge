@@ -35,7 +35,7 @@
 #>
 param(
     [Parameter(Position = 0)][string]$Action = 'menu',
-    [string]$Mirror = 'https://ghfast.top/',
+    [string]$Mirror = 'https://gh-proxy.com/',
     [string]$AuthKey = '',
     [string]$PubKey = '',
     [string]$PubKeyB64 = '',
@@ -102,10 +102,10 @@ function Add-SandboxUserPath([string[]]$Dirs) {
     }
 }
 
-function Expand-GitHubMirrorUrls([string]$Url, [string]$PreferredMirror = 'https://ghfast.top/') {
+function Expand-GitHubMirrorUrls([string]$Url, [string]$PreferredMirror = 'https://gh-proxy.com/') {
     if ($Url -notmatch '^https://(github\.com|raw\.githubusercontent\.com)/') { return @($Url) }
     $list = New-Object System.Collections.Generic.List[string]
-    foreach ($m in @($PreferredMirror, 'https://ghfast.top/', 'https://gh-proxy.com/', 'https://ghproxy.net/')) {
+    foreach ($m in @($PreferredMirror, 'https://gh-proxy.com/', 'https://ghproxy.net/')) {
         if ($m) {
             $c = $m.TrimEnd('/') + '/' + $Url
             if (-not $list.Contains($c)) { $list.Add($c) }
@@ -1035,11 +1035,11 @@ function Start-WebBridgeServer([int]$ListenPort = 18999, [string]$AuthToken = ''
     $starter = Join-Path $env:TEMP 'wb-start-server.ps1'
     Remove-Item -LiteralPath $starter -Force -ErrorAction SilentlyContinue
     $urls = @(
-        'https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1',
-        'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1',
+        'https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1',
+        'https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1',
         'https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1'
     ) + (Expand-GitHubMirrorUrls 'https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1' $Mirror)
-    Invoke-RobustDownload -Urls $urls -DestPath $starter -ExpectedType 'TEXT' -MinBytes 500 | Out-Null
+    Invoke-RobustDownload -Urls $urls -DestPath $starter -ExpectedType 'TEXT' -MinBytes 8000 | Out-Null
     $pArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $starter, '-Port', [string]$ListenPort)
     if ($AuthToken) { $pArgs += @('-Token', $AuthToken) }
     & powershell.exe @pArgs

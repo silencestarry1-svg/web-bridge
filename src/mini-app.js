@@ -968,7 +968,7 @@ function buildPureAscii59997KeeperCmd({ port = 18999, keeperPort = 18998, baseUr
     "Start-Sleep -Milliseconds 1200;" +
     "$alive=[bool](Get-Process -Id $r.ProcessId -EA 0);" +
     "$tail=if((-not $alive) -and (Test-Path $kl)){((Get-Content -LiteralPath $kl -Tail 12 -EA 0) -join ' | ')}else{''};" +
-    `'KEEPER_SPAWNED=1;RC='+$r.ReturnValue+';PID='+$r.ProcessId+';ALIVE='+$alive+';PY='+$py+(if($tail){';LOG='+$tail}else{''})`
+    `'KEEPER_SPAWNED=1;RC='+$r.ReturnValue+';PID='+$r.ProcessId+';ALIVE='+$alive+';PY='+$py+$(if($tail){';LOG='+$tail}else{''})`
   );
 }
 

@@ -107,8 +107,8 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
     $isPinnedFast = ($cleanPrimary -match '(?:gh-proxy\.com|ghproxy\.net|fastly\.jsdelivr\.net|testingcf\.jsdelivr\.net|gcore\.jsdelivr\.net)') -and (-not ($cleanPrimary -match 'testingcf\.jsdelivr\.net/.*@main/'))
     $candidates = @()
     if ($refTag -ne 'main') {
-        $candidates += ("https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/")
         $candidates += ("https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/")
+        $candidates += ("https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/")
         $candidates += ("https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/")
     }
     if ($isPinnedFast) { $candidates += $cleanPrimary }

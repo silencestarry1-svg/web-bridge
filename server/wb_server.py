@@ -48,7 +48,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-SERVER_VERSION = "5.5.36"
+SERVER_VERSION = "5.5.37"
 STARTED_AT = time.time()
 LISTEN_PORT = 18999
 KEEPER_PORT = 18998
@@ -2508,7 +2508,7 @@ def validate_downloaded_file(file_path: Path, expected_type: str = "ANY", min_by
     return True
 
 
-def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_bytes: int = 1024, log_cb=None, cancel_ev=None):
+def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_bytes: int = 1024, log_cb=None, cancel_ev=None, fast_fail: bool = False):
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     if cancel_ev is not None and cancel_ev.is_set():
         raise RuntimeError("cancelled")
@@ -2551,17 +2551,17 @@ def download_file_robust(urls, dest_path: Path, expected_type: str = "ANY", min_
                         c_args.append("--ssl-no-revoke")
                     c_args.extend([
                         "--connect-timeout",
-                        "12",
+                        "5" if fast_fail else "12",
                         "--speed-limit",
                         "15360",
                         "--speed-time",
-                        "25",
+                        "10" if fast_fail else "25",
                         "--max-time",
-                        "600",
+                        "12" if fast_fail else "600",
                         "--retry",
-                        "2",
+                        "0" if fast_fail else "2",
                         "--retry-delay",
-                        "2",
+                        "1" if fast_fail else "2",
                         "-A",
                         ua,
                     ])
@@ -2738,7 +2738,7 @@ def resolve_latest_remote_base(preferred_base: str = "") -> str:
         with urllib.request.urlopen(req, timeout=3) as r:
             sha = r.read().decode("ascii", errors="ignore").strip()
             if re.fullmatch(r"[0-9a-f]{40}", sha, re.IGNORECASE):
-                return f"https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@{sha[:12]}/"
+                return f"https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@{sha[:12]}/"
     except Exception:
         pass
 
@@ -2752,7 +2752,7 @@ def resolve_latest_remote_base(preferred_base: str = "") -> str:
             meta = json.loads(r.read().decode("utf-8", errors="ignore"))
             vers = meta.get("versions") or []
             if vers and re.fullmatch(r"\d+\.\d+\.\d+", str(vers[0]).strip()):
-                return f"https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@v{str(vers[0]).strip()}/"
+                return f"https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@v{str(vers[0]).strip()}/"
     except Exception:
         pass
 
@@ -2780,7 +2780,7 @@ def trigger_self_upgrade(listen_port: int, base_url: str = "", token: str = "") 
             tmp_starter.unlink()
     except OSError:
         pass
-    download_file_robust(starter_urls, tmp_starter, expected_type="TEXT", min_bytes=8000)
+    download_file_robust(starter_urls, tmp_starter, expected_type="TEXT", min_bytes=8000, fast_fail=True)
     starter_raw = tmp_starter.read_bytes()
     if (b"Sync-AssetsFast" not in starter_raw) or (b"[4/4]" not in starter_raw):
         try:
@@ -2810,7 +2810,7 @@ def trigger_self_upgrade(listen_port: int, base_url: str = "", token: str = "") 
         f"$log = {_ps_quote(str(upgrade_log))}\n"
         "\"[upgrade] started $(Get-Date -Format 's')\" | Set-Content -LiteralPath $log -Encoding UTF8\n"
         "Start-Sleep -Milliseconds 700\n"
-        f"& powershell.exe {invoke_args} *>> $log\n"
+        f"& powershell.exe {invoke_args} 2>&1 | ForEach-Object {{ \"$_\" }} | Add-Content -LiteralPath $log -Encoding UTF8\n"
         "\"[upgrade] finished $(Get-Date -Format 's') exit=$LASTEXITCODE\" | Add-Content -LiteralPath $log -Encoding UTF8\n"
     )
     tmp_runner.write_text(runner_script, encoding="utf-8-sig")

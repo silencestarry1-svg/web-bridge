@@ -30,7 +30,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-KEEPER_VERSION = "5.5.36"
+KEEPER_VERSION = "5.5.37"
 STARTED_AT = time.time()
 
 AUTH_TOKEN = ""
@@ -287,7 +287,7 @@ def _resolve_fresh_base(base_url: str = "") -> str:
         with urllib.request.urlopen(req, timeout=2.5, context=ctx) as r:
             sha = r.read().decode("ascii", errors="ignore").strip()
             if re.fullmatch(r"[0-9a-f]{40}", sha, re.IGNORECASE):
-                return f"https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@{sha[:12]}/"
+                return f"https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@{sha[:12]}/"
     except Exception:
         pass
     # 2. China-reachable jsDelivr package metadata -> immutable latest semver tag (0 cache lag!)
@@ -300,7 +300,7 @@ def _resolve_fresh_base(base_url: str = "") -> str:
             meta = json.loads(r.read().decode("utf-8", errors="ignore"))
             vers = meta.get("versions") or []
             if vers and re.fullmatch(r"\d+\.\d+\.\d+", str(vers[0]).strip()):
-                return f"https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@v{str(vers[0]).strip()}/"
+                return f"https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@v{str(vers[0]).strip()}/"
     except Exception:
         pass
     # 3. Live China raw mirror

@@ -286,6 +286,7 @@ function Ensure-ScoopChinaReady([string]$PreferredMirror = 'https://gh-proxy.com
                 try { & git -C $scoopAppDir checkout -- lib/download.ps1 2>$null | Out-Null; $dlFixed = $true } catch {}
             }
             if (-not $dlFixed) {
+                Remove-Item -LiteralPath $dlLib -Force -ErrorAction SilentlyContinue
                 $cleanUrls = Expand-GitHubMirrorUrls 'https://raw.githubusercontent.com/ScoopInstaller/Scoop/master/lib/download.ps1' $PreferredMirror
                 $cleanUrls += 'https://fastly.jsdelivr.net/gh/ScoopInstaller/Scoop@master/lib/download.ps1'
                 Invoke-RobustDownload -Urls $cleanUrls -DestPath $dlLib -ExpectedType 'TEXT' -MinBytes 10000 | Out-Null

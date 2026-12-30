@@ -339,6 +339,14 @@ def _download_starter_fast(starter_path: Path, clean_base: str) -> str:
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0"
     ctx = ssl._create_unverified_context()
 
+    def _starter_ok(data: bytes) -> bool:
+        return (
+            len(data) > 8000
+            and b"Sync-AssetsFast" in data
+            and b"Build-ServerArgs" in data
+            and b"[4/4]" in data
+        )
+
     for u in urls:
         try:
             if starter_path.exists():
@@ -352,22 +360,30 @@ def _download_starter_fast(starter_path: Path, clean_base: str) -> str:
                 if no_revoke:
                     c_args.append("--ssl-no-revoke")
                 c_args.extend(["--connect-timeout", "4", "--max-time", "12", "-A", ua, u, "-o", str(starter_path)])
-                subprocess.run(
+                cp = subprocess.run(
                     c_args,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=15,
                     creationflags=0x08000000 if os.name == "nt" else 0,
                 )
+                if cp.returncode == 0 and starter_path.is_file() and _starter_ok(starter_path.read_bytes()):
+                    return u
             except Exception:
                 pass
-        if starter_path.is_file() and starter_path.stat().st_size > 500:
-            return u
+            try:
+                if starter_path.exists():
+                    starter_path.unlink()
+            except OSError:
+                pass
         try:
             req = urllib.request.Request(u, headers={"User-Agent": ua})
             with urllib.request.urlopen(req, timeout=10, context=ctx) as r:
                 data = r.read()
-            if len(data) > 500:
+                cl = r.headers.get("Content-Length")
+                if cl and len(data) < int(cl):
+                    raise IOError("truncated starter")
+            if _starter_ok(data):
                 starter_path.write_bytes(data)
                 return u
         except Exception:

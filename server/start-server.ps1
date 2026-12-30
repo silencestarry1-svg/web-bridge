@@ -152,10 +152,10 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
         $errs = New-Object System.Collections.Generic.List[string]
         Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
         $connSec = if ($FastProbe) { '3' } else { '4' }
-        $maxSec = if ($FastProbe) { '6' } else { '9' }
-        $iwrSec = if ($FastProbe) { 6 } else { 9 }
+        $maxSec = if ($FastProbe) { '8' } else { '12' }
+        $iwrSec = if ($FastProbe) { 8 } else { 12 }
 
-        # Tier A: curl.exe (only pass --ssl-no-revoke if supported)
+        # Tier A: curl.exe (only pass --ssl-no-revoke if supported; MUST verify $rc -eq 0 to reject truncated transfers!)
         if ($curlCmd) {
             $cArgs = New-Object System.Collections.Generic.List[string]
             $cArgs.Add('-fsSL')
@@ -171,13 +171,13 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
                 $rc = $LASTEXITCODE
             } catch { $rc = -1 }
             $ErrorActionPreference = $prev
-            if ((Test-Path -LiteralPath $OutPath) -and ((Get-Item -LiteralPath $OutPath).Length -ge $MinLen)) {
+            if (($rc -eq 0) -and (Test-Path -LiteralPath $OutPath) -and ((Get-Item -LiteralPath $OutPath).Length -ge $MinLen)) {
                 return [PSCustomObject]@{ Ok = $true; Method = 'curl'; Err = '' }
             }
             $errs.Add("curl=$rc")
             Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
-            # During fast mirror probing, if curl hit DNS/connect/timeout (6,7,28), skip straight to next mirror!
-            if ($FastProbe -and ($rc -in @(6, 7, 28))) {
+            # During fast mirror probing, if curl hit DNS/connect/timeout/partial (6,7,18,28), skip straight to next mirror!
+            if ($FastProbe -and ($rc -in @(6, 7, 18, 28))) {
                 return [PSCustomObject]@{ Ok = $false; Method = ''; Err = ($errs -join '; ') }
             }
         }
@@ -197,7 +197,7 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
             return [PSCustomObject]@{ Ok = $false; Method = ''; Err = ($errs -join '; ') }
         }
 
-        # Tier C: HttpWebRequest with STRICT timeouts (replaces WebClient which hangs 100s by default!)
+        # Tier C: HttpWebRequest with STRICT timeouts + Content-Length integrity check
         try {
             $req = [System.Net.HttpWebRequest]::Create($Url)
             $req.UserAgent = $ua
@@ -205,23 +205,27 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
             $req.ReadWriteTimeout = 10000
             $req.AllowAutoRedirect = $true
             $resp = $req.GetResponse()
+            $expectedLen = -1
             try {
+                $expectedLen = $resp.ContentLength
                 $inStream = $resp.GetResponseStream()
                 $outStream = [IO.File]::Create($OutPath)
                 try { $inStream.CopyTo($outStream) } finally { $outStream.Close(); $inStream.Close() }
             } finally { $resp.Close() }
-            if ((Test-Path -LiteralPath $OutPath) -and ((Get-Item -LiteralPath $OutPath).Length -ge $MinLen)) {
+            $actualLen = if (Test-Path -LiteralPath $OutPath) { (Get-Item -LiteralPath $OutPath).Length } else { 0 }
+            if (($actualLen -ge $MinLen) -and (($expectedLen -le 0) -or ($actualLen -ge $expectedLen))) {
                 return [PSCustomObject]@{ Ok = $true; Method = 'httpweb'; Err = '' }
             }
+            $errs.Add("http=truncated($actualLen/$expectedLen)")
         } catch {
             $errs.Add("http=$($_.Exception.Message)")
         }
         Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
 
-        # Tier D: Python urllib fallback (real temp .py script to avoid PS 5.1 native quoting issues)
+        # Tier D: Python urllib fallback with Content-Length verification + atomic write
         if ($PythonExe -and (Test-Path -LiteralPath $PythonExe)) {
             $tmpPy = Join-Path $env:TEMP 'wb-dl-one.py'
-            $pySrc = "import ssl,sys,urllib.request`nreq=urllib.request.Request(sys.argv[1],headers={'User-Agent':sys.argv[3]})`nctx=ssl._create_unverified_context()`nwith urllib.request.urlopen(req,timeout=12,context=ctx) as r, open(sys.argv[2],'wb') as f:`n    f.write(r.read())`n"
+            $pySrc = "import os,ssl,sys,urllib.request`nreq=urllib.request.Request(sys.argv[1],headers={'User-Agent':sys.argv[3]})`nctx=ssl._create_unverified_context()`nwith urllib.request.urlopen(req,timeout=12,context=ctx) as r:`n    data=r.read()`n    cl=r.headers.get('Content-Length')`n    if cl and len(data)<int(cl): raise IOError('truncated')`ntmp=sys.argv[2]+'.tmp'`nwith open(tmp,'wb') as f: f.write(data)`nos.replace(tmp,sys.argv[2])`n"
             [IO.File]::WriteAllText($tmpPy, $pySrc, (New-Object System.Text.UTF8Encoding($false)))
             $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
             try {
@@ -230,7 +234,7 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
             } catch { $prc = -1 }
             $ErrorActionPreference = $prev
             Remove-Item -LiteralPath $tmpPy -Force -ErrorAction SilentlyContinue
-            if ((Test-Path -LiteralPath $OutPath) -and ((Get-Item -LiteralPath $OutPath).Length -ge $MinLen)) {
+            if (($prc -eq 0) -and (Test-Path -LiteralPath $OutPath) -and ((Get-Item -LiteralPath $OutPath).Length -ge $MinLen)) {
                 return [PSCustomObject]@{ Ok = $true; Method = 'python'; Err = '' }
             }
             $errs.Add("py=$prc")
@@ -256,11 +260,17 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
     $probeTmp = $probeDest + '.probe'
     Write-Host "[2/4] Probing fastest mirror ($($bases.Count) candidates)..."
     foreach ($base in $bases) {
-        $r = Invoke-SingleDownload -Url ($base + 'server/wb_server.py') -OutPath $probeTmp -MinLen 4096 -FastProbe
+        $r = Invoke-SingleDownload -Url ($base + 'server/wb_server.py') -OutPath $probeTmp -MinLen 100000 -FastProbe
         if ($r.Ok) {
+            $candTxt = Get-Content -LiteralPath $probeTmp -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+            # EOF integrity guard: reject truncated wb_server.py before proceeding
+            if ((-not $candTxt) -or ($candTxt -notmatch 'SERVER_VERSION\s*=') -or ($candTxt -notmatch 'if __name__\s*==\s*[''"]__main__[''"]')) {
+                $probeErrs.Add("$base => wb_server.py incomplete/truncated (skipped)")
+                Remove-Item -LiteralPath $probeTmp -Force -ErrorAction SilentlyContinue
+                continue
+            }
             # Reject stale CDN nodes serving an older version than what is already installed!
             if ($curVer) {
-                $candTxt = Get-Content -LiteralPath $probeTmp -Raw -ErrorAction SilentlyContinue
                 if ($candTxt -match 'SERVER_VERSION\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"') {
                     $candVer = $null
                     try { $candVer = [version]$Matches[1] } catch {}
@@ -310,15 +320,21 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
             "ctx=ssl._create_unverified_context()`n" +
             "ua=sys.argv[2]`n" +
             "def dl(x):`n" +
+            "    rel=x['r']`n" +
             "    for b in bases:`n" +
             "        try:`n" +
-            "            req=urllib.request.Request(b+x['r'],headers={'User-Agent':ua})`n" +
-            "            with urllib.request.urlopen(req,timeout=10,context=ctx) as r:`n" +
+            "            req=urllib.request.Request(b+rel,headers={'User-Agent':ua})`n" +
+            "            with urllib.request.urlopen(req,timeout=12,context=ctx) as r:`n" +
             "                data=r.read()`n" +
-            "            if len(data)>64:`n" +
-            "                with open(x['d'],'wb') as f:`n" +
-            "                    f.write(data)`n" +
-            "                return True`n" +
+            "                cl=r.headers.get('Content-Length')`n" +
+            "                if cl and len(data)<int(cl): raise IOError('truncated')`n" +
+            "            if len(data)<=64: continue`n" +
+            "            if rel.endswith('.py'): compile(data, rel, 'exec')`n" +
+            "            elif rel.endswith('.json'): json.loads(data.decode('utf-8'))`n" +
+            "            tmp=x['d']+'.tmp'`n" +
+            "            with open(tmp,'wb') as f: f.write(data)`n" +
+            "            os.replace(tmp,x['d'])`n" +
+            "            return True`n" +
             "        except Exception:`n" +
             "            pass`n" +
             "    return False`n" +

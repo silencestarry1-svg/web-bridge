@@ -367,7 +367,7 @@ function Ensure-ScoopBucketsReady([string[]]$BucketNames = @('main','extras','ve
         if ($env:PATH -notlike "*$gitCmd*") { $env:PATH = "$gitCmd;$env:PATH" }
     }
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-        & $scoopPs1 install --no-update-scoop 7zip git 2>&1 | Out-String | Write-Host
+        & $scoopPs1 install --no-update-scoop 7zip git 2>&1 | ForEach-Object { "$_" }
         if (Test-Path -LiteralPath $gitCmd) { $env:PATH = "$gitCmd;$env:PATH" }
     }
     $existing = (& $scoopPs1 bucket list 2>&1 | Out-String)
@@ -376,7 +376,7 @@ function Ensure-ScoopBucketsReady([string[]]$BucketNames = @('main','extras','ve
         if ($existing -notmatch ("(?m)^\s*" + [regex]::Escape($name) + "\b")) {
             $njuUrl = "https://mirror.nju.edu.cn/git/scoop-$name.git"
             Write-Host ">>> bucket add [$name] -> $njuUrl"
-            & $scoopPs1 bucket add $name $njuUrl 2>&1 | Out-String | Write-Host
+            & $scoopPs1 bucket add $name $njuUrl 2>&1 | ForEach-Object { "$_" }
         } else {
             Write-Host "[exists] bucket: $name"
         }

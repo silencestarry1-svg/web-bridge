@@ -304,7 +304,7 @@ def _resolve_fresh_base(base_url: str = "") -> str:
     except Exception:
         pass
     # 3. Live China raw mirror
-    return "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/"
+    return "https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/"
 
 
 def _curl_supports_no_revoke(curl_bin: str) -> bool:

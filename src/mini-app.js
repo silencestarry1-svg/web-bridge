@@ -1206,15 +1206,19 @@ function startWatch(preferredHost) {
         if (ks.upgradeLogTail) {
           rocketLogText = ks.upgradeLogTail;
         }
-        // If Keeper is online & idle while :18999 is still down, kick off upgrade once
-        if (!ks.opInProgress && !keeperKickSent && ks.opPhase === "idle") {
+        // If Keeper is online & idle (or stale failed > 15s on a fresh page load) while :18999 is still down, kick off upgrade once
+        const staleFail = ks.opPhase === "failed" && (!ks.lastOpAt || (Date.now() - Number(ks.lastOpAt)) > 15000);
+        if (!ks.opInProgress && !keeperKickSent && (ks.opPhase === "idle" || staleFail)) {
           keeperKickSent = true;
-          const act = ks.hasInstalledWebos ? "restart" : "upgrade";
+          const act = ks.hasInstalledWebos && ks.opPhase === "idle" ? "restart" : "upgrade";
+          rocketDetail = staleFail
+            ? `🔄 检测到上次部署失败，正在自动触发重新拉取最新引导器部署 :${port}...`
+            : `🚀 正在触发 Stage 1 守护部署 :${port}...`;
           fetch(`http://${host}:18998/api/keeper/${act}`, {
             method: "POST",
             mode: "cors",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(act === "upgrade" ? { async: true, baseUrl: fastestMirrorBase } : {})
+            body: JSON.stringify(act === "upgrade" ? { async: true } : {})
           }).catch(() => {});
         }
         const logPre = document.getElementById("wbm-rocket-log");
@@ -2686,6 +2690,8 @@ function render() {
                      <span class="wbm-pill ok">第 <span id="wbm-watch-cnt">${watchAttempts}</span> 次轮询</span>
                    </div>
                    <div style="display:flex;gap:6px;flex-wrap:wrap">
+                     <button type="button" class="wbm-btn primary xs" id="wbm-retry-keeper-upgrade">🔄 重试部署 :${bootPort}</button>
+                     <a class="wbm-btn xs" href="http://${esc(recon.isMuMu ? "10.0.2.2" : "127.0.0.1")}:18998/" target="_blank" rel="noopener">🛡️ :18998 救援台</a>
                      <button type="button" class="wbm-btn xs" id="wbm-copy-rocket-log">📋 复制日志</button>
                      ${watchTimer ? `<button type="button" class="wbm-btn xs" id="wbm-stop-rocket">⏹ 停止推进</button>` : ""}
                    </div>
@@ -2773,6 +2779,33 @@ function bindEvents() {
     bannerReprobe.onclick = () => {
       runtime.explicitMini = false;
       runStage0DiscoverySequence();
+    };
+  }
+  const retryKeeperBtn = rootEl.querySelector("#wbm-retry-keeper-upgrade");
+  if (retryKeeperBtn) {
+    retryKeeperBtn.onclick = async () => {
+      const host = recon.isMuMu ? "10.0.2.2" : "127.0.0.1";
+      rocketDetail = `🔄 正在请求 Stage 1 守护 (${host}:18998) 重新拉取最新引导器部署 :${bootPort}...`;
+      rocketLogText = `[Stage 0] 手动触发 POST http://${host}:18998/api/keeper/upgrade ...\n`;
+      keeperKickSent = true;
+      render();
+      try {
+        const r = await fetch(`http://${host}:18998/api/keeper/upgrade`, {
+          method: "POST",
+          mode: "cors",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ async: true })
+        });
+        const j = await r.json().catch(() => ({}));
+        if (r.ok && j.ok !== false) {
+          toast("🚀 已触发 Keeper 重新拉取最新引导器部署", 3000);
+          if (!watchTimer) startWatch(host);
+        } else {
+          toast("⚠️ 触发失败: " + (j.error || `HTTP ${r.status}`), 4000);
+        }
+      } catch (e) {
+        toast("⚠️ 无法连接 :18998 Keeper: " + (e.message || e), 4000);
+      }
     };
   }
   const copyRLog = rootEl.querySelector("#wbm-copy-rocket-log");

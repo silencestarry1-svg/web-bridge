@@ -103,21 +103,20 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
         } catch {}
     }
 
-    # Prefer immutable pinned tag / live China mirrors; NEVER use testingcf with @main!
-    $isPinnedFast = ($cleanPrimary -match '(?:ghfast\.top|gh-proxy\.com|ghproxy\.net|fastly\.jsdelivr\.net|testingcf\.jsdelivr\.net|gcore\.jsdelivr\.net)') -and (-not ($cleanPrimary -match 'testingcf\.jsdelivr\.net/.*@main/'))
+    # Prefer immutable pinned tag / live China mirrors; NEVER use testingcf with @main or dead ghfast.top!
+    $isPinnedFast = ($cleanPrimary -match '(?:gh-proxy\.com|ghproxy\.net|fastly\.jsdelivr\.net|testingcf\.jsdelivr\.net|gcore\.jsdelivr\.net)') -and (-not ($cleanPrimary -match 'testingcf\.jsdelivr\.net/.*@main/'))
     $candidates = @()
     if ($refTag -ne 'main') {
         $candidates += ("https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/")
-        $candidates += ("https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/")
         $candidates += ("https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/")
+        $candidates += ("https://testingcf.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/")
     }
     if ($isPinnedFast) { $candidates += $cleanPrimary }
     $candidates += @(
-        'https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
-        ("https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         'https://gh-proxy.com/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
-        ("https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         'https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/',
+        ("https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
+        ("https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         ("https://cdn.jsdelivr.net/gh/silencestarry1-svg/web-bridge@$refTag/"),
         'https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/'
     )
@@ -152,9 +151,9 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
     function Invoke-SingleDownload([string]$Url, [string]$OutPath, [int]$MinLen = 64, [switch]$FastProbe) {
         $errs = New-Object System.Collections.Generic.List[string]
         Remove-Item -LiteralPath $OutPath -Force -ErrorAction SilentlyContinue
-        $connSec = if ($FastProbe) { '4' } else { '6' }
-        $maxSec = if ($FastProbe) { '9' } else { '14' }
-        $iwrSec = if ($FastProbe) { 8 } else { 14 }
+        $connSec = if ($FastProbe) { '3' } else { '4' }
+        $maxSec = if ($FastProbe) { '6' } else { '9' }
+        $iwrSec = if ($FastProbe) { 6 } else { 9 }
 
         # Tier A: curl.exe (only pass --ssl-no-revoke if supported)
         if ($curlCmd) {
@@ -255,6 +254,7 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
     $probeErrs = New-Object System.Collections.Generic.List[string]
     $probeDest = Join-Path $AppRoot 'server\wb_server.py'
     $probeTmp = $probeDest + '.probe'
+    Write-Host "[2/4] Probing fastest mirror ($($bases.Count) candidates)..."
     foreach ($base in $bases) {
         $r = Invoke-SingleDownload -Url ($base + 'server/wb_server.py') -OutPath $probeTmp -MinLen 4096 -FastProbe
         if ($r.Ok) {
@@ -274,6 +274,7 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
             Move-Item -LiteralPath $probeTmp -Destination $probeDest -Force
             $winningBase = $base
             $winningMethod = $r.Method
+            Write-Host "[2/4] Mirror ready: $winningBase (via $winningMethod)"
             break
         }
         $probeErrs.Add("$base => $($r.Err)")
@@ -285,17 +286,59 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
         throw ('Failed to download server/wb_server.py from all mirrors. Diagnostics: ' + $detail)
     }
 
-    # Step 2: Fast batch download remaining files from winning mirror
-    if ($winningMethod -eq 'curl' -and $curlCmd) {
+    $orderedBases = @($winningBase)
+    foreach ($b in $bases) { if ($orderedBases -notcontains $b) { $orderedBases += $b } }
+
+    # Step 2: Fast parallel batch download remaining files with automatic per-file mirror failover
+    if ($PythonExe -and (Test-Path -LiteralPath $PythonExe)) {
+        # Prefer Python 8-thread pool: works on all Windows versions, never hangs like non-parallel curl,
+        # and automatically fails over per-file across top 4 mirrors with strict 10s socket timeout!
+        Write-Host "[2/4] Syncing $($RelFiles.Count - 1) files in parallel (Python 8-thread pool)..."
+        $pyManifest = Join-Path $env:TEMP 'wb-sync-batch.json'
+        $pyBatchFile = Join-Path $env:TEMP 'wb-sync-batch.py'
+        $topBases = @($orderedBases | Select-Object -First 4)
+        $pairs = @()
+        foreach ($rel in $RelFiles) {
+            if ($rel -eq 'server/wb_server.py') { continue }
+            $pairs += @{ r = $rel; d = (Join-Path $AppRoot ($rel -replace '/', '\')) }
+        }
+        $payload = @{ bases = $topBases; items = $pairs }
+        [IO.File]::WriteAllText($pyManifest, ($payload | ConvertTo-Json -Depth 4 -Compress), (New-Object System.Text.UTF8Encoding($false)))
+        $pyBatchSrc = "import concurrent.futures,json,os,ssl,sys,urllib.request`n" +
+            "cfg=json.load(open(sys.argv[1],'r',encoding='utf-8'))`n" +
+            "bases=cfg['bases']; items=cfg['items']`n" +
+            "ctx=ssl._create_unverified_context()`n" +
+            "ua=sys.argv[2]`n" +
+            "def dl(x):`n" +
+            "    for b in bases:`n" +
+            "        try:`n" +
+            "            req=urllib.request.Request(b+x['r'],headers={'User-Agent':ua})`n" +
+            "            with urllib.request.urlopen(req,timeout=10,context=ctx) as r:`n" +
+            "                data=r.read()`n" +
+            "            if len(data)>64:`n" +
+            "                with open(x['d'],'wb') as f:`n" +
+            "                    f.write(data)`n" +
+            "                return True`n" +
+            "        except Exception:`n" +
+            "            pass`n" +
+            "    return False`n" +
+            "with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:`n" +
+            "    res=list(pool.map(dl,items))`n" +
+            "print(f'[2/4] Parallel batch finished: {sum(1 for r in res if r)}/{len(res)} files ok', flush=True)`n"
+        [IO.File]::WriteAllText($pyBatchFile, $pyBatchSrc, (New-Object System.Text.UTF8Encoding($false)))
+        $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try { & $PythonExe $pyBatchFile $pyManifest $ua 2>&1 | ForEach-Object { Write-Host "$_" } } catch {}
+        $ErrorActionPreference = $prev
+        Remove-Item -LiteralPath $pyManifest,$pyBatchFile -Force -ErrorAction SilentlyContinue
+    } elseif ($winningMethod -eq 'curl' -and $curlCmd -and $curlParallel) {
+        Write-Host "[2/4] Syncing $($RelFiles.Count - 1) files in parallel (curl --parallel)..."
         $curlArgs = New-Object System.Collections.Generic.List[string]
         $curlArgs.Add('-fsSL')
         if ($curlNoRevoke) { $curlArgs.Add('--ssl-no-revoke') }
-        if ($curlParallel) {
-            $curlArgs.Add('--parallel')
-            $curlArgs.Add('--parallel-max'); $curlArgs.Add('6')
-        }
-        $curlArgs.Add('--connect-timeout'); $curlArgs.Add('8')
-        $curlArgs.Add('--max-time'); $curlArgs.Add('30')
+        $curlArgs.Add('--parallel')
+        $curlArgs.Add('--parallel-max'); $curlArgs.Add('6')
+        $curlArgs.Add('--connect-timeout'); $curlArgs.Add('6')
+        $curlArgs.Add('--max-time'); $curlArgs.Add('18')
         $curlArgs.Add('-A'); $curlArgs.Add($ua)
         foreach ($rel in $RelFiles) {
             if ($rel -eq 'server/wb_server.py') { continue }
@@ -306,55 +349,31 @@ function Sync-AssetsFast([string]$AppRoot, [string[]]$RelFiles, [string]$Primary
         $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
         try { & curl.exe @curlArgs 2>$null } catch {}
         $ErrorActionPreference = $prev
-    } elseif ($PythonExe -and (Test-Path -LiteralPath $PythonExe)) {
-        # Parallel Python batch download when curl.exe is absent or old (fast 6-thread pool!)
-        $pyManifest = Join-Path $env:TEMP 'wb-sync-batch.json'
-        $pyBatchFile = Join-Path $env:TEMP 'wb-sync-batch.py'
-        $pairs = @()
-        foreach ($rel in $RelFiles) {
-            if ($rel -eq 'server/wb_server.py') { continue }
-            $pairs += @{ u = ($winningBase + $rel); d = (Join-Path $AppRoot ($rel -replace '/', '\')) }
-        }
-        [IO.File]::WriteAllText($pyManifest, ($pairs | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding($false)))
-        $pyBatchSrc = "import concurrent.futures,json,ssl,sys,urllib.request`n" +
-            "items=json.load(open(sys.argv[1],'r',encoding='utf-8'))`n" +
-            "ctx=ssl._create_unverified_context()`n" +
-            "ua=sys.argv[2]`n" +
-            "def dl(x):`n" +
-            "    try:`n" +
-            "        req=urllib.request.Request(x['u'],headers={'User-Agent':ua})`n" +
-            "        with urllib.request.urlopen(req,timeout=25,context=ctx) as r, open(x['d'],'wb') as f:`n" +
-            "            f.write(r.read())`n" +
-            "    except Exception:`n" +
-            "        pass`n" +
-            "with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:`n" +
-            "    list(pool.map(dl,items))`n"
-        [IO.File]::WriteAllText($pyBatchFile, $pyBatchSrc, (New-Object System.Text.UTF8Encoding($false)))
-        $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-        try { & $PythonExe $pyBatchFile $pyManifest $ua 2>$null } catch {}
-        $ErrorActionPreference = $prev
-        Remove-Item -LiteralPath $pyManifest,$pyBatchFile -Force -ErrorAction SilentlyContinue
     }
 
     # Step 3: Verify every file exists and > 64 bytes; repair any missing file across all mirrors
-    $orderedBases = @($winningBase)
-    foreach ($b in $bases) { if ($orderedBases -notcontains $b) { $orderedBases += $b } }
-
+    $missing = @()
     foreach ($rel in $RelFiles) {
         $dest = Join-Path $AppRoot ($rel -replace '/', '\')
-        if ((Test-Path -LiteralPath $dest) -and ((Get-Item -LiteralPath $dest).Length -gt 64)) {
-            continue
+        if (-not ((Test-Path -LiteralPath $dest) -and ((Get-Item -LiteralPath $dest).Length -gt 64))) {
+            $missing += $rel
         }
-        $ok = $false
-        $fileErrs = New-Object System.Collections.Generic.List[string]
-        foreach ($b in $orderedBases) {
-            $r = Invoke-SingleDownload -Url ($b + $rel) -OutPath $dest -MinLen 64
-            if ($r.Ok) { $ok = $true; break }
-            $fileErrs.Add("$b => $($r.Err)")
-        }
-        if (-not $ok) {
-            $detail = ($fileErrs | Select-Object -First 3) -join ' | '
-            throw ('Failed to download ' + $rel + ' from all mirrors. Diagnostics: ' + $detail)
+    }
+    if ($missing.Count -gt 0) {
+        Write-Host "[2/4] Repairing $($missing.Count) missing file(s)..."
+        foreach ($rel in $missing) {
+            $dest = Join-Path $AppRoot ($rel -replace '/', '\')
+            $ok = $false
+            $fileErrs = New-Object System.Collections.Generic.List[string]
+            foreach ($b in $orderedBases) {
+                $r = Invoke-SingleDownload -Url ($b + $rel) -OutPath $dest -MinLen 64 -FastProbe
+                if ($r.Ok) { $ok = $true; break }
+                $fileErrs.Add("$b => $($r.Err)")
+            }
+            if (-not $ok) {
+                $detail = ($fileErrs | Select-Object -First 3) -join ' | '
+                throw ('Failed to download ' + $rel + ' from all mirrors. Diagnostics: ' + $detail)
+            }
         }
     }
     return $winningBase

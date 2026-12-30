@@ -330,7 +330,6 @@ def _download_starter_fast(starter_path: Path, clean_base: str) -> str:
         "https://fastly.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
         "https://gcore.jsdelivr.net/gh/silencestarry1-svg/web-bridge@main/server/start-server.ps1",
         "https://ghproxy.net/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
-        "https://ghfast.top/https://raw.githubusercontent.com/silencestarry1-svg/web-bridge/main/server/start-server.ps1",
     ):
         if u not in urls:
             urls.append(u)
@@ -429,31 +428,41 @@ def do_upgrade_webos(base_url: str = "", keep_log: bool = False) -> dict:
                 creationflags=0x08000000 if os.name == "nt" else 0,
             )
             out_lines = []
-            deadline = time.time() + 120.0
-            while True:
-                line = proc.stdout.readline()
-                if not line:
-                    if proc.poll() is not None:
-                        break
-                    if time.time() > deadline:
+            timed_out = [False]
+            def _kill_on_timeout():
+                if proc.poll() is None:
+                    timed_out[0] = True
+                    try:
                         proc.kill()
-                        _append_op_log("[Keeper] ❌ 部署超时 (120s) 已中止")
-                        break
-                    time.sleep(0.05)
-                    continue
-                try:
-                    decoded = line.decode("utf-8").rstrip("\r\n")
-                except UnicodeDecodeError:
-                    decoded = line.decode("gb18030", errors="replace").rstrip("\r\n")
-                if decoded.strip():
-                    out_lines.append(decoded)
-                    _append_op_log(decoded)
-                    if "[2/4]" in decoded:
-                        OP_PHASE = "starting_webos"
-                    elif "[4/4]" in decoded:
-                        OP_PHASE = "verifying"
+                    except Exception:
+                        pass
+                    _append_op_log("[Keeper] ❌ 部署超时 (120s) 已强杀")
+            watchdog = threading.Timer(120.0, _kill_on_timeout)
+            watchdog.daemon = True
+            watchdog.start()
+            try:
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        if proc.poll() is not None:
+                            break
+                        time.sleep(0.05)
+                        continue
+                    try:
+                        decoded = line.decode("utf-8").rstrip("\r\n")
+                    except UnicodeDecodeError:
+                        decoded = line.decode("gb18030", errors="replace").rstrip("\r\n")
+                    if decoded.strip():
+                        out_lines.append(decoded)
+                        _append_op_log(decoded)
+                        if "[2/4]" in decoded:
+                            OP_PHASE = "starting_webos"
+                        elif "[4/4]" in decoded:
+                            OP_PHASE = "verifying"
+            finally:
+                watchdog.cancel()
 
-            rc = proc.wait(timeout=10)
+            rc = -2 if timed_out[0] else proc.wait(timeout=10)
             h = _probe_webos(2.5)
             ok = (rc == 0) and bool(h.get("online"))
             OP_PHASE = "done" if ok else "failed"
